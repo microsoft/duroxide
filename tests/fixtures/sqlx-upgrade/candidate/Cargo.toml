@@ -1,0 +1,15 @@
+[package]
+name = "sqlite-upgrade-candidate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+duroxide = { version = "0.3.0", path = "../../../..", features = ["sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-native-tls", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

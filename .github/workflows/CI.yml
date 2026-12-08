@@ -26,3 +26,17 @@ jobs:
       run: ./run-tests.sh
     - name: Run doc tests
       run: cargo test --doc --all-features
+    - name: Verify SQLite driver upgrade and replay boundary
+      timeout-minutes: 15
+      run: |
+        fixture=tests/fixtures/sqlx-upgrade
+        state="$(mktemp -d "$RUNNER_TEMP/sqlx-upgrade.XXXXXX")"
+        mkdir "$state/evidence"
+        for role in legacy candidate; do
+          cargo fmt --manifest-path "$fixture/$role/Cargo.toml" -- --check
+          CARGO_TARGET_DIR="$state/$role-target" cargo build --manifest-path "$fixture/$role/Cargo.toml"
+        done
+        CARGO_TARGET_DIR="$state/legacy-target" cargo run --locked --manifest-path "$fixture/legacy/Cargo.toml" -- seed "$state/store.db" "$state/evidence"
+        CARGO_TARGET_DIR="$state/candidate-target" cargo run --locked --manifest-path "$fixture/candidate/Cargo.toml" -- resume "$state/store.db" "$state/evidence"
+        CARGO_TARGET_DIR="$state/legacy-target" cargo run --locked --manifest-path "$fixture/legacy/Cargo.toml" -- reject-new "$state/store.db" "$state/evidence"
+        CARGO_TARGET_DIR="$state/candidate-target" cargo run --locked --manifest-path "$fixture/candidate/Cargo.toml" -- finish "$state/store.db" "$state/evidence"

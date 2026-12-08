@@ -6,7 +6,8 @@
 #![allow(clippy::unwrap_used)]
 
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteTransactionManager};
-use sqlx::{Connection, Row, Sqlite, Transaction, TransactionManager};
+use sqlx::{AssertSqlSafe, Connection, Row, Sqlite, Transaction};
+use sqlx_core::transaction::TransactionManager;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::debug;
 
@@ -139,8 +140,7 @@ impl SqliteProvider {
             .max_connections(5)
             .after_release(|conn, _meta| {
                 Box::pin(async move {
-                    // SQLx 0.8.6 custom BEGIN has a cancellation point before
-                    // its Transaction guard exists. Never recycle that open writer.
+                    // Never recycle an open writer, including a canceled custom transaction.
                     while conn.is_in_transaction() {
                         SqliteTransactionManager::rollback(conn).await?;
                     }
@@ -1558,7 +1558,7 @@ impl Provider for SqliteProvider {
                 placeholders.join(", ")
             );
 
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(AssertSqlSafe(sql));
             for activity in &cancelled_activities {
                 query = query
                     .bind(&activity.instance)
@@ -1857,7 +1857,7 @@ impl Provider for SqliteProvider {
                 LIMIT 1
                 "#,
             );
-            let mut query = sqlx::query(&sql).bind(now_ms).bind(&config.owner_id);
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(now_ms).bind(&config.owner_id);
             for val in &tag_values {
                 query = query.bind(val.as_str());
             }
@@ -1878,7 +1878,7 @@ impl Provider for SqliteProvider {
                 LIMIT 1
                 "#,
             );
-            let mut query = sqlx::query(&sql).bind(now_ms);
+            let mut query = sqlx::query(AssertSqlSafe(sql)).bind(now_ms);
             for val in &tag_values {
                 query = query.bind(val.as_str());
             }
@@ -2293,7 +2293,7 @@ impl Provider for SqliteProvider {
             owner_ids.len() + 3,
         );
 
-        let mut query = sqlx::query(&sql).bind(locked_until).bind(now_ms);
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(locked_until).bind(now_ms);
         for owner_id in owner_ids {
             query = query.bind(owner_id);
         }
@@ -2922,7 +2922,7 @@ impl ProviderAdmin for SqliteProvider {
                 "#
             );
 
-            let mut query = sqlx::query(&check_sql);
+            let mut query = sqlx::query(AssertSqlSafe(check_sql));
             for id in ids {
                 query = query.bind(id);
             }
@@ -2961,7 +2961,7 @@ impl ProviderAdmin for SqliteProvider {
             LIMIT 1
             "#
         );
-        let mut orphan_query = sqlx::query(&orphan_check_sql);
+        let mut orphan_query = sqlx::query(AssertSqlSafe(orphan_check_sql));
         // Bind ids twice: once for parent_instance_id IN, once for instance_id NOT IN
         for id in ids {
             orphan_query = orphan_query.bind(id);
@@ -2989,7 +2989,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Count history events before deletion
         let count_history_sql = format!("SELECT COUNT(*) as count FROM history WHERE instance_id IN ({placeholders})");
-        let mut count_query = sqlx::query(&count_history_sql);
+        let mut count_query = sqlx::query(AssertSqlSafe(count_history_sql));
         for id in ids {
             count_query = count_query.bind(id);
         }
@@ -3003,7 +3003,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Count executions before deletion
         let count_exec_sql = format!("SELECT COUNT(*) as count FROM executions WHERE instance_id IN ({placeholders})");
-        let mut count_query = sqlx::query(&count_exec_sql);
+        let mut count_query = sqlx::query(AssertSqlSafe(count_exec_sql));
         for id in ids {
             count_query = count_query.bind(id);
         }
@@ -3018,7 +3018,7 @@ impl ProviderAdmin for SqliteProvider {
         // Count queue messages before deletion
         let count_orch_q_sql =
             format!("SELECT COUNT(*) as count FROM orchestrator_queue WHERE instance_id IN ({placeholders})");
-        let mut count_query = sqlx::query(&count_orch_q_sql);
+        let mut count_query = sqlx::query(AssertSqlSafe(count_orch_q_sql));
         for id in ids {
             count_query = count_query.bind(id);
         }
@@ -3031,7 +3031,7 @@ impl ProviderAdmin for SqliteProvider {
 
         let count_worker_q_sql =
             format!("SELECT COUNT(*) as count FROM worker_queue WHERE instance_id IN ({placeholders})");
-        let mut count_query = sqlx::query(&count_worker_q_sql);
+        let mut count_query = sqlx::query(AssertSqlSafe(count_worker_q_sql));
         for id in ids {
             count_query = count_query.bind(id);
         }
@@ -3047,7 +3047,7 @@ impl ProviderAdmin for SqliteProvider {
         // Bulk delete from all tables (order matters for FK constraints if any)
         // Delete history
         let del_history_sql = format!("DELETE FROM history WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_history_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_history_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3058,7 +3058,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete executions
         let del_exec_sql = format!("DELETE FROM executions WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_exec_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_exec_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3069,7 +3069,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete orchestrator queue
         let del_orch_q_sql = format!("DELETE FROM orchestrator_queue WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_orch_q_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_orch_q_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3080,7 +3080,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete worker queue
         let del_worker_q_sql = format!("DELETE FROM worker_queue WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_worker_q_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_worker_q_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3091,7 +3091,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete instance locks (important: before instances to prevent zombie recreation)
         let del_locks_sql = format!("DELETE FROM instance_locks WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_locks_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_locks_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3102,7 +3102,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete KV store entries
         let del_kv_sql = format!("DELETE FROM kv_store WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_kv_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_kv_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3113,7 +3113,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete KV delta entries
         let del_kv_delta_sql = format!("DELETE FROM kv_delta WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_kv_delta_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_kv_delta_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3124,7 +3124,7 @@ impl ProviderAdmin for SqliteProvider {
 
         // Delete instances
         let del_instances_sql = format!("DELETE FROM instances WHERE instance_id IN ({placeholders})");
-        let mut del_query = sqlx::query(&del_instances_sql);
+        let mut del_query = sqlx::query(AssertSqlSafe(del_instances_sql));
         for id in ids {
             del_query = del_query.bind(id);
         }
@@ -3180,7 +3180,7 @@ impl ProviderAdmin for SqliteProvider {
         sql.push_str(&format!(" LIMIT {limit}"));
 
         // Build and execute query
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -3261,7 +3261,7 @@ impl ProviderAdmin for SqliteProvider {
 
         let sql = format!("SELECT execution_id FROM executions WHERE {}", conditions.join(" AND "));
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         query = query.bind(instance_id);
         query = query.bind(current_execution_id);
         if options.keep_last.is_some() {
@@ -3364,7 +3364,7 @@ impl ProviderAdmin for SqliteProvider {
         let limit = filter.limit.unwrap_or(1000);
         sql.push_str(&format!(" LIMIT {limit}"));
 
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -3491,9 +3491,8 @@ mod tests {
             connections.push(store.pool.acquire().await.unwrap());
         }
         let mut connection = connections.pop().unwrap();
-        // SQLx 0.8.6 can reach this state when custom BEGIN is cancelled after
-        // acknowledgement but before its handle-validation await returns.
-        SqliteTransactionManager::begin(&mut connection, Some("BEGIN IMMEDIATE".into()))
+        // Model a writer without a Transaction guard, as reached by canceled custom BEGIN.
+        SqliteTransactionManager::begin(&mut connection, Some(sqlx::SqlStr::from_static("BEGIN IMMEDIATE")))
             .await
             .unwrap();
         assert!(connection.is_in_transaction());
