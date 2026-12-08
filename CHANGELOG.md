@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes - planned 0.3.0
+
+- **SQLx 0.9 dependency upgrade** - Move the optional SQLite provider to
+  SQLx 0.9.1 and bundled `libsqlite3-sys` 0.39.1, removing the SQLx 0.8
+  constraint that blocked the SQLite security update. Public `sqlx::Error`
+  and `SqlitePool` types are now SQLx 0.9 types, not interchangeable with
+  SQLx 0.8. SQLx-enabled builds require Rust 1.94 or later; the repository
+  toolchain remains 1.97.1. Native TLS and optional, bundled SQLite are retained.
+
+  PostgreSQL consumers must upgrade core and `duroxide-pg` together to the
+  0.3.x line. There is no new stored-data conversion or dual-runtime bridge.
+  The isolated upgrade fixture recovers completed and pending work written by
+  core 0.2.1, but does not establish rolling-upgrade or downgrade compatibility.
+  Stop and drain all callers, take a consistent backup, and restart only new
+  binaries. New 0.3-pinned executions cannot be claimed by default 0.2 workers.
+  See the [upgrade and rollback guidance](README.md#planned-030-upgrade-unreleased).
+  This entry is unreleased; publication remains separately approved.
+
 ## [0.2.1] - 2026-11-25
 
 **Release:** <https://crates.io/crates/duroxide/0.2.1>

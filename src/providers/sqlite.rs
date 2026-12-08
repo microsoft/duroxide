@@ -32,6 +32,12 @@ pub struct SqliteOptions {
 ///
 /// This provider offers true ACID guarantees across all operations,
 /// eliminating the race conditions present in the filesystem provider.
+///
+/// # SQLx compatibility
+///
+/// The 0.3.x API uses SQLx 0.9: constructors return [`sqlx::Error`], and
+/// [`Self::get_pool`] exposes its [`sqlx::SqlitePool`]. SQLx 0.8 types are
+/// distinct; direct pool/error consumers must upgrade.
 pub struct SqliteProvider {
     pool: SqlitePool,
 }
@@ -724,6 +730,7 @@ impl SqliteProvider {
         Ok(())
     }
 
+    /// Return the SQLx 0.9 connection pool.
     pub fn get_pool(&self) -> &sqlx::SqlitePool {
         &self.pool
     }
