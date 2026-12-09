@@ -1,6 +1,6 @@
 [package]
 name = "duroxide"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Durable code execution framework for Rust"
 license = "MIT"
@@ -14,7 +14,7 @@ categories = ["asynchronous", "concurrency"]
 
 [features]
 default = []
-sqlite = ["sqlx", "libsqlite3-sys"]  # SQLite provider (bundled, no system deps)
+sqlite = ["sqlx", "sqlx-core", "libsqlite3-sys"]  # SQLite provider (bundled, no system deps)
 provider-test = ["futures"]  # Provider validation test harness (generic, no provider dependency)
 test = ["provider-test", "test-hooks"]  # Auto-enable provider-test and test-hooks for tests
 test-hooks = []  # Enable test hooks for fault injection in integration tests
@@ -39,8 +39,9 @@ futures = { version = "0.3", optional = true }
 metrics = "0.24"
 
 # SQLite support (optional, bundled)
-sqlx = { version = "0.8", features = ["runtime-tokio-native-tls", "sqlite", "macros", "migrate", "chrono"], optional = true }
-libsqlite3-sys = { version = ">=0.28", features = ["bundled"], optional = true }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-native-tls", "sqlite", "macros", "migrate", "chrono"], optional = true }
+sqlx-core = { version = "0.9.1", optional = true }
+libsqlite3-sys = { version = "0.39.1", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"

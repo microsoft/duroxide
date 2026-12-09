@@ -57,6 +57,12 @@ pub struct FileSqliteFactory {
     db_path: String,
 }
 
+impl Default for FileSqliteFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FileSqliteFactory {
     pub fn new() -> Self {
         let db_path = format!("/tmp/duroxide_stress_{}.db", std::process::id());
