@@ -5,5 +5,5 @@ mod workload;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    sqlite::run(workload::Role::Legacy).await
+    sqlite::run(workload::Role::Legacy, None).await
 }

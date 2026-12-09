@@ -30,6 +30,7 @@ printf 'Fixture state: %s\n' "$state"
 
 cargo build --manifest-path "$legacy" --target-dir "$state/legacy-target"
 cargo build --manifest-path "$candidate" --target-dir "$state/candidate-target"
+cargo nextest run --locked --manifest-path "$candidate" --target-dir "$state/candidate-target"
 cargo run --locked --manifest-path "$legacy" --target-dir "$state/legacy-target" \
   -- seed "$state/store.db" "$state/evidence"
 cargo run --locked --manifest-path "$candidate" --target-dir "$state/candidate-target" \
@@ -50,6 +51,14 @@ Every phase checks its role and core version, requires drained shutdown, and
 fails on changed prior state or unexpected activity calls. Successful runs have
 activity-call counts **1 / 0 / 0 / 0**. The processes print their linked SQLite
 versions; the qualified 0.2.1-to-0.3.0 graph used **3.46.0 -> 3.54.1**.
+
+Candidate phases explicitly validate the candidate's embedded SQLx migrations
+before running the workload. Successful provider initialization through its
+schema fallback does not satisfy this check. A checksum mismatch fails the
+phase, including an LF/CRLF difference in migration files. Keep migration bytes
+consistent with the release that seeded the store; do not rewrite stored
+checksums to make a run pass. The legacy executable does not validate against
+checkout migrations.
 
 ## Evidence and limits
 
