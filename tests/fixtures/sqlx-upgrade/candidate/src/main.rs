@@ -37,7 +37,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_checksum_mismatch_despite_provider_fallback() -> anyhow::Result<()> {
+    async fn rejects_checksum_mismatch_without_rewriting_it() -> anyhow::Result<()> {
         let (_directory, url, store) = fresh_store().await?;
         let (version, mut checksum): (i64, Vec<u8>) =
             sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version LIMIT 1")
@@ -52,15 +52,13 @@ mod tests {
         store.checkpoint().await?;
         store.get_pool().close().await;
 
-        let reopened = SqliteProvider::new(&url, None).await?;
-        let result = sqlite::validate_migrations(reopened.get_pool(), &MIGRATIONS).await;
+        let pool = sqlx::SqlitePool::connect(&url).await?;
+        let result = sqlite::validate_migrations(&pool, &MIGRATIONS).await;
         let retained: Vec<u8> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
             .bind(version)
-            .fetch_one(reopened.get_pool())
+            .fetch_one(&pool)
             .await?;
-        let checkpoint = reopened.checkpoint().await;
-        reopened.get_pool().close().await;
-        checkpoint?;
+        pool.close().await;
 
         let error = result.expect_err("candidate validation must reject the mismatched checksum");
         assert!(

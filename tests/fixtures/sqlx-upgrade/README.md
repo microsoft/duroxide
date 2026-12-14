@@ -53,12 +53,13 @@ activity-call counts **1 / 0 / 0 / 0**. The processes print their linked SQLite
 versions; the qualified 0.2.1-to-0.3.0 graph used **3.46.0 -> 3.54.1**.
 
 Candidate phases explicitly validate the candidate's embedded SQLx migrations
-before running the workload. Successful provider initialization through its
-schema fallback does not satisfy this check. A checksum mismatch fails the
-phase, including an LF/CRLF difference in migration files. Keep migration bytes
-consistent with the release that seeded the store; do not rewrite stored
-checksums to make a run pass. The legacy executable does not validate against
-checkout migrations.
+before running the workload, independently of the file-backed provider's
+startup validation. Both checks reject migration errors. A checksum mismatch
+fails the phase, including an LF/CRLF difference in migration files. Migration
+checkouts enforce LF endings, but existing mismatched stores are not repaired.
+Keep migration bytes consistent with the release that seeded the store; do not
+rewrite stored checksums to make a run pass. The legacy executable does not
+validate against checkout migrations.
 
 ## Evidence and limits
 

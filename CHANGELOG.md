@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   See the [upgrade and rollback guidance](README.md#planned-030-upgrade-unreleased).
   This entry is unreleased; publication remains separately approved.
 
+- **SQLite file-backed startup fails closed** - Migration validation and
+  application failures now return an error instead of falling back to direct
+  schema creation. Stores with checksum mismatches that older binaries tolerated
+  may no longer start. In-memory initialization is unchanged. Migration files
+  now use LF checkout endings; no historical SQL or stored checksums are rewritten.
+  Keep callers stopped on failure and follow the
+  [upgrade and recovery guidance](README.md#planned-030-upgrade-unreleased).
+
 ## [0.2.1] - 2026-11-25
 
 **Release:** <https://crates.io/crates/duroxide/0.2.1>

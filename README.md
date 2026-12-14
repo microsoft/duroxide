@@ -78,10 +78,23 @@ rolling upgrades, arbitrary downgrades or exactly-once external effects.
    calls and transactions, then close their pools. Pending durable orchestrations
    do **not** have to finish; their stored work is resumed by the new runtime.
 3. Take a consistent backup with all callers stopped. Start one new process and
-   let provider initialization finish before restarting the remaining new binaries.
+   require successful provider initialization before starting its dispatchers or
+   the remaining new binaries. If initialization fails, keep callers stopped.
 4. Verify recovery and review retention cutoffs before resuming traffic and
    maintenance. PostgreSQL users must also follow the
    [provider cutover instructions](https://github.com/microsoft/duroxide-pg/blob/main/migrations/README.md).
+
+**SQLite startup now fails on migration errors.** File-backed initialization
+returns SQLx migration validation or application errors instead of falling back
+to schema creation. This includes checksum mismatches that older versions could
+silently tolerate. In-memory initialization is unchanged.
+
+Migration SQL is checked out with LF line endings to preserve the published
+checksums. This does not repair stores created by binaries built from different
+bytes, including CRLF checkouts. On a mismatch, preserve the backup, error and
+original binary, and investigate a copy of the store against that release's
+migration bytes before choosing a recovery procedure. Do not edit stored
+checksums, delete migration rows or modify historical SQL to bypass validation.
 
 Review any explicitly configured replay-version ranges. Default old workers
 cannot claim executions pinned by 0.3.0; do not relabel stored pins or widen an

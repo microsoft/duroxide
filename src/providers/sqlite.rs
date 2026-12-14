@@ -139,6 +139,8 @@ impl SqliteProvider {
     /// # Errors
     ///
     /// Returns an error if database connection or schema initialization fails.
+    /// File-backed stores also return migration validation or application errors;
+    /// they never fall back to direct schema creation.
     pub async fn new(database_url: &str, _options: Option<SqliteOptions>) -> Result<Self, sqlx::Error> {
         // Configure SQLite for better concurrency
         let is_memory = database_url.contains(":memory:") || database_url.contains("mode=memory");
@@ -193,17 +195,8 @@ impl SqliteProvider {
         if database_url.contains(":memory:") || database_url.contains("mode=memory") {
             Self::create_schema(&pool).await?;
         } else {
-            // For file-based databases, try migrations first, fall back to direct schema creation
-            match sqlx::migrate!("./migrations").run(&pool).await {
-                Ok(_) => {
-                    tracing::debug!("Successfully ran migrations");
-                }
-                Err(e) => {
-                    tracing::debug!("Migration failed: {}, falling back to create_schema", e);
-                    // Migrations not available (e.g., in tests), create schema directly
-                    Self::create_schema(&pool).await?;
-                }
-            }
+            sqlx::migrate!("./migrations").run(&pool).await?;
+            tracing::debug!("Successfully ran migrations");
         }
 
         Ok(Self { pool })
