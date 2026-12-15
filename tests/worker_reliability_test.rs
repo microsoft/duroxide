@@ -708,6 +708,41 @@ fn assert_no_worker_errors(events: &[common::tracing_capture::CapturedEvent]) {
 }
 
 #[tokio::test]
+async fn completion_after_row_removal_before_next_renewal_is_not_a_worker_error() {
+    use lifecycle_support::bounded;
+    use tokio_util::sync::CancellationToken;
+
+    let (captured, _guard) = common::tracing_capture::install_tracing_capture();
+    let started = CancellationToken::new();
+    let release = CancellationToken::new();
+    let entered = started.clone();
+    let finish = release.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |_: ActivityContext, _: String| {
+            let finish = finish.clone();
+            entered.cancel();
+            async move {
+                finish.cancelled().await;
+                Ok("late".into())
+            }
+        })
+        .build();
+    let test = AckTest::new(activities).await;
+    test.start().await;
+    bounded(started.cancelled()).await;
+    test.client.cancel_instance("ack-test", "cancel").await.unwrap();
+    assert!(matches!(
+        bounded(test.client.wait_for_orchestration("ack-test", Duration::from_secs(5))).await.unwrap(),
+        OrchestrationStatus::Failed { .. }
+    ));
+    release.cancel();
+    test.rt.clone().shutdown(Some(5_000)).await;
+    assert_eq!(test.provider.renewal_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+    assert_no_worker_errors(&captured.lock().unwrap());
+}
+
+#[tokio::test]
 async fn select_loser_returning_success_is_cancelled_without_worker_errors() {
     use lifecycle_support::{Fixture, bounded, options};
     use tokio_util::sync::CancellationToken;
