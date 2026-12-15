@@ -29,8 +29,7 @@ StartRenewal == /\ Active /\ manager \in {"scheduled", "retry"} /\ budget > 0
 
 Renew == /\ Active /\ manager = "pending" /\ Live /\ budget > 0
          /\ lease' = 3 /\ budget' \in budget..3 /\ manager' = "scheduled"
-         /\ observed' = IF handler = "checking" THEN "retained"
-                         ELSE IF observed = "retry" THEN "recovered" ELSE observed
+         /\ observed' = IF observed = "retry" THEN "recovered" ELSE observed
          /\ UNCHANGED <<row, handler, waiting, replies>>
 
 \* A failure can precede the write or lose its reply. Neither confirms a new deadline.
@@ -41,7 +40,7 @@ Retry == /\ Active /\ manager = "pending" /\ budget > 0
          /\ UNCHANGED <<row, budget, handler, waiting, replies>>
 
 \* A permanent rejection can also occur with a live token. A pending call can stall.
-Cancel == /\ Active /\ manager \notin {"cancelled", "stopped"} /\ (manager = "pending" \/ budget = 0)
+Cancel == /\ Active /\ manager \in {"scheduled", "pending", "retry"} /\ (manager = "pending" \/ budget = 0)
           /\ manager' = "cancelled" /\ observed' = "permanentOrExpired"
           /\ UNCHANGED <<row, lease, budget, handler, waiting, replies>>
 
@@ -83,8 +82,14 @@ Ack == /\ handler = "success" \/ (handler = "error" /\ ~Cancelled)
 \* cannot change the row. Failure, a stale negative or timeout leads to release.
 RejectAck == /\ handler \in {"success", "error"} /\ ~Cancelled
              /\ handler' = "checking"
-             /\ manager' = IF Mode = "held" THEN manager ELSE "stopped"
+             /\ manager' = IF Mode = "held" THEN manager
+                             ELSE IF manager = "pending" THEN "retiring" ELSE "stopped"
              /\ UNCHANGED <<row, lease, budget, waiting, replies, observed>>
+
+\* Dropping the manager cannot undo a renewal that already reached storage.
+LateRenewal == /\ manager = "retiring" /\ Live
+               /\ lease' = 3 /\ manager' = "stopped"
+               /\ UNCHANGED <<row, budget, handler, waiting, replies, observed>>
 
 CheckCancellation == /\ handler = "checking"
                      /\ handler' \in (IF waiting THEN {"release"} ELSE {"release", "stopped"})
@@ -102,22 +107,22 @@ PeerAck == /\ row = "peer" /\ row' = "gone" /\ replies' = replies + 1
            /\ UNCHANGED <<lease, budget, manager, handler, waiting, observed>>
 
 Next == Tick \/ StartRenewal \/ Renew \/ Retry \/ Cancel \/ Finish \/ Abort
-        \/ Remove \/ Drop \/ Abandon \/ Ack \/ RejectAck \/ CheckCancellation
+        \/ Remove \/ Drop \/ Abandon \/ Ack \/ RejectAck \/ LateRenewal \/ CheckCancellation
         \/ Stop \/ Reclaim \/ PeerAck
         \/ (~Active /\ row = "gone" /\ UNCHANGED vars)
 
 TypeOK == /\ row \in {"original", "ready", "peer", "gone"}
           /\ lease \in 0..3 /\ budget \in 0..3 /\ replies \in 0..2 /\ waiting \in BOOLEAN
-          /\ manager \in {"scheduled", "pending", "retry", "cancelled", "stopped"}
+          /\ manager \in {"scheduled", "pending", "retry", "cancelled", "retiring", "stopped"}
           /\ handler \in {"running", "success", "error", "checking", "release", "stopped"}
           /\ observed \in {"none", "permanentOrExpired", "retry", "recovered", "discarded", "stale",
-                           "saved", "fenced", "retained"}
+                           "saved", "fenced"}
 
 NoLostWork == waiting => (row # "gone" \/ replies > 0)
 FencedOnce == observed # "stale" /\ replies <= 1
 KeepSuccess == observed # "discarded"
 NoEarlyCancel == ~(Cancelled /\ budget > 0 /\ observed = "retry")
-NoRenewDuringCheck == observed # "retained"
+NoRenewDuringCheck == handler = "checking" => manager \in {"stopped", "retiring"}
 
 NoRecoveryWitness == ~(observed = "recovered" /\ replies = 1)
 NoGraceWitness == observed # "saved"

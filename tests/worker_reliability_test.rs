@@ -751,7 +751,8 @@ async fn stalled_cancellation_check_cannot_prevent_redelivery_after_ack_failure(
 
     let f = Fixture::new().await;
     let ack = f.hold(LifecyclePoint::ProviderEnter(ProviderOperation::AcknowledgeActivity));
-    f.provider.fail_before(ProviderOperation::AcknowledgeActivity, "ack failed");
+    f.provider
+        .fail_before(ProviderOperation::AcknowledgeActivity, "ack failed");
     let (activities, runs) = counting_activity(Ok("done".into()));
     let orchestrations = OrchestrationRegistry::builder()
         .register("flow", |ctx: OrchestrationContext, _: String| async move {
