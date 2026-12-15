@@ -25,11 +25,11 @@
 //!
 //! # Cancellation Flow
 //!
-//! When an orchestration reaches a terminal state while an activity is running:
-//! 1. The activity manager detects the terminal state during lock renewal
+//! When the activity manager can no longer renew a work item:
+//! 1. It retries transient errors within the last known lease
 //! 2. It signals the activity's cancellation token
 //! 3. The worker dispatcher waits up to the grace period for the activity to complete
-//! 4. If the activity doesn't complete, it's aborted and the work item is dropped
+//! 4. It offers successful results to the provider and abandons unfinished work
 
 use crate::providers::{ProviderError, WorkItem, instrumented::instrument_provider_operation};
 use futures_util::FutureExt;
@@ -38,6 +38,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
@@ -125,7 +126,7 @@ enum ActivityOutcome {
     Success,
     /// Activity failed with an application error
     AppError,
-    /// Orchestration was cancelled, activity result dropped
+    /// Activity stopped without committing a result
     Cancelled,
     /// Admission deferred without executing the handler
     Deferred(Duration),
@@ -484,9 +485,7 @@ async fn handle_poison_message(rt: &Arc<Runtime>, ctx: &ActivityWorkContext) {
 
 /// Execute an activity with full cancellation support.
 async fn execute_activity(rt: &Arc<Runtime>, activities: &Arc<registry::ActivityRegistry>, ctx: ActivityWorkContext) {
-    // Distinct from the runtime shutdown signal: cancelling this token means
-    // "the orchestration is terminal, discard the result", which is not what a
-    // runtime shutdown implies.
+    // Loss of the lease requests cooperative cancellation, unlike runtime shutdown.
     let cancellation_token = CancellationToken::new();
 
     let manager_handle = spawn_activity_manager(
@@ -629,33 +628,9 @@ async fn run_activity_with_cancellation(
     let mut activity_handle =
         AbortOnDropHandle::new(spawn_activity_invocation(rt, handler, activity_ctx, input, activity_id));
 
-    tokio::select! {
-        joined = &mut activity_handle => {
-            // Keep the renewal guard until acknowledgement finishes, not just invocation.
-            // Handle normal activity completion (success, error, or panic)
-            match joined {
-                Ok(Ok(ActivityInvocation::Completed(result))) => {
-                    handle_activity_success(rt, ctx, result, start_time).await
-                }
-                Ok(Ok(ActivityInvocation::Deferred(delay))) => {
-                    tracing::debug!(
-                        instance = %ctx.instance,
-                        activity_name = %ctx.activity_name,
-                        activity_id = ctx.activity_id,
-                        retry_after_ms = delay.as_millis(),
-                        "Activity admission deferred"
-                    );
-                    let result = rt.history_store
-                        .abandon_work_item(&ctx.lock_token, Some(delay), true)
-                        .await;
-                    (result.map_err(ActivityAckError::Failed), ActivityOutcome::Deferred(delay))
-                }
-                Ok(Err(error)) => handle_activity_error(rt, ctx, error, start_time).await,
-                Err(join_error) => handle_activity_error(rt, ctx, join_error.to_string(), start_time).await,
-            }
-        }
+    // TLA+: docs/formal/ActivityRenewal.tla Finish, Abort
+    let joined = tokio::select! {
         _ = cancellation_token.cancelled() => {
-            // Handle cancellation: wait grace period, then drop result
             let grace = rt.options.activity_cancellation_grace_period;
 
             tracing::info!(
@@ -667,40 +642,73 @@ async fn run_activity_with_cancellation(
                 worker_id = %ctx.worker_id,
                 activity_tag = ?ctx.tag,
                 grace_ms = %grace.as_millis(),
-                "Orchestration terminated, waiting for activity grace period"
+                "Activity cancellation requested, waiting for activity grace period"
             );
 
-            // Wait for activity to finish within grace period, or abort it
-            let finished_in_time = tokio::time::timeout(grace, &mut activity_handle).await.is_ok();
-            if !finished_in_time {
-                tracing::debug!(
-                    target: "duroxide::runtime",
-                    instance_id = %ctx.instance,
-                    activity_name = %ctx.activity_name,
-                    activity_id = %ctx.activity_id,
-                    "Activity did not finish within grace period; aborting"
-                );
-                activity_handle.abort();
-                let _ = activity_handle.await;
+            match tokio::time::timeout(grace, &mut activity_handle).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    // Completion can win the race with abort. Inspect the join either way.
+                    activity_handle.abort();
+                    activity_handle.await
+                }
             }
+        }
+        joined = &mut activity_handle => joined,
+    };
 
-            let duration_seconds = start_time.elapsed().as_secs_f64();
-            rt.record_activity_execution(&ctx.activity_name, "cancelled", duration_seconds, 0, ctx.tag.as_deref());
+    // The handler can observe cancellation and finish before this task polls either branch.
+    match joined {
+        Ok(Ok(ActivityInvocation::Completed(result))) => {
+            handle_activity_success(rt, ctx, result, start_time, &cancellation_token).await
+        }
+        Ok(Ok(ActivityInvocation::Deferred(delay))) => {
+            tracing::debug!(
+                instance = %ctx.instance,
+                activity_name = %ctx.activity_name,
+                activity_id = ctx.activity_id,
+                retry_after_ms = delay.as_millis(),
+                "Activity admission deferred"
+            );
+            let result = rt.history_store.abandon_work_item(&ctx.lock_token, Some(delay), true).await;
+            (result.map_err(ActivityAckError::Failed), ActivityOutcome::Deferred(delay))
+        }
+        // A cooperative handler commonly returns Err("cancelled"). It is not an application failure.
+        _ if cancellation_token.is_cancelled() => {
+            // TLA+: docs/formal/ActivityRenewal.tla Abandon
+            let result = rt.history_store.abandon_work_item(&ctx.lock_token, None, false).await;
+            record_cancelled_activity(rt, ctx, start_time, result)
+        }
+        Ok(Err(error)) => handle_activity_error(rt, ctx, error, start_time).await,
+        Err(join_error) => handle_activity_error(rt, ctx, join_error.to_string(), start_time).await,
+    }
+}
 
-            // Renewal errors can falsely signal cancellation; retrying ack(None) could delete live work.
-            let result = rt.history_store.ack_work_item(&ctx.lock_token, None).await;
-            if let Err(e) = &result {
-                tracing::warn!(
-                    target: "duroxide::runtime",
-                    instance = %ctx.instance,
-                    activity_id = %ctx.activity_id,
-                    error = %e,
-                    "Failed to ack cancelled activity work item"
-                );
-            }
-            (result.map_err(ActivityAckError::Failed), ActivityOutcome::Cancelled)
+fn record_cancelled_activity(
+    rt: &Arc<Runtime>,
+    ctx: &ActivityWorkContext,
+    start_time: std::time::Instant,
+    result: Result<(), ProviderError>,
+) -> (Result<(), ActivityAckError>, ActivityOutcome) {
+    rt.record_activity_execution(
+        &ctx.activity_name,
+        "cancelled",
+        start_time.elapsed().as_secs_f64(),
+        0,
+        ctx.tag.as_deref(),
+    );
+    if let Err(error) = result {
+        if error.is_retryable() {
+            warn!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
+                "Failed to abandon cancelled activity; waiting for lock expiry");
+            rt.record_activity_infra_error();
+        } else {
+            // Orchestration cancellation removes the row before the next renewal.
+            tracing::debug!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
+                "Provider rejected the cancelled activity's lock token");
         }
     }
+    (Ok(()), ActivityOutcome::Cancelled)
 }
 
 enum ActivityInvocationOutcome {
@@ -889,26 +897,14 @@ async fn handle_activity_success(
     ctx: &ActivityWorkContext,
     result: String,
     start_time: std::time::Instant,
+    cancellation_token: &CancellationToken,
 ) -> (Result<(), ActivityAckError>, ActivityOutcome) {
     let duration_ms = start_time.elapsed().as_millis() as u64;
     let duration_seconds = duration_ms as f64 / 1000.0;
+    let result_size = result.len();
 
-    tracing::debug!(
-        target: "duroxide::runtime",
-        instance_id = %ctx.instance,
-        execution_id = %ctx.execution_id,
-        activity_name = %ctx.activity_name,
-        activity_id = %ctx.activity_id,
-        worker_id = %ctx.worker_id,
-        activity_tag = ?ctx.tag,
-        outcome = "success",
-        duration_ms = %duration_ms,
-        result_size = %result.len(),
-        "Activity completed"
-    );
-
-    rt.record_activity_execution(&ctx.activity_name, "success", duration_seconds, 0, ctx.tag.as_deref());
-
+    // TLA+: docs/formal/ActivityRenewal.tla Ack
+    // Renewal can fail with a live lock. Only a fenced completion can decide this race.
     let ack_result = ack_activity_completion_with_retry(
         rt,
         ctx,
@@ -920,6 +916,28 @@ async fn handle_activity_success(
         },
     )
     .await;
+    if let Err(ActivityAckError::Failed(error)) = &ack_result
+        && !error.is_retryable()
+        && cancellation_token.is_cancelled()
+    {
+        return record_cancelled_activity(rt, ctx, start_time, Err(error.clone()));
+    }
+
+    tracing::debug!(
+        target: "duroxide::runtime",
+        instance_id = %ctx.instance,
+        execution_id = %ctx.execution_id,
+        activity_name = %ctx.activity_name,
+        activity_id = %ctx.activity_id,
+        worker_id = %ctx.worker_id,
+        activity_tag = ?ctx.tag,
+        outcome = "success",
+        duration_ms = %duration_ms,
+        result_size = %result_size,
+        "Activity completed"
+    );
+
+    rt.record_activity_execution(&ctx.activity_name, "success", duration_seconds, 0, ctx.tag.as_deref());
 
     (ack_result, ActivityOutcome::Success)
 }
@@ -1121,25 +1139,32 @@ fn spawn_activity_manager(
         "Spawning activity manager"
     );
 
-    // Note: grace_period is passed but not used here - the grace period waiting
-    // is handled by handle_activity_cancellation() after this task signals cancellation.
-    // This task's only jobs are: (1) renew locks, (2) detect terminal state and signal.
-    let _ = grace_period;
+    // Fetch may long-poll before taking the lock. Start the local lease clock at delivery.
+    let fetched = Instant::now();
 
     // Deliberately does not observe the runtime shutdown signal: the activity it is
     // renewing may still be running, and releasing the lock early would let another
     // node steal the work item and execute it twice. The owning worker stops this
     // task instead (this handle aborts on drop).
     AbortOnDropHandle::new(runtime.clone().spawn_tracked(TaskRole::ActivityManager, async move {
-        let mut interval = tokio::time::interval(renewal_interval);
-        interval.tick().await; // Skip first immediate tick
+        // TLA+: docs/formal/ActivityRenewal.tla Renew, Retry, Cancel
+        let mut deadline = fetched + lock_timeout;
+        let mut next = fetched + renewal_interval;
+        let mut backoff = Duration::from_millis(200);
 
         loop {
-            interval.tick().await;
+            sleep_until(next.min(deadline)).await;
+            let started = Instant::now();
+            if started >= deadline {
+                break;
+            }
 
-            match store.renew_work_item_lock(&token, lock_timeout).await {
-                Ok(()) => {
-                    // Lock renewed successfully - orchestration is still running
+            match timeout_at(deadline, store.renew_work_item_lock(&token, lock_timeout)).await {
+                Ok(Ok(())) => {
+                    // Time spent waiting for the reply does not extend the lease.
+                    deadline = started + lock_timeout;
+                    next = started + renewal_interval;
+                    backoff = Duration::from_millis(200);
                     tracing::trace!(
                         target: "duroxide::runtime::worker",
                         lock_token = %token,
@@ -1147,20 +1172,29 @@ fn spawn_activity_manager(
                         "Work item lock renewed"
                     );
                 }
-                Err(e) => {
-                    // Lock renewal failed - activity was cancelled (lock stolen) or lock expired
+                Ok(Err(e)) if e.is_retryable() => {
+                    next = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    tracing::debug!(
+                        target: "duroxide::runtime::worker",
+                        error = %e,
+                        "Transient activity lock renewal failure; retrying within the lease"
+                    );
+                }
+                Ok(Err(e)) => {
                     tracing::info!(
                         target: "duroxide::runtime::worker",
                         lock_token = %token,
                         error = %e,
-                        "Lock renewal failed, signaling activity cancellation (lock was stolen or expired)"
+                        "Permanent lock renewal failure, signaling activity cancellation"
                     );
-                    cancellation_token.cancel();
                     break;
                 }
+                Err(_) => break,
             }
         }
 
+        cancellation_token.cancel();
         tracing::debug!(
             target: "duroxide::runtime::worker",
             lock_token = %token,
