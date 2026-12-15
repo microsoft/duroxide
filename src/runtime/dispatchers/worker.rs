@@ -658,9 +658,13 @@ async fn run_activity_with_cancellation(
     };
 
     // The handler can observe cancellation and finish before this task polls either branch.
-    match joined {
-        Ok(Ok(ActivityInvocation::Completed(result))) => {
-            handle_activity_success(rt, ctx, result, start_time, &cancellation_token).await
+    let result = match joined {
+        Ok(Ok(ActivityInvocation::Completed(result))) => Ok(result),
+        // A cooperative handler commonly returns Err("cancelled"). It is not an application failure.
+        _ if cancellation_token.is_cancelled() => {
+            // TLA+: docs/formal/ActivityRenewal.tla Abandon
+            let result = rt.history_store.abandon_work_item(&ctx.lock_token, None, false).await;
+            return record_cancelled_activity(rt, ctx, start_time, result.map_err(ActivityAckError::Failed));
         }
         Ok(Ok(ActivityInvocation::Deferred(delay))) => {
             tracing::debug!(
@@ -670,25 +674,28 @@ async fn run_activity_with_cancellation(
                 retry_after_ms = delay.as_millis(),
                 "Activity admission deferred"
             );
-            let result = rt.history_store.abandon_work_item(&ctx.lock_token, Some(delay), true).await;
-            (result.map_err(ActivityAckError::Failed), ActivityOutcome::Deferred(delay))
+            let result = rt
+                .history_store
+                .abandon_work_item(&ctx.lock_token, Some(delay), true)
+                .await;
+            return (
+                result.map_err(ActivityAckError::Failed),
+                ActivityOutcome::Deferred(delay),
+            );
         }
-        // A cooperative handler commonly returns Err("cancelled"). It is not an application failure.
-        _ if cancellation_token.is_cancelled() => {
-            // TLA+: docs/formal/ActivityRenewal.tla Abandon
-            let result = rt.history_store.abandon_work_item(&ctx.lock_token, None, false).await;
-            record_cancelled_activity(rt, ctx, start_time, result)
-        }
-        Ok(Err(error)) => handle_activity_error(rt, ctx, error, start_time).await,
-        Err(join_error) => handle_activity_error(rt, ctx, join_error.to_string(), start_time).await,
-    }
+        Ok(Err(error)) => Err(error),
+        Err(join_error) => Err(join_error.to_string()),
+    };
+
+    // Retain the renewal guard through acknowledgement, not just invocation.
+    handle_activity_completion(rt, ctx, result, start_time, &cancellation_token).await
 }
 
 fn record_cancelled_activity(
     rt: &Arc<Runtime>,
     ctx: &ActivityWorkContext,
     start_time: std::time::Instant,
-    result: Result<(), ProviderError>,
+    result: Result<(), ActivityAckError>,
 ) -> (Result<(), ActivityAckError>, ActivityOutcome) {
     rt.record_activity_execution(
         &ctx.activity_name,
@@ -697,18 +704,7 @@ fn record_cancelled_activity(
         0,
         ctx.tag.as_deref(),
     );
-    if let Err(error) = result {
-        if error.is_retryable() {
-            warn!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
-                "Failed to abandon cancelled activity; waiting for lock expiry");
-            rt.record_activity_infra_error();
-        } else {
-            // Orchestration cancellation removes the row before the next renewal.
-            tracing::debug!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
-                "Provider rejected the cancelled activity's lock token");
-        }
-    }
-    (Ok(()), ActivityOutcome::Cancelled)
+    (result, ActivityOutcome::Cancelled)
 }
 
 enum ActivityInvocationOutcome {
@@ -857,15 +853,30 @@ const MAX_ACK_ATTEMPTS: u32 = 5;
 async fn ack_activity_completion_with_retry(
     rt: &Arc<Runtime>,
     ctx: &ActivityWorkContext,
-    completion: WorkItem,
+    result: &Result<String, String>,
 ) -> Result<(), ActivityAckError> {
     let mut attempt = 1;
     loop {
-        match rt
-            .history_store
-            .ack_work_item(&ctx.lock_token, Some(completion.clone()))
-            .await
-        {
+        let completion = match result {
+            Ok(output) => WorkItem::ActivityCompleted {
+                instance: ctx.instance.clone(),
+                execution_id: ctx.execution_id,
+                id: ctx.activity_id,
+                result: output.clone(),
+            },
+            Err(error) => WorkItem::ActivityFailed {
+                instance: ctx.instance.clone(),
+                execution_id: ctx.execution_id,
+                id: ctx.activity_id,
+                details: crate::ErrorDetails::Application {
+                    kind: crate::AppErrorKind::ActivityFailed,
+                    message: error.clone(),
+                    retryable: false,
+                },
+            },
+        };
+        // TLA+: docs/formal/ActivityRenewal.tla Ack
+        match rt.history_store.ack_work_item(&ctx.lock_token, Some(completion)).await {
             Ok(()) => return Ok(()),
             Err(e) if e.is_retryable() && attempt < MAX_ACK_ATTEMPTS => {
                 let backoff_ms = 50 * 2_u64.pow(attempt);
@@ -891,100 +902,76 @@ async fn ack_activity_completion_with_retry(
     }
 }
 
-/// Handle successful activity completion.
-async fn handle_activity_success(
+/// A cancellation can remove the row before the manager has signalled the handler.
+/// Only consult history after a permanent rejection, never on the normal ack path.
+async fn cancellation_recorded(rt: &Runtime, ctx: &ActivityWorkContext) -> bool {
+    match rt.history_store.read_with_execution(&ctx.instance, ctx.execution_id).await {
+        Ok(history) => history.iter().any(|event| {
+            matches!(event.kind, crate::EventKind::ActivityCancelRequested { .. })
+                && event.source_event_id == Some(ctx.activity_id)
+        }),
+        Err(error) => {
+            tracing::debug!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
+                "Could not confirm activity cancellation after acknowledgement failure");
+            false
+        }
+    }
+}
+
+async fn handle_activity_completion(
     rt: &Arc<Runtime>,
     ctx: &ActivityWorkContext,
-    result: String,
+    result: Result<String, String>,
     start_time: std::time::Instant,
     cancellation_token: &CancellationToken,
 ) -> (Result<(), ActivityAckError>, ActivityOutcome) {
     let duration_ms = start_time.elapsed().as_millis() as u64;
     let duration_seconds = duration_ms as f64 / 1000.0;
-    let result_size = result.len();
-
-    // TLA+: docs/formal/ActivityRenewal.tla Ack
     // Renewal can fail with a live lock. Only a fenced completion can decide this race.
-    let ack_result = ack_activity_completion_with_retry(
-        rt,
-        ctx,
-        WorkItem::ActivityCompleted {
-            instance: ctx.instance.clone(),
-            execution_id: ctx.execution_id,
-            id: ctx.activity_id,
-            result,
-        },
-    )
-    .await;
+    let ack_result = ack_activity_completion_with_retry(rt, ctx, &result).await;
     if let Err(ActivityAckError::Failed(error)) = &ack_result
         && !error.is_retryable()
-        && cancellation_token.is_cancelled()
+        && (cancellation_token.is_cancelled() || cancellation_recorded(rt, ctx).await)
     {
-        return record_cancelled_activity(rt, ctx, start_time, Err(error.clone()));
+        return record_cancelled_activity(rt, ctx, start_time, ack_result);
     }
 
-    tracing::debug!(
-        target: "duroxide::runtime",
-        instance_id = %ctx.instance,
-        execution_id = %ctx.execution_id,
-        activity_name = %ctx.activity_name,
-        activity_id = %ctx.activity_id,
-        worker_id = %ctx.worker_id,
-        activity_tag = ?ctx.tag,
-        outcome = "success",
-        duration_ms = %duration_ms,
-        result_size = %result_size,
-        "Activity completed"
-    );
-
-    rt.record_activity_execution(&ctx.activity_name, "success", duration_seconds, 0, ctx.tag.as_deref());
-
-    (ack_result, ActivityOutcome::Success)
-}
-
-/// Handle activity application error.
-async fn handle_activity_error(
-    rt: &Arc<Runtime>,
-    ctx: &ActivityWorkContext,
-    error: String,
-    start_time: std::time::Instant,
-) -> (Result<(), ActivityAckError>, ActivityOutcome) {
-    let duration_ms = start_time.elapsed().as_millis() as u64;
-    let duration_seconds = duration_ms as f64 / 1000.0;
-
-    tracing::warn!(
-        target: "duroxide::runtime",
-        instance_id = %ctx.instance,
-        execution_id = %ctx.execution_id,
-        activity_name = %ctx.activity_name,
-        activity_id = %ctx.activity_id,
-        worker_id = %ctx.worker_id,
-        activity_tag = ?ctx.tag,
-        outcome = "app_error",
-        duration_ms = %duration_ms,
-        error = %error,
-        "Activity failed (application error)"
-    );
-
-    rt.record_activity_execution(&ctx.activity_name, "app_error", duration_seconds, 0, ctx.tag.as_deref());
-
-    let ack_result = ack_activity_completion_with_retry(
-        rt,
-        ctx,
-        WorkItem::ActivityFailed {
-            instance: ctx.instance.clone(),
-            execution_id: ctx.execution_id,
-            id: ctx.activity_id,
-            details: crate::ErrorDetails::Application {
-                kind: crate::AppErrorKind::ActivityFailed,
-                message: error,
-                retryable: false,
-            },
-        },
-    )
-    .await;
-
-    (ack_result, ActivityOutcome::AppError)
+    match result {
+        Ok(result) => {
+            tracing::debug!(
+                target: "duroxide::runtime",
+                instance_id = %ctx.instance,
+                execution_id = %ctx.execution_id,
+                activity_name = %ctx.activity_name,
+                activity_id = %ctx.activity_id,
+                worker_id = %ctx.worker_id,
+                activity_tag = ?ctx.tag,
+                outcome = "success",
+                duration_ms = %duration_ms,
+                result_size = %result.len(),
+                "Activity completed"
+            );
+            rt.record_activity_execution(&ctx.activity_name, "success", duration_seconds, 0, ctx.tag.as_deref());
+            (ack_result, ActivityOutcome::Success)
+        }
+        Err(message) => {
+            tracing::warn!(
+                target: "duroxide::runtime",
+                instance_id = %ctx.instance,
+                execution_id = %ctx.execution_id,
+                activity_name = %ctx.activity_name,
+                activity_id = %ctx.activity_id,
+                worker_id = %ctx.worker_id,
+                activity_tag = ?ctx.tag,
+                outcome = "app_error",
+                duration_ms = %duration_ms,
+                error = %message,
+                "Activity failed (application error)"
+            );
+            rt.record_activity_execution(&ctx.activity_name, "app_error", duration_seconds, 0, ctx.tag.as_deref());
+            (ack_result, ActivityOutcome::AppError)
+        }
+    }
 }
 
 /// Abandon unregistered activity with exponential backoff for rolling deployment support.
@@ -1049,6 +1036,16 @@ async fn handle_activity_outcome(
                 "worker: acknowledgement outcome uncertain after retry; an earlier attempt may have committed or the lock may have been lost"
             );
             rt.record_activity_ack_uncertain();
+        }
+        Err(ActivityAckError::Failed(error)) if matches!(outcome, ActivityOutcome::Cancelled) => {
+            if error.is_retryable() {
+                warn!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
+                    "Failed to abandon cancelled activity; waiting for lock expiry");
+                rt.record_activity_infra_error();
+            } else {
+                tracing::debug!(instance = %ctx.instance, activity_id = ctx.activity_id, %error,
+                    "Provider rejected the cancelled activity's lock token");
+            }
         }
         Err(ActivityAckError::Failed(e)) => {
             warn!(
