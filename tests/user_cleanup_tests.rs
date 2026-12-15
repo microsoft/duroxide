@@ -220,7 +220,7 @@ async fn contained_activity_reporting_failure_remains_runtime_fatal() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn user_cleanup_cancellation_preserves_original_worker_and_single_ack() {
+async fn user_cleanup_cancellation_preserves_original_worker_without_ack() {
     let (events, _capture) = install_tracing_capture();
     let f = Fixture::new().await;
     let drops = Arc::new(AtomicUsize::new(0));
@@ -245,19 +245,18 @@ async fn user_cleanup_cancellation_preserves_original_worker_and_single_ack() {
     for occurrence in 0..2 {
         let instance = format!("cancel-{occurrence}");
         let entered_ack = LifecyclePoint::ProviderEnter(ProviderOperation::AcknowledgeActivity);
-        let returned_ack = LifecyclePoint::ProviderReturn(ProviderOperation::AcknowledgeActivity);
+        let fetch = LifecyclePoint::ProviderEnter(ProviderOperation::FetchActivity);
         let committed_ack = LifecyclePoint::ProviderCommit(ProviderOperation::AcknowledgeActivity);
         let previous_enters = f.hooks.hits(entered_ack);
-        let previous_returns = f.hooks.hits(returned_ack);
         let previous_commits = f.hooks.hits(committed_ack);
         let client = f.client();
         client.start_orchestration(&instance, "flow", "").await.unwrap();
         bounded(starts.recv()).await.unwrap();
+        let previous_fetches = f.hooks.hits(fetch);
         client.cancel_instance(&instance, "cancel user activity").await.unwrap();
         until(|| drops.load(Ordering::SeqCst) == occurrence + 1).await;
-        until(|| f.hooks.hits(returned_ack) == previous_returns + 1).await;
-        assert_eq!(f.hooks.hits(entered_ack), previous_enters + 1);
-        // Cancellation steals the SQLite lease; the single ack attempt fails.
+        until(|| f.hooks.hits(fetch) > previous_fetches).await;
+        assert_eq!(f.hooks.hits(entered_ack), previous_enters);
         assert_eq!(f.hooks.hits(committed_ack), previous_commits);
         let history = f.inner.read(&instance).await.unwrap();
         assert!(history.iter().any(|event| matches!(&event.kind,

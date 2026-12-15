@@ -721,6 +721,8 @@ pub struct FailingProvider {
     fail_next_fetch_orchestration_item: AtomicBool,
     fail_next_fetch_work_item: AtomicBool,
     fail_next_renew_work_item_lock: AtomicBool,
+    fail_next_renewal_permanently: AtomicBool,
+    pub renewal_attempts: AtomicU32,
     /// If true, allow failure event commits to succeed even when failing acks
     allow_failure_commits: AtomicBool,
     /// If true, do the actual ack before returning error (for testing post-ack failures)
@@ -738,6 +740,8 @@ impl FailingProvider {
             fail_next_fetch_orchestration_item: AtomicBool::new(false),
             fail_next_fetch_work_item: AtomicBool::new(false),
             fail_next_renew_work_item_lock: AtomicBool::new(false),
+            fail_next_renewal_permanently: AtomicBool::new(false),
+            renewal_attempts: AtomicU32::new(0),
             allow_failure_commits: AtomicBool::new(false),
             ack_then_fail: AtomicBool::new(false),
         }
@@ -778,6 +782,10 @@ impl FailingProvider {
 
     pub fn fail_next_renew_work_item_lock(&self) {
         self.fail_next_renew_work_item_lock.store(true, Ordering::SeqCst);
+    }
+
+    pub fn fail_next_renewal_permanently(&self) {
+        self.fail_next_renewal_permanently.store(true, Ordering::SeqCst);
     }
 
     /// When set, failure event commits (OrchestrationFailed) will succeed
@@ -930,6 +938,13 @@ impl Provider for FailingProvider {
     }
 
     async fn renew_work_item_lock(&self, token: &str, extension: Duration) -> Result<(), ProviderError> {
+        self.renewal_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_renewal_permanently.swap(false, Ordering::SeqCst) {
+            return Err(ProviderError::permanent(
+                "renew_work_item_lock",
+                "simulated permanent failure with a live lock",
+            ));
+        }
         if self.fail_next_renew_work_item_lock.swap(false, Ordering::SeqCst) {
             return Err(ProviderError::retryable(
                 "renew_work_item_lock",

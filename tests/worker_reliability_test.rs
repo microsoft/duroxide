@@ -651,7 +651,8 @@ async fn worker_retries_application_error_ack_without_reexecuting_activity() {
 }
 
 #[tokio::test]
-async fn worker_does_not_retry_cancelled_activity_ack() {
+async fn worker_abandons_cancelled_activity_without_ack_or_infrastructure_error() {
+    let (captured, _guard) = common::tracing_capture::install_tracing_capture();
     let entered = Arc::new(tokio::sync::Notify::new());
     let activity_entered = entered.clone();
     let execution_count = Arc::new(AtomicU32::new(0));
@@ -672,7 +673,6 @@ async fn worker_does_not_retry_cancelled_activity_ack() {
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
-    test.provider.fail_next_ack_work_item_retryable(1);
     test.client
         .cancel_instance("ack-test", "test cancellation")
         .await
@@ -688,23 +688,80 @@ async fn worker_does_not_retry_cancelled_activity_ack() {
             ..
         }
     ));
-    assert_eq!(test.provider.remaining_retryable_ack_failures(), 0);
     assert_eq!(execution_count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        test.provider.work_item_calls().as_slice(),
+        [WorkItemCall::Abandon { .. }]
+    ));
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+    assert_no_worker_errors(&captured.lock().unwrap());
+}
 
-    let calls = test.provider.work_item_calls();
-    assert_eq!(calls.len(), 2);
-    let WorkItemCall::Ack {
-        token,
-        completion: None,
-    } = &calls[0]
-    else {
-        panic!("Cancellation must acknowledge without a completion: {calls:?}");
-    };
-    assert_eq!(calls[1], WorkItemCall::Abandon { token: token.clone() });
+fn assert_no_worker_errors(events: &[common::tracing_capture::CapturedEvent]) {
+    for event in events {
+        assert!(
+            !(event.level <= tracing::Level::WARN
+                && (event.target.contains("worker") || event.field("activity_id").is_some())),
+            "unexpected worker diagnostic: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn select_loser_returning_success_is_cancelled_without_worker_errors() {
+    use lifecycle_support::{Fixture, bounded, options};
+    use tokio_util::sync::CancellationToken;
+
+    let (captured, _guard) = common::tracing_capture::install_tracing_capture();
+    let f = Fixture::new().await;
+    let started = CancellationToken::new();
+    let cancelled = CancellationToken::new();
+    let entered = started.clone();
+    let stopped = cancelled.clone();
+    let activities = ActivityRegistry::builder()
+        .register("work", move |ctx: ActivityContext, _: String| {
+            let entered = entered.clone();
+            let stopped = stopped.clone();
+            async move {
+                entered.cancel();
+                ctx.cancelled().await;
+                stopped.cancel();
+                Ok("late".into())
+            }
+        })
+        .build();
+    let orchestrations = OrchestrationRegistry::builder()
+        .register("race", |ctx: OrchestrationContext, _: String| async move {
+            let work = ctx.schedule_activity("work", "");
+            match ctx.select2(work, ctx.schedule_wait("winner")).await {
+                Either2::First(_) => panic!("activity won the race"),
+                Either2::Second(_) => Ok(ctx.schedule_wait("finish").await),
+            }
+        })
+        .build();
+    let rt = f.prepare(activities, orchestrations, options());
+    rt.clone().start_execution().await.unwrap();
+    let client = f.client();
+    client.start_orchestration("race", "race", "").await.unwrap();
+    bounded(started.cancelled()).await;
+    client.raise_event("race", "winner", "").await.unwrap();
+    bounded(cancelled.cancelled()).await;
+    client.raise_event("race", "finish", "done").await.unwrap();
+    assert!(matches!(
+        client.wait_for_orchestration("race", Duration::from_secs(5)).await.unwrap(),
+        OrchestrationStatus::Completed { output, .. } if output == "done"
+    ));
+    rt.clone().shutdown(Some(5_000)).await;
+    assert_eq!(rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+    assert_no_worker_errors(&captured.lock().unwrap());
+    assert!(!f.inner.read("race").await.unwrap().iter().any(|event| matches!(
+        event.kind,
+        EventKind::ActivityCompleted { .. } | EventKind::ActivityFailed { .. }
+    )));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn worker_redelivers_after_transient_renewal_and_cancellation_ack_failures() {
+async fn worker_redelivers_unfinished_work_after_permanent_renewal_failure() {
     let execution_count = Arc::new(AtomicU32::new(0));
     let counter = execution_count.clone();
     let activities = ActivityRegistry::builder()
@@ -719,23 +776,18 @@ async fn worker_redelivers_after_transient_renewal_and_cancellation_ack_failures
         })
         .build();
     let test = AckTest::new(activities).await;
-    test.provider.fail_next_renew_work_item_lock();
-    test.provider.fail_next_ack_work_item_retryable(1);
+    test.provider.fail_next_renewal_permanently();
     test.start().await;
 
     assert!(matches!(
         test.finish().await,
         runtime::OrchestrationStatus::Completed { output, .. } if output == "done"
     ));
-    assert_eq!(test.provider.remaining_retryable_ack_failures(), 0);
+    assert_eq!(test.provider.renewal_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(execution_count.load(Ordering::SeqCst), 2);
 
     let calls = test.provider.work_item_calls();
     let [
-        WorkItemCall::Ack {
-            token,
-            completion: None,
-        },
         WorkItemCall::Abandon { token: abandoned },
         WorkItemCall::Ack {
             token: redelivered,
@@ -743,11 +795,90 @@ async fn worker_redelivers_after_transient_renewal_and_cancellation_ack_failures
         },
     ] = calls.as_slice()
     else {
-        panic!("A failed cancellation ack must allow the live activity to be redelivered: {calls:?}");
+        panic!("Cancellation must preserve unfinished work for redelivery: {calls:?}");
     };
-    assert_eq!(token, abandoned);
-    assert_ne!(token, redelivered);
+    assert_ne!(abandoned, redelivered);
     assert_eq!(result, "done");
+}
+
+#[tokio::test]
+async fn stalled_renewal_cancels_at_the_lease_deadline_and_allows_redelivery() {
+    use duroxide::runtime::test_hooks::{LifecyclePoint, ProviderOperation};
+    use lifecycle_support::{Fixture, bounded, entered, options};
+    use tokio_util::sync::CancellationToken;
+
+    let f = Fixture::new().await;
+    let renewal = f.hold(LifecyclePoint::ProviderEnter(ProviderOperation::RenewActivity));
+    let cancelled = CancellationToken::new();
+    let stopped = cancelled.clone();
+    let runs = Arc::new(AtomicU32::new(0));
+    let counter = runs.clone();
+    let activities = ActivityRegistry::builder()
+        .register("work", move |ctx: ActivityContext, _: String| {
+            let stopped = stopped.clone();
+            let run = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if run == 0 {
+                    ctx.cancelled().await;
+                    stopped.cancel();
+                    return Err("cancelled".into());
+                }
+                Ok("recovered".into())
+            }
+        })
+        .build();
+    let orchestrations = OrchestrationRegistry::builder()
+        .register("flow", |ctx: OrchestrationContext, _: String| async move {
+            ctx.schedule_activity("work", "").await
+        })
+        .build();
+    let rt = f.prepare(activities, orchestrations, options());
+    rt.clone().start_execution().await.unwrap();
+    f.client().start_orchestration("stalled", "flow", "").await.unwrap();
+    entered(&renewal).await;
+    assert!(!cancelled.is_cancelled());
+    bounded(cancelled.cancelled()).await;
+    renewal.release();
+    assert!(matches!(
+        f.client().wait_for_orchestration("stalled", Duration::from_secs(5)).await.unwrap(),
+        OrchestrationStatus::Completed { output, .. } if output == "recovered"
+    ));
+    rt.shutdown(None).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn worker_retries_renewal_before_expiry_and_then_retries_completion_ack() {
+    let executions = Arc::new(AtomicU32::new(0));
+    let counter = executions.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _: String| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                // The original two-second lease cannot cover this run.
+                tokio::select! {
+                    _ = ctx.cancelled() => Err("unexpected cancellation".into()),
+                    _ = tokio::time::sleep(Duration::from_millis(2500)) => Ok("done".into()),
+                }
+            }
+        })
+        .build();
+    let test = AckTest::new(activities).await;
+    test.provider.fail_next_renew_work_item_lock();
+    test.provider.fail_next_ack_work_item_retryable(1);
+    test.start().await;
+    assert!(matches!(
+        test.finish().await,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "done"
+    ));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert!(test.provider.renewal_attempts.load(Ordering::SeqCst) >= 2);
+    let calls = test.provider.work_item_calls();
+    assert!(matches!(
+        calls.as_slice(),
+        [WorkItemCall::Ack { completion: Some(WorkItem::ActivityCompleted { .. }), .. }, _]
+    ));
+    assert_eq!(calls[0], calls[1]);
 }
 
 #[tokio::test(flavor = "current_thread")]
