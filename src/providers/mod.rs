@@ -1810,7 +1810,7 @@ pub trait Provider: Any + Send + Sync {
     /// * `token` - Lock token from fetch_work_item
     /// * `completion` - Optional completion work item:
     ///   - `Some(WorkItem)`: Remove worker item AND enqueue completion to orchestrator queue
-    ///   - `None`: Remove worker item WITHOUT enqueueing anything (used when activity was cancelled)
+    ///   - `None`: Remove worker item WITHOUT enqueueing anything. Never use this on a renewal error.
     ///
     /// # Error on Missing Entry
     ///
@@ -1911,7 +1911,8 @@ pub trait Provider: Any + Send + Sync {
     ///
     /// Called by worker dispatcher's activity manager task:
     /// - Renewal interval calculated based on lock timeout
-    /// - On error: triggers cancellation token (entry may have been removed/invalidated for cancellation)
+    /// - Retryable errors are retried within the last known lease
+    /// - A permanent error or lease deadline triggers cooperative cancellation
     /// - Stops automatically when activity completes or worker crashes
     async fn renew_work_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError>;
 

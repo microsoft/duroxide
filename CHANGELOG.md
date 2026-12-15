@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry transient activity lock renewal failures while the lease remains valid.
+  Workers now submit successful results even during cancellation grace and leave
+  unfinished work available for redelivery. Normal cancellation no longer reports
+  a worker infrastructure error. See [issue 56](https://github.com/microsoft/duroxide/issues/56).
+
 ## [0.2.1] - 2026-11-25
 
 **Release:** <https://crates.io/crates/duroxide/0.2.1>

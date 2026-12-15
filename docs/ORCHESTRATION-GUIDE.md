@@ -1377,9 +1377,14 @@ client.cancel_instance("order-123", "Customer requested cancellation").await?;
 **What happens to in-flight activities:**
 1. The activity's `ActivityContext` receives the cancellation signal
 2. Cooperative activities can check `ctx.is_cancelled()` and clean up gracefully
-3. The runtime waits up to `activity_cancellation_grace_period` (default 30s) for the activity to finish
+3. The runtime waits up to `activity_cancellation_grace_period` (default 10s) for the activity to finish
 4. If the activity doesn't finish in time, it's forcibly aborted
-5. The activity result (success or failure) is **dropped** since the orchestration is already terminal
+5. The provider rejects late results because the cancellation removed the work item
+
+A transient lock renewal error does not immediately cancel the activity.
+The worker retries until the last known lease expires. A permanent renewal error signals cancellation immediately.
+If the handler returns success during grace, the worker still submits the result with its original lock token.
+If the token remains valid, the orchestration receives that result. Otherwise, the provider rejects it.
 
 **Example with graceful cleanup:**
 ```rust

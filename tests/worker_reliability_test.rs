@@ -732,7 +732,9 @@ async fn completion_after_row_removal_before_next_renewal_is_not_a_worker_error(
     bounded(started.cancelled()).await;
     test.client.cancel_instance("ack-test", "cancel").await.unwrap();
     assert!(matches!(
-        bounded(test.client.wait_for_orchestration("ack-test", Duration::from_secs(5))).await.unwrap(),
+        bounded(test.client.wait_for_orchestration("ack-test", Duration::from_secs(5)))
+            .await
+            .unwrap(),
         OrchestrationStatus::Failed { .. }
     ));
     release.cancel();
@@ -911,7 +913,13 @@ async fn worker_retries_renewal_before_expiry_and_then_retries_completion_ack() 
     let calls = test.provider.work_item_calls();
     assert!(matches!(
         calls.as_slice(),
-        [WorkItemCall::Ack { completion: Some(WorkItem::ActivityCompleted { .. }), .. }, _]
+        [
+            WorkItemCall::Ack {
+                completion: Some(WorkItem::ActivityCompleted { .. }),
+                ..
+            },
+            _
+        ]
     ));
     assert_eq!(calls[0], calls[1]);
 }

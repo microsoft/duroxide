@@ -56,7 +56,13 @@ async fn cancellation_error_during_grace_is_not_an_application_failure() {
     assert_eq!(runs, 2);
     assert!(matches!(
         provider.work_item_calls().as_slice(),
-        [WorkItemCall::Abandon { .. }, WorkItemCall::Ack { completion: Some(WorkItem::ActivityCompleted { .. }), .. }]
+        [
+            WorkItemCall::Abandon { .. },
+            WorkItemCall::Ack {
+                completion: Some(WorkItem::ActivityCompleted { .. }),
+                ..
+            }
+        ]
     ));
 }
 

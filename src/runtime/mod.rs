@@ -256,15 +256,10 @@ pub struct RuntimeOptions {
 
     /// Grace period for activity cancellation.
     ///
-    /// When an orchestration reaches a terminal state, in-flight activities
-    /// are notified via their cancellation token. This setting controls how
-    /// long to wait for activities to complete gracefully before aborting
-    /// the activity task to free worker capacity.
-    ///
-    /// After this grace period, if the activity has not completed:
-    /// - The activity task is aborted (`JoinHandle::abort()`)
-    /// - The worker queue message is dropped without notifying the orchestrator
-    /// - A warning is logged
+    /// When renewal fails permanently or the lease deadline passes, the worker
+    /// signals cancellation and waits this long before aborting the handler.
+    /// The worker submits a successful result with the original lock token.
+    /// Otherwise it abandons unfinished work for redelivery if the row still exists.
     ///
     /// Note: Child tasks/threads spawned by the activity that do not observe
     /// the cancellation token may outlive the abort (user responsibility).

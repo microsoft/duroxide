@@ -422,7 +422,7 @@ Here's every method you need to implement, organized by complexity:
 use async_trait::async_trait;
 use duroxide::providers::{
     Provider, ProviderError, WorkItem, OrchestrationItem, 
-    ExecutionMetadata, ExecutionState, ScheduledActivityIdentifier
+    ExecutionMetadata, ScheduledActivityIdentifier
 };
 use duroxide::Event;
 use std::time::Duration;
@@ -485,7 +485,7 @@ impl Provider for MyProvider {
         &self, 
         token: &str, 
         extend_for: Duration
-    ) -> Result<ExecutionState, ProviderError> {
+    ) -> Result<(), ProviderError> {
         todo!("Extend lock timeout")
     }
     
@@ -928,9 +928,11 @@ excluding time spent in provider calls. Normal activity completion retains lock
 renewal while acknowledgement is pending. Activities still have at-least-once
 execution semantics; exhausted retries or lost locks can lead to re-execution.
 
-Cancellation acknowledgements (`ack_work_item(token, None)`) are attempted only
-once. If that attempt fails, the worker falls back to abandonment rather than
-retrying the acknowledgement.
+The worker never acknowledges a renewal failure with `ack_work_item(token, None)`.
+That would delete live work without delivering a result. If the handler succeeds
+during cancellation grace, the worker submits the completion with the original token.
+Otherwise it abandons the item for redelivery. Neither operation may affect a new owner's work.
+If cancellation already removed the row, rejection of the old token is expected.
 
 A retryable error does not necessarily mean the transaction rolled back: a
 connection failure can leave the commit outcome unknown. If an acknowledgement
@@ -1263,7 +1265,7 @@ async fn abandon_orchestration_item(
 
 ### renew_orchestration_item_lock() — Extending Turn Time
 
-Extends the lock for long-running orchestration turns. Unlike activity lock renewal, this returns `()` rather than `ExecutionState`—orchestration cancellation comes via `CancelInstance` messages in the fetched work items, not via lock renewal.
+Extends the lock for long-running orchestration turns. Orchestration cancellation comes via `CancelInstance` messages in the fetched work items, not via lock renewal.
 
 ```rust
 async fn renew_orchestration_item_lock(
@@ -1451,31 +1453,14 @@ async fn fetch_work_item(
     }
 }
 
-async fn get_execution_state(&self, instance_id: &str, execution_id: Option<i64>) -> ExecutionState {
-    // Check instance status - if terminal, activity should be cancelled
-    let status = sqlx::query_scalar!(
-        "SELECT status FROM instances WHERE instance_id = ?",
-        instance_id
-    )
-    .fetch_optional(&self.pool)
-    .await
-    .ok()
-    .flatten();
-    
-    match status.as_deref() {
-        Some("Completed") | Some("Failed") => ExecutionState::Terminated,
-        _ => ExecutionState::Running,
-    }
-}
 ```
 
 **Return value:**
 - `None` — Queue is empty (normal, not an error)
-- `Some((item, token, attempts, state))` — Successfully locked an item
+- `Some((item, token, attempts))` — Successfully locked an item
   - `item`: The work item to execute
   - `token`: Lock token for ack/abandon/renew
   - `attempts`: How many times this item has been fetched (for poison detection)
-  - `state`: Execution state (Running or Terminated for cancellation)
 
 **Worker queue progress:** Repeatedly deferred activities must not overtake work
 that was already ready, even after their delay expires. Order eligible rows by
@@ -1565,7 +1550,7 @@ async fn renew_work_item_lock(
     &self,
     token: &str,
     extend_for: Duration,
-) -> Result<ExecutionState, ProviderError> {
+) -> Result<(), ProviderError> {
     let now = current_time_ms();
     let new_locked_until = now + extend_for.as_millis() as i64;
     
@@ -1591,20 +1576,13 @@ async fn renew_work_item_lock(
                 "Lock not found or expired - activity was cancelled"
             ))
         }
-        Some(row) => {
-            // Check if orchestration is in terminal state
-            let state = if let Some(instance_id) = &row.instance_id {
-                self.get_execution_state(instance_id, row.execution_id).await
-            } else {
-                ExecutionState::Running
-            };
-            Ok(state)
-        }
+        Some(_) => Ok(()),
     }
 }
 ```
 
-**Return value:** Returns `ExecutionState` so the worker can detect if the orchestration terminated (for cooperative cancellation).
+Return `Ok(())` only after extending a live lock. Report a missing, stolen or expired token as a permanent error.
+Report temporary storage failures as retryable errors.
 
 ### renew_session_lock() — Complete Implementation
 
@@ -1747,43 +1725,14 @@ for cancelled in cancelled_activities {
 
 ### Lock Renewal for Long-Running Activities
 
-Activities that run longer than the lock timeout need lock renewal. The runtime automatically calls `renew_work_item_lock()`:
+The worker schedules `renew_work_item_lock()` before the lease expires.
+On a retryable error, it waits 200 ms, then doubles the delay up to one second.
+Retries and in-flight calls share the last known lease deadline.
+Only a successful renewal resets the delay and starts a new lease interval, measured from the start of that call.
 
-```rust
-async fn renew_work_item_lock(
-    &self, 
-    token: &str, 
-    extend_for: Duration
-) -> Result<ExecutionState, ProviderError> {
-    let now = current_time_ms();
-    let new_locked_until = now + extend_for.as_millis() as i64;
-    
-    let result = sqlx::query!(
-        "UPDATE worker_queue 
-         SET locked_until = ?
-         WHERE lock_token = ? AND locked_until > ?
-         RETURNING instance_id",
-        new_locked_until, token, now
-    )
-    .fetch_optional(&self.pool)
-    .await?;
-    
-    match result {
-        Some(row) => {
-            // Return execution state for cancellation detection
-            let state = self.get_execution_state(&row.instance_id).await;
-            Ok(state)
-        }
-        None => {
-            // Entry missing = lock was stolen (activity cancelled)
-            Err(ProviderError::permanent(
-                "renew_work_item_lock",
-                "Lock not found - activity was cancelled"
-            ))
-        }
-    }
-}
-```
+A permanent error or a missed deadline signals cooperative cancellation.
+This signal alone does not prove that the provider removed the row.
+The provider must still check the token and expiry before accepting a completion.
 
 ### Multi-Execution Support (continue_as_new)
 

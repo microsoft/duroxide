@@ -905,7 +905,11 @@ async fn ack_activity_completion_with_retry(
 /// A cancellation can remove the row before the manager has signalled the handler.
 /// Only consult history after a permanent rejection, never on the normal ack path.
 async fn cancellation_recorded(rt: &Runtime, ctx: &ActivityWorkContext) -> bool {
-    match rt.history_store.read_with_execution(&ctx.instance, ctx.execution_id).await {
+    match rt
+        .history_store
+        .read_with_execution(&ctx.instance, ctx.execution_id)
+        .await
+    {
         Ok(history) => history.iter().any(|event| {
             matches!(event.kind, crate::EventKind::ActivityCancelRequested { .. })
                 && event.source_event_id == Some(ctx.activity_id)
@@ -1147,7 +1151,8 @@ fn spawn_activity_manager(
         // TLA+: docs/formal/ActivityRenewal.tla Renew, Retry, Cancel
         let mut deadline = fetched + lock_timeout;
         let mut next = fetched + renewal_interval;
-        let mut backoff = Duration::from_millis(200);
+        const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+        let mut backoff = INITIAL_BACKOFF;
 
         loop {
             sleep_until(next.min(deadline)).await;
@@ -1161,7 +1166,7 @@ fn spawn_activity_manager(
                     // Time spent waiting for the reply does not extend the lease.
                     deadline = started + lock_timeout;
                     next = started + renewal_interval;
-                    backoff = Duration::from_millis(200);
+                    backoff = INITIAL_BACKOFF;
                     tracing::trace!(
                         target: "duroxide::runtime::worker",
                         lock_token = %token,
