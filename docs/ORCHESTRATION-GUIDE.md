@@ -492,10 +492,9 @@ activities.register("WaitForResource", |ctx: ActivityContext, resource_id: Strin
 
 **Non-Cooperative Activities**
 
-If an activity ignores the cancellation signal:
-1. The runtime waits for a configurable **grace period** (default: 30 seconds)
-2. After the grace period, the activity is **forcibly aborted**
-3. The activity's result (success or failure) is **dropped** since the orchestration is already terminal
+If an activity ignores cancellation, the runtime waits up to `activity_cancellation_grace_period` (default: 10 seconds).
+If the handler finishes successfully, the provider accepts the result only with a valid lock.
+Otherwise, the runtime aborts any unfinished handler and releases any remaining work for redelivery.
 
 **Best Practices for Long-Running Activities**
 

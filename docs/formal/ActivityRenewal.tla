@@ -10,7 +10,8 @@ CONSTANT Mode
 VARIABLES row, lease, budget, manager, handler, waiting, replies, observed
 vars == <<row, lease, budget, manager, handler, waiting, replies, observed>>
 
-Init == /\ row = "original" /\ lease = 3 /\ budget = 3
+\* Fetch may return late, even after the provider's lock expires.
+Init == /\ row = "original" /\ lease \in 0..3 /\ budget = 3
         /\ manager = "scheduled" /\ handler = "running"
         /\ waiting = TRUE /\ replies = 0 /\ observed = "none"
 

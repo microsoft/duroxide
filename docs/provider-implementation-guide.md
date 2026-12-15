@@ -1725,7 +1725,8 @@ for cancelled in cancelled_activities {
 
 ### Lock Renewal for Long-Running Activities
 
-The worker schedules `renew_work_item_lock()` before the lease expires.
+The worker schedules `renew_work_item_lock()` from delivery, not the start of a potentially long poll.
+The provider can take the lock before the worker receives it, so the local deadline is an estimate.
 On a retryable error, it waits 200 ms, then doubles the delay up to one second.
 Retries and in-flight calls share the last known lease deadline.
 Only a successful renewal resets the delay and starts a new lease interval, measured from the start of that call.
