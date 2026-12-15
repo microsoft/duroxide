@@ -745,6 +745,36 @@ async fn completion_after_row_removal_before_next_renewal_is_not_a_worker_error(
 }
 
 #[tokio::test]
+async fn stalled_cancellation_check_cannot_prevent_redelivery_after_ack_failure() {
+    use duroxide::runtime::test_hooks::{LifecyclePoint, ProviderOperation};
+    use lifecycle_support::{Fixture, entered, options, until};
+
+    let f = Fixture::new().await;
+    let ack = f.hold(LifecyclePoint::ProviderEnter(ProviderOperation::AcknowledgeActivity));
+    f.provider.fail_before(ProviderOperation::AcknowledgeActivity, "ack failed");
+    let (activities, runs) = counting_activity(Ok("done".into()));
+    let orchestrations = OrchestrationRegistry::builder()
+        .register("flow", |ctx: OrchestrationContext, _: String| async move {
+            ctx.schedule_activity("CountingActivity", "").await
+        })
+        .build();
+    let rt = f.prepare(activities, orchestrations, options());
+    rt.clone().start_execution().await.unwrap();
+    f.client().start_orchestration("retry", "flow", "").await.unwrap();
+    entered(&ack).await;
+    let read = f.hold(LifecyclePoint::ProviderEnter(ProviderOperation::Read));
+    ack.release();
+    entered(&read).await;
+    until(|| runs.load(Ordering::SeqCst) == 2).await;
+    read.release();
+    assert!(matches!(
+        f.client().wait_for_orchestration("retry", Duration::from_secs(5)).await.unwrap(),
+        OrchestrationStatus::Completed { output, .. } if output == "done"
+    ));
+    rt.shutdown(None).await;
+}
+
+#[tokio::test]
 async fn select_loser_returning_success_is_cancelled_without_worker_errors() {
     use lifecycle_support::{Fixture, bounded, options};
     use tokio_util::sync::CancellationToken;
