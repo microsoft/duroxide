@@ -1,6 +1,6 @@
 # SQLite SQLx upgrade fixture
 
-This tests the planned, unreleased 0.3.0 upgrade using separate executables,
+This tests the 0.3.0 upgrade using separate executables,
 Cargo workspaces and target directories. It does not ship a dual-runtime
 migration bridge.
 
@@ -72,5 +72,5 @@ This checks a bounded, stopped-process upgrade, not production backup/restore,
 rolling upgrades, arbitrary downgrades, or exactly-once external effects.
 Changing replay ranges or relabeling stored version pins invalidates the
 old-worker rejection control. Follow the
-[operational upgrade guide](../../../README.md#planned-030-upgrade-unreleased)
+[operational upgrade guide](../../../README.md#030-upgrade)
 for a real deployment; fixture success is not release or platform clearance.

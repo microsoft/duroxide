@@ -4,16 +4,16 @@
 [![Crates.io](https://img.shields.io/crates/v/duroxide.svg)](https://crates.io/crates/duroxide)
 [![Documentation](https://docs.rs/duroxide/badge.svg)](https://docs.rs/duroxide)
 
-> **[Latest Release: v0.2.1](https://crates.io/crates/duroxide/0.2.1)** — Fallible worker startup, passive stop/fault observation, and explicit cleanup outcomes. Runtime-owned tasks and registered foreign cleanup remain owned until they end.
-> See [CHANGELOG.md](CHANGELOG.md#021---2026-11-25) for release notes. Upgrades from 0.1.x must also follow the [0.2.0 provider notes](CHANGELOG.md#provider-notes-for-020).
+> **[Latest Release: v0.3.0](https://crates.io/crates/duroxide/0.3.0)** — SQLx 0.9.1, updated bundled SQLite, and fail-closed migration validation.
+> See [CHANGELOG.md](CHANGELOG.md#030---2026-12-17) for release notes. Upgrades from 0.1.x must also follow the [0.2.0 provider notes](CHANGELOG.md#provider-notes-for-020).
 >
 > **Release policy:** Official packages are published through Microsoft-managed
 > internal pipelines. Repository GitHub Actions are validation-only. See
 > [RELEASE_POLICY.md](RELEASE_POLICY.md).
 
-> **Unreleased 0.3.0 breaks Rust SQLx interoperability.** Direct pool/error
+> **0.3.0 breaks Rust SQLx interoperability.** Direct pool/error
 > consumers must upgrade to SQLx 0.9. Read the
-> [cutover and rollback guidance](#planned-030-upgrade-unreleased) before upgrading.
+> [cutover and rollback guidance](#030-upgrade) before upgrading.
 
 > **Preview:** This project is currently in preview.
 
@@ -51,12 +51,14 @@ and [Temporal](https://temporal.io/).
 
 ```toml
 [dependencies]
-duroxide = { version = "0.2.1", features = ["sqlite"] }  # With the bundled SQLite provider
+duroxide = { version = "0.3.0", features = ["sqlite"] }  # With the bundled SQLite provider
 # OR
-duroxide = "0.2.1"  # Core only — bring your own Provider
+duroxide = "0.3.0"  # Core only — bring your own Provider
 ```
 
-## Planned 0.3.0 upgrade (unreleased)
+<a name="planned-030-upgrade-unreleased"></a>
+
+## 0.3.0 upgrade
 
 The SQLite dependency repair moves SQLx to 0.9.1 and bundled `libsqlite3-sys`
 to 0.39.1. `SqliteProvider` constructors return SQLx 0.9 errors, and
@@ -65,7 +67,6 @@ builds require Rust 1.94 or later. The repository uses Rust 1.97.1; this is
 not a minimum-toolchain certification for every dependency or feature set.
 SQLite remains optional and bundled, and native TLS is retained.
 PostgreSQL applications must use matching core/provider 0.3.x releases.
-The published installation example above is unchanged.
 
 No new stored-data conversion or dual-runtime bridge is introduced. The
 [isolated SQLite fixture](tests/fixtures/sqlx-upgrade/README.md) demonstrates
@@ -105,8 +106,8 @@ or work accepted after that snapshot; restoring it can lose later durable work.
 Earlier 0.1-to-0.2 provider migration requirements still apply.
 
 Core publication, provider registry-only qualification/publication, and final
-SDK registry adoption are separate gates, in that order. This unreleased
-source qualification does not claim that those gates have passed.
+SDK registry adoption are separate steps, in that order. Core 0.3.0 does not
+by itself establish provider or SDK release availability.
 
 ## Examples
 
