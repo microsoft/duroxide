@@ -5,7 +5,7 @@
 #![allow(clippy::clone_on_ref_ptr)]
 #![allow(clippy::expect_used)]
 
-use duroxide::providers::Provider;
+use duroxide::providers::{ExecutionMetadata, Provider, WorkItem};
 use futures::future::{Either, select};
 use std::time::Duration;
 mod common;
@@ -159,7 +159,6 @@ async fn race_external_vs_timer_ordering_fs() {
 
 async fn race_event_vs_timer_event_wins_with(store: StdArc<dyn Provider>) {
     let orchestrator = |ctx: OrchestrationContext, _input: String| async move {
-        // Subscribe first to ensure we can receive the event deterministically
         let ev = ctx.schedule_wait("Race");
         let t = async {
             ctx.schedule_timer(Duration::from_millis(100)).await;
@@ -177,6 +176,64 @@ async fn race_event_vs_timer_event_wins_with(store: StdArc<dyn Provider>) {
         .register("RaceEventVsTimer", orchestrator)
         .build();
 
+    let instance = "inst-race-order-2";
+    let pinned_version = duroxide::providers::current_build_version();
+    let version = pinned_version.to_string();
+    let event = |id, kind| common::make_versioned_event(id, instance, 1, None, kind, &version);
+
+    // Both completions are ready before startup; their queue order, not elapsed time, selects the winner.
+    common::seed_history_turn(
+        store.as_ref(),
+        WorkItem::StartOrchestration {
+            instance: instance.into(),
+            orchestration: "RaceEventVsTimer".into(),
+            input: "".into(),
+            version: Some("1.0.0".into()),
+            parent_instance: None,
+            parent_id: None,
+            parent_execution_id: None,
+            execution_id: 1,
+        },
+        1,
+        vec![
+            event(
+                1,
+                EventKind::OrchestrationStarted {
+                    name: "RaceEventVsTimer".into(),
+                    version: "1.0.0".into(),
+                    input: "".into(),
+                    parent_instance: None,
+                    parent_id: None,
+                    parent_execution_id: None,
+                    carry_forward_events: None,
+                    initial_custom_status: None,
+                },
+            ),
+            event(2, EventKind::ExternalSubscribed { name: "Race".into() }),
+            event(3, EventKind::TimerCreated { fire_at_ms: 1000 }),
+        ],
+        vec![
+            WorkItem::ExternalRaised {
+                instance: instance.into(),
+                name: "Race".into(),
+                data: "ok".into(),
+            },
+            WorkItem::TimerFired {
+                instance: instance.into(),
+                execution_id: 1,
+                id: 3,
+                fire_at_ms: 1000,
+            },
+        ],
+        ExecutionMetadata {
+            orchestration_name: Some("RaceEventVsTimer".into()),
+            orchestration_version: Some("1.0.0".into()),
+            pinned_duroxide_version: Some(pinned_version),
+            ..Default::default()
+        },
+    )
+    .await;
+
     let rt = runtime::Runtime::start_with_options(
         store.clone(),
         activity_registry,
@@ -184,17 +241,7 @@ async fn race_event_vs_timer_event_wins_with(store: StdArc<dyn Provider>) {
         fast_runtime_options(),
     )
     .await;
-    let store_for_wait = store.clone();
-    let client_for_event = duroxide::Client::new(store.clone());
-    tokio::spawn(async move {
-        let _ = common::wait_for_subscription(store_for_wait, "inst-race-order-2", "Race", 1000).await;
-        let _ = client_for_event.raise_event("inst-race-order-2", "Race", "ok").await;
-    });
     let client = duroxide::Client::new(store.clone());
-    duroxide::Client::new(store.clone())
-        .start_orchestration("inst-race-order-2", "RaceEventVsTimer", "")
-        .await
-        .unwrap();
 
     let output = match duroxide::Client::new(store.clone())
         .wait_for_orchestration("inst-race-order-2", std::time::Duration::from_secs(5))
@@ -208,11 +255,10 @@ async fn race_event_vs_timer_event_wins_with(store: StdArc<dyn Provider>) {
         _ => panic!("unexpected orchestration status"),
     };
 
-    // With batching, timer may win select even if external event is delivered first; assert consistent history ordering
-    assert_eq!(output, "ok");
+    let final_history = client.read_execution_history("inst-race-order-2", 1).await.unwrap();
+    assert_eq!(output, "ok", "expected event-first completion: {final_history:#?}");
 
     // Check history for expected events
-    let final_history = client.read_execution_history("inst-race-order-2", 1).await.unwrap();
     let idx_e = final_history
         .iter()
         .position(|e| matches!(&e.kind, EventKind::ExternalEvent { .. }))

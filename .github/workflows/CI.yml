@@ -17,7 +17,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install nextest
-      uses: taiki-e/install-action@nextest
+      uses: taiki-e/install-action@7ddd2ff4321fd59f38251f7b3a7746b5053705c1 # nextest
     - name: Build
       run: cargo build --all-features --verbose
     - name: Run tests (two-pass)
