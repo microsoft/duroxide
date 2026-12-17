@@ -304,6 +304,85 @@ async fn test_worker_ready_index_on_file_backed_create_and_upgrade() {
 }
 
 #[tokio::test]
+async fn test_file_backed_startup_rejects_migration_checksum_mismatch() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("migration-checksum.db");
+    std::fs::File::create(&path).unwrap();
+    let url = format!("sqlite:{}", path.display());
+    let store = SqliteProvider::new(&url, None).await.unwrap();
+    let item = WorkItem::ActivityExecute {
+        instance: "preserved-work".to_string(),
+        execution_id: 1,
+        id: 1,
+        name: "Activity".to_string(),
+        input: "preserved".to_string(),
+        session_id: None,
+        tag: None,
+    };
+    store.enqueue_for_worker(item.clone()).await.unwrap();
+    let (version, mut checksum): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version LIMIT 1")
+            .fetch_one(store.get_pool())
+            .await
+            .unwrap();
+    checksum[0] ^= 0xff;
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+        .bind(&checksum)
+        .bind(version)
+        .execute(store.get_pool())
+        .await
+        .unwrap();
+    // The old fallback would recreate this index despite rejecting the migration.
+    sqlx::query("DROP INDEX idx_worker_ready_order")
+        .execute(store.get_pool())
+        .await
+        .unwrap();
+    store.checkpoint().await.unwrap();
+    store.get_pool().close().await;
+
+    let error = match SqliteProvider::new(&url, None).await {
+        Err(error) => error,
+        Ok(reopened) => {
+            reopened.get_pool().close().await;
+            panic!("file-backed startup must reject a migration checksum mismatch");
+        }
+    };
+    assert!(
+        matches!(
+            &error,
+            sqlx::Error::Migrate(migration)
+                if matches!(migration.as_ref(), sqlx::migrate::MigrateError::VersionMismatch(rejected) if *rejected == version)
+        ),
+        "unexpected startup error: {error}"
+    );
+
+    let options = url
+        .parse::<sqlx::sqlite::SqliteConnectOptions>()
+        .unwrap()
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let retained: Vec<u8> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+        .bind(version)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, checksum, "startup must not repair the checksum");
+    let queued: String = sqlx::query_scalar("SELECT work_item FROM worker_queue")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_str::<WorkItem>(&queued).unwrap(), item);
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_worker_ready_order'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 0, "startup must not fall back to schema creation");
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn test_sqlite_provider_basic() {
     // Create in-memory SQLite store
     let store = SqliteProvider::new("sqlite::memory:", None)

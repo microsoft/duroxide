@@ -11,6 +11,10 @@
 > internal pipelines. Repository GitHub Actions are validation-only. See
 > [RELEASE_POLICY.md](RELEASE_POLICY.md).
 
+> **Unreleased 0.3.0 breaks Rust SQLx interoperability.** Direct pool/error
+> consumers must upgrade to SQLx 0.9. Read the
+> [cutover and rollback guidance](#planned-030-upgrade-unreleased) before upgrading.
+
 > **Preview:** This project is currently in preview.
 
 **Duroxide is a lightweight, embeddable durable execution runtime for Rust.**
@@ -51,6 +55,58 @@ duroxide = { version = "0.2.1", features = ["sqlite"] }  # With the bundled SQLi
 # OR
 duroxide = "0.2.1"  # Core only — bring your own Provider
 ```
+
+## Planned 0.3.0 upgrade (unreleased)
+
+The SQLite dependency repair moves SQLx to 0.9.1 and bundled `libsqlite3-sys`
+to 0.39.1. `SqliteProvider` constructors return SQLx 0.9 errors, and
+`get_pool()` exposes its pool type; SQLx 0.8 types are distinct. SQLx-enabled
+builds require Rust 1.94 or later. The repository uses Rust 1.97.1; this is
+not a minimum-toolchain certification for every dependency or feature set.
+SQLite remains optional and bundled, and native TLS is retained.
+PostgreSQL applications must use matching core/provider 0.3.x releases.
+The published installation example above is unchanged.
+
+No new stored-data conversion or dual-runtime bridge is introduced. The
+[isolated SQLite fixture](tests/fixtures/sqlx-upgrade/README.md) demonstrates
+recovery from core 0.2.1, preserving completed history, pending external waits,
+queued events, custom status and durable KV state. It is not a guarantee of
+rolling upgrades, arbitrary downgrades or exactly-once external effects.
+
+1. Pause new submissions and retention/maintenance jobs.
+2. Stop every old worker, client and direct database caller. Drain in-flight
+   calls and transactions, then close their pools. Pending durable orchestrations
+   do **not** have to finish; their stored work is resumed by the new runtime.
+3. Take a consistent backup with all callers stopped. Start one new process and
+   require successful provider initialization before starting its dispatchers or
+   the remaining new binaries. If initialization fails, keep callers stopped.
+4. Verify recovery and review retention cutoffs before resuming traffic and
+   maintenance. PostgreSQL users must also follow the
+   [provider cutover instructions](https://github.com/microsoft/duroxide-pg/blob/main/migrations/README.md).
+
+**SQLite startup now fails on migration errors.** File-backed initialization
+returns SQLx migration validation or application errors instead of falling back
+to schema creation. This includes checksum mismatches that older versions could
+silently tolerate. In-memory initialization is unchanged.
+
+Migration SQL is checked out with LF line endings to preserve the published
+checksums. This does not repair stores created by binaries built from different
+bytes, including CRLF checkouts. On a mismatch, preserve the backup, error and
+original binary, and investigate a copy of the store against that release's
+migration bytes before choosing a recovery procedure. Do not edit stored
+checksums, delete migration rows or modify historical SQL to bypass validation.
+
+Review any explicitly configured replay-version ranges. Default old workers
+cannot claim executions pinned by 0.3.0; do not relabel stored pins or widen an
+old worker's range to bypass this safeguard. An unchanged schema does not make
+mixed-version operation or an in-place downgrade safe. A rollback plan must
+account for restoring a consistent pre-upgrade backup and reconciling effects
+or work accepted after that snapshot; restoring it can lose later durable work.
+Earlier 0.1-to-0.2 provider migration requirements still apply.
+
+Core publication, provider registry-only qualification/publication, and final
+SDK registry adoption are separate gates, in that order. This unreleased
+source qualification does not claim that those gates have passed.
 
 ## Examples
 
