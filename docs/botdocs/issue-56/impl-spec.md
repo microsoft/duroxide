@@ -31,7 +31,7 @@ No public types, traits, options, or storage schemas change.
    Include a misclassified permanent error on a live lock.
 3. Model worker crash, lock expiry, redelivery to `w2`, and orchestrator lock-stealing cancellation.
 4. Write invariants over state predicates: `TypeOK`, `NoLostActivity`, `NoStaleOwnerSteal`, `NoBogusCancelCompletion`, `NoInfraErrorOnCleanCancel`.
-5. Run exhaustive TLC on `pse-devws10` using OpenJDK 21 and `tla2tools.jar` v1.7.4 across:
+5. Run exhaustive TLC using OpenJDK 21 and `tla2tools.jar` v1.7.4 across:
    - `ActivityLockRenewal.cfg` (`Mode = "fix"`): must pass with 0 errors and `distinct states > 0`.
    - `ActivityLockRenewal_bug.cfg` (`Mode = "old_ack_none"`): must fail `NoLostActivity` with the issue #56 trace.
    - Fault configs (`unfenced_abandon`, `ack_ok_on_cancel`, `infra_err_on_perm_abandon`): each must break its matching invariant.

@@ -650,8 +650,9 @@ async fn worker_retries_application_error_ack_without_reexecuting_activity() {
     assert_eq!(calls, vec![calls[0].clone(); 4]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn worker_does_not_retry_cancelled_activity_ack() {
+    let (captured, _guard) = common::tracing_capture::install_tracing_capture();
     let entered = Arc::new(tokio::sync::Notify::new());
     let activity_entered = entered.clone();
     let execution_count = Arc::new(AtomicU32::new(0));
@@ -688,19 +689,37 @@ async fn worker_does_not_retry_cancelled_activity_ack() {
             ..
         }
     ));
-    assert_eq!(test.provider.remaining_retryable_ack_failures(), 0);
+    assert_eq!(test.provider.remaining_retryable_ack_failures(), 1);
     assert_eq!(execution_count.load(Ordering::SeqCst), 1);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
 
     let calls = test.provider.work_item_calls();
-    assert_eq!(calls.len(), 2);
-    let WorkItemCall::Ack {
-        token,
-        completion: None,
-    } = &calls[0]
-    else {
-        panic!("Cancellation must acknowledge without a completion: {calls:?}");
-    };
-    assert_eq!(calls[1], WorkItemCall::Abandon { token: token.clone() });
+    assert_eq!(
+        calls.len(),
+        1,
+        "Cancellation must use a single fenced abandon and 0 acks: {calls:?}"
+    );
+    assert!(
+        matches!(&calls[0], WorkItemCall::Abandon { .. }),
+        "Cancellation must abandon instead of acking with None: {calls:?}"
+    );
+
+    let events = captured.lock().unwrap();
+    let worker_warnings: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.level <= tracing::Level::WARN
+                && (event.target.contains("worker")
+                    || event.field("activity_id").is_some()
+                    || event
+                        .field("worker_id")
+                        .is_some_and(|worker_id| worker_id.starts_with("work-")))
+        })
+        .collect();
+    assert!(
+        worker_warnings.is_empty(),
+        "Normal cancellation must not emit worker warnings: {worker_warnings:?}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -719,23 +738,17 @@ async fn worker_redelivers_after_transient_renewal_and_cancellation_ack_failures
         })
         .build();
     let test = AckTest::new(activities).await;
-    test.provider.fail_next_renew_work_item_lock();
-    test.provider.fail_next_ack_work_item_retryable(1);
+    test.provider.fail_next_renew_work_item_lock_permanent(1);
     test.start().await;
 
     assert!(matches!(
         test.finish().await,
         runtime::OrchestrationStatus::Completed { output, .. } if output == "done"
     ));
-    assert_eq!(test.provider.remaining_retryable_ack_failures(), 0);
     assert_eq!(execution_count.load(Ordering::SeqCst), 2);
 
     let calls = test.provider.work_item_calls();
     let [
-        WorkItemCall::Ack {
-            token,
-            completion: None,
-        },
         WorkItemCall::Abandon { token: abandoned },
         WorkItemCall::Ack {
             token: redelivered,
@@ -743,10 +756,9 @@ async fn worker_redelivers_after_transient_renewal_and_cancellation_ack_failures
         },
     ] = calls.as_slice()
     else {
-        panic!("A failed cancellation ack must allow the live activity to be redelivered: {calls:?}");
+        panic!("A permanent renewal failure on a live lock must abandon and redeliver: {calls:?}");
     };
-    assert_eq!(token, abandoned);
-    assert_ne!(token, redelivered);
+    assert_ne!(abandoned, redelivered);
     assert_eq!(result, "done");
 }
 
@@ -834,4 +846,392 @@ async fn worker_uncertain_ack_before_commit_recovers_after_lock_expiry() {
     };
     assert_ne!(token, redelivered);
     assert_eq!(completion, retried_completion);
+}
+
+impl AckTest {
+    async fn with_options(activities: ActivityRegistry, options: runtime::RuntimeOptions) -> Self {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let sqlite = Arc::new(
+            SqliteProvider::new(&format!("sqlite:{}", db.path().display()), None)
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(FailingProvider::new(sqlite));
+        let orchestrations = OrchestrationRegistry::builder()
+            .register("AckOrch", |ctx: OrchestrationContext, _input: String| async move {
+                ctx.schedule_activity("CountingActivity", "{}").await
+            })
+            .build();
+        let rt = runtime::Runtime::start_with_options(provider.clone(), activities, orchestrations, options).await;
+        let client = Client::new(provider.clone());
+
+        Self {
+            provider,
+            client,
+            rt,
+            _db: db,
+        }
+    }
+
+    async fn finish_within(&self, timeout: Duration) -> Result<runtime::OrchestrationStatus, duroxide::ClientError> {
+        let outcome = self.client.wait_for_orchestration("ack-test", timeout).await;
+        Arc::clone(&self.rt).shutdown(Some(5_000)).await;
+        outcome
+    }
+}
+
+#[tokio::test]
+async fn worker_retries_retryable_renewal_failure_and_completes_without_cancellation() {
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let saw_cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let counter = execution_count.clone();
+    let cancelled = saw_cancellation.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            let cancelled = cancelled.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = ctx.cancelled() => {
+                        cancelled.store(true, Ordering::SeqCst);
+                        Err("stopped on cancellation".to_string())
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2_500)) => Ok("done".to_string()),
+                }
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(60),
+        worker_lock_renewal_buffer: Duration::from_secs(59),
+        activity_cancellation_grace_period: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    test.provider.fail_next_renew_work_item_lock_retryable(2);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("retryable renewal failure must not lose the activity");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "done"
+    ));
+    assert_eq!(execution_count.load(Ordering::SeqCst), 1);
+    assert!(!saw_cancellation.load(Ordering::SeqCst));
+    assert!(
+        test.provider.renew_work_item_lock_calls() >= 3,
+        "Expected 2 failed renewals plus at least 1 successful retry, got {}",
+        test.provider.renew_work_item_lock_calls()
+    );
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+
+    let calls = test.provider.work_item_calls();
+    assert_eq!(calls.len(), 1, "Expected single completion ack: {calls:?}");
+    assert!(matches!(
+        &calls[0],
+        WorkItemCall::Ack {
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+            ..
+        } if result == "done"
+    ));
+}
+
+#[tokio::test]
+async fn worker_cancels_and_abandons_when_retryable_renewal_exhausts_lease() {
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let counter = execution_count.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ctx.cancelled().await;
+                    return Err("stopped on cancellation".to_string());
+                }
+                Ok("recovered".to_string())
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(2),
+        worker_lock_renewal_buffer: Duration::from_millis(500),
+        activity_cancellation_grace_period: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    // Renewal interval is 1s; retries at 1.0s, 1.2s, 1.6s exhaust the 2s lease before expiry.
+    test.provider.fail_next_renew_work_item_lock_retryable(3);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("exhausted renewal retries must abandon and redeliver rather than lose the activity");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "recovered"
+    ));
+    assert_eq!(execution_count.load(Ordering::SeqCst), 2);
+    assert!(
+        test.provider.renew_work_item_lock_calls() >= 3,
+        "Expected at least 3 renewal attempts before giving up, got {}",
+        test.provider.renew_work_item_lock_calls()
+    );
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+
+    let calls = test.provider.work_item_calls();
+    let [
+        WorkItemCall::Abandon { token: abandoned },
+        WorkItemCall::Ack {
+            token: redelivered,
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("Expected fenced abandon followed by completion on redelivery: {calls:?}");
+    };
+    assert_ne!(abandoned, redelivered);
+    assert_eq!(result, "recovered");
+}
+
+#[tokio::test]
+async fn worker_redelivers_well_behaved_activity_after_permanent_renewal_error_on_valid_lock() {
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let counter = execution_count.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::select! {
+                        _ = ctx.cancelled() => return Err("stopped on cancellation".to_string()),
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => return Ok("first".to_string()),
+                    }
+                }
+                Ok("redelivered".to_string())
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(60),
+        worker_lock_renewal_buffer: Duration::from_secs(59),
+        activity_cancellation_grace_period: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    test.provider.fail_next_renew_work_item_lock_permanent(1);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("permanent renewal error on a valid lock must redeliver via abandon");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "redelivered"
+    ));
+    assert_eq!(execution_count.load(Ordering::SeqCst), 2);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+
+    let calls = test.provider.work_item_calls();
+    let [
+        WorkItemCall::Abandon { token: abandoned },
+        WorkItemCall::Ack {
+            token: redelivered,
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("Expected fenced abandon followed by completion on redelivery: {calls:?}");
+    };
+    assert_ne!(abandoned, redelivered);
+    assert_eq!(result, "redelivered");
+}
+
+#[tokio::test]
+async fn worker_recovers_after_retryable_renewal_and_retryable_completion_ack() {
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let counter = execution_count.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = ctx.cancelled() => Err("stopped on cancellation".to_string()),
+                    _ = tokio::time::sleep(Duration::from_millis(1_800)) => Ok("done".to_string()),
+                }
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(60),
+        worker_lock_renewal_buffer: Duration::from_secs(59),
+        activity_cancellation_grace_period: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    test.provider.fail_next_renew_work_item_lock_retryable(1);
+    test.provider.fail_next_ack_work_item_retryable(2);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("retryable renewal and completion ack errors must recover in one run");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "done"
+    ));
+    assert_eq!(test.provider.remaining_retryable_ack_failures(), 0);
+    assert_eq!(execution_count.load(Ordering::SeqCst), 1);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+
+    let calls = test.provider.work_item_calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "Expected 3 completion ack attempts and 0 abandons: {calls:?}"
+    );
+    assert!(matches!(
+        &calls[0],
+        WorkItemCall::Ack {
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+            ..
+        } if result == "done"
+    ));
+    assert_eq!(calls, vec![calls[0].clone(); 3]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_records_infra_error_and_redelivers_when_cancelled_abandon_fails_retryably() {
+    let (captured, _guard) = common::tracing_capture::install_tracing_capture();
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let counter = execution_count.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ctx.cancelled().await;
+                    return Err("stopped on cancellation".to_string());
+                }
+                Ok("after-expiry".to_string())
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(2),
+        worker_lock_renewal_buffer: Duration::from_millis(500),
+        activity_cancellation_grace_period: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    test.provider.fail_next_renew_work_item_lock_permanent(1);
+    test.provider.fail_next_abandon_work_item_retryable(1);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("retryable abandon failure must still redeliver after lock expiry");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "after-expiry"
+    ));
+    assert_eq!(execution_count.load(Ordering::SeqCst), 2);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 1);
+
+    let calls = test.provider.work_item_calls();
+    let [
+        WorkItemCall::Abandon { token: abandoned },
+        WorkItemCall::Ack {
+            token: redelivered,
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("Expected failed abandon then redelivered completion: {calls:?}");
+    };
+    assert_ne!(abandoned, redelivered);
+    assert_eq!(result, "after-expiry");
+
+    let events = captured.lock().unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event.level == tracing::Level::WARN
+                && event
+                    .message
+                    .contains("Failed to abandon cancelled activity work item; waiting for lock expiry")
+        }),
+        "Retryable abandon failure on cancellation must log a warning"
+    );
+}
+
+#[tokio::test]
+async fn worker_drops_ok_returned_during_cancellation_grace_and_abandons_live_lock() {
+    let execution_count = Arc::new(AtomicU32::new(0));
+    let counter = execution_count.clone();
+    let activities = ActivityRegistry::builder()
+        .register("CountingActivity", move |ctx: ActivityContext, _input: String| {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ctx.cancelled().await;
+                    return Ok("cancelled-stub".to_string());
+                }
+                Ok("real-result".to_string())
+            }
+        })
+        .build();
+    let options = runtime::RuntimeOptions {
+        worker_concurrency: 1,
+        orchestration_concurrency: 1,
+        worker_lock_timeout: Duration::from_secs(60),
+        worker_lock_renewal_buffer: Duration::from_secs(59),
+        activity_cancellation_grace_period: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let test = AckTest::with_options(activities, options).await;
+    test.provider.fail_next_renew_work_item_lock_permanent(1);
+    test.start().await;
+
+    let status = test
+        .finish_within(Duration::from_secs(6))
+        .await
+        .expect("cancelled Ok stub must be dropped and redelivered");
+    assert!(matches!(
+        status,
+        runtime::OrchestrationStatus::Completed { output, .. } if output == "real-result"
+    ));
+    assert_eq!(execution_count.load(Ordering::SeqCst), 2);
+    assert_eq!(test.rt.metrics_snapshot().unwrap().activity_infra_errors, 0);
+
+    let calls = test.provider.work_item_calls();
+    let [
+        WorkItemCall::Abandon { token: abandoned },
+        WorkItemCall::Ack {
+            token: redelivered,
+            completion: Some(WorkItem::ActivityCompleted { result, .. }),
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("Expected fenced abandon followed by redelivered real completion: {calls:?}");
+    };
+    assert_ne!(abandoned, redelivered);
+    assert_eq!(result, "real-result");
 }

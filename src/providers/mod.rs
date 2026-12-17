@@ -1911,7 +1911,8 @@ pub trait Provider: Any + Send + Sync {
     ///
     /// Called by worker dispatcher's activity manager task:
     /// - Renewal interval calculated based on lock timeout
-    /// - On error: triggers cancellation token (entry may have been removed/invalidated for cancellation)
+    /// - On retryable error: retries with bounded backoff while time remains before lease expiry
+    /// - On permanent error or exhausted lease: triggers cancellation token (entry may have been removed/invalidated for cancellation)
     /// - Stops automatically when activity completes or worker crashes
     async fn renew_work_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError>;
 

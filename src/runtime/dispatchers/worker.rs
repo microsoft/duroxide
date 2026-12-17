@@ -169,6 +169,8 @@ struct ActivityWorkContext {
     session_id: Option<String>,
     /// Optional activity tag for worker specialization
     tag: Option<String>,
+    /// Monotonic timestamp when this work item's initial lease was acquired
+    lease_acquired_at: tokio::time::Instant,
 }
 
 // ============================================================================
@@ -336,10 +338,12 @@ async fn process_next_work_item(
         result = fetch => result?,
     };
 
+    // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla FetchWorkItem
     let (item, token, attempt_count) = match fetched {
         Some(result) => result,
         None => return Ok(false),
     };
+    let lease_acquired_at = tokio::time::Instant::now();
 
     let item_serialized = serde_json::to_string(&item).unwrap_or_default();
 
@@ -393,6 +397,7 @@ async fn process_next_work_item(
                 worker_id: worker_id.to_string(),
                 session_id,
                 tag,
+                lease_acquired_at,
             };
 
             // Cancellation is detected during lock renewal (lock stealing).
@@ -496,6 +501,7 @@ async fn execute_activity(rt: &Arc<Runtime>, activities: &Arc<registry::Activity
         rt.options.worker_lock_timeout,
         rt.options.worker_lock_renewal_buffer,
         rt.options.activity_cancellation_grace_period,
+        ctx.lease_acquired_at,
         cancellation_token.clone(),
     );
 
@@ -655,6 +661,7 @@ async fn run_activity_with_cancellation(
             }
         }
         _ = cancellation_token.cancelled() => {
+            // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla HandlerFinishOrAbortOnCancel
             // Handle cancellation: wait grace period, then drop result
             let grace = rt.options.activity_cancellation_grace_period;
 
@@ -687,18 +694,8 @@ async fn run_activity_with_cancellation(
             let duration_seconds = start_time.elapsed().as_secs_f64();
             rt.record_activity_execution(&ctx.activity_name, "cancelled", duration_seconds, 0, ctx.tag.as_deref());
 
-            // Renewal errors can falsely signal cancellation; retrying ack(None) could delete live work.
-            let result = rt.history_store.ack_work_item(&ctx.lock_token, None).await;
-            if let Err(e) = &result {
-                tracing::warn!(
-                    target: "duroxide::runtime",
-                    instance = %ctx.instance,
-                    activity_id = %ctx.activity_id,
-                    error = %e,
-                    "Failed to ack cancelled activity work item"
-                );
-            }
-            (result.map_err(ActivityAckError::Failed), ActivityOutcome::Cancelled)
+            abandon_cancelled_activity(rt, ctx).await;
+            (Ok(()), ActivityOutcome::Cancelled)
         }
     }
 }
@@ -851,6 +848,7 @@ async fn ack_activity_completion_with_retry(
     ctx: &ActivityWorkContext,
     completion: WorkItem,
 ) -> Result<(), ActivityAckError> {
+    // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla AckCompletionOk, AckCompletionCommitReplyLost, AckCompletionFailRetryable, AckCompletionFailPermanent
     let mut attempt = 1;
     loop {
         match rt
@@ -1061,6 +1059,7 @@ async fn abandon_after_activity_failure(
     delay: Duration,
     ignore_attempt: bool,
 ) -> bool {
+    // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla AbandonAfterAckFailure
     let result = rt
         .history_store
         .abandon_work_item(&ctx.lock_token, Some(delay), ignore_attempt)
@@ -1077,9 +1076,70 @@ async fn abandon_after_activity_failure(
     result.is_ok()
 }
 
+/// Abandon a cancelled activity's work item under its lock token instead of deleting it.
+///
+/// If cancellation was genuine (lock stolen by the orchestrator) or the lease expired,
+/// the fenced abandon returns a permanent error and does nothing. If cancellation was
+/// triggered by a renewal failure while the lock is still valid, abandoning releases the
+/// row for redelivery instead of deleting live work.
+async fn abandon_cancelled_activity(rt: &Arc<Runtime>, ctx: &ActivityWorkContext) {
+    // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla AbandonOnCancelOk, AbandonOnCancelCommitReplyLost, AbandonOnCancelPermanentErr, AbandonOnCancelRetryableErr
+    match rt
+        .history_store
+        .abandon_work_item(&ctx.lock_token, Some(CANCELLED_ACTIVITY_ABANDON_DELAY), false)
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                target: "duroxide::runtime",
+                instance = %ctx.instance,
+                execution_id = %ctx.execution_id,
+                activity_name = %ctx.activity_name,
+                activity_id = %ctx.activity_id,
+                worker_id = %ctx.worker_id,
+                "Cancelled activity lock was still held; abandoned work item for redelivery"
+            );
+        }
+        Err(e) if !e.is_retryable() => {
+            tracing::debug!(
+                target: "duroxide::runtime",
+                instance = %ctx.instance,
+                execution_id = %ctx.execution_id,
+                activity_name = %ctx.activity_name,
+                activity_id = %ctx.activity_id,
+                worker_id = %ctx.worker_id,
+                error = %e,
+                "Cancelled activity work item already removed or reassigned"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "duroxide::runtime",
+                instance = %ctx.instance,
+                execution_id = %ctx.execution_id,
+                activity_name = %ctx.activity_name,
+                activity_id = %ctx.activity_id,
+                worker_id = %ctx.worker_id,
+                error = %e,
+                "Failed to abandon cancelled activity work item; waiting for lock expiry"
+            );
+            rt.record_activity_infra_error();
+        }
+    }
+}
+
 // ============================================================================
 // Activity Manager (Lock Renewal + Cancellation Detection)
 // ============================================================================
+
+/// Initial backoff delay before retrying a retryable activity lock renewal failure.
+const INITIAL_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Maximum backoff delay between retries of a retryable activity lock renewal failure.
+const MAX_RENEWAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Visibility delay when abandoning a cancelled activity whose lock is still valid.
+const CANCELLED_ACTIVITY_ABANDON_DELAY: Duration = Duration::from_millis(100);
 
 /// Calculate the renewal interval based on lock timeout and buffer settings.
 ///
@@ -1101,6 +1161,7 @@ fn calculate_renewal_interval(lock_timeout: Duration, buffer: Duration) -> Durat
 /// Spawn a background task to manage an in-flight activity.
 ///
 /// Handles: lock renewal, cancellation detection, and cancellation signaling.
+#[allow(clippy::too_many_arguments)]
 fn spawn_activity_manager(
     runtime: &Arc<Runtime>,
     store: Arc<dyn crate::providers::Provider>,
@@ -1108,6 +1169,7 @@ fn spawn_activity_manager(
     lock_timeout: Duration,
     buffer: Duration,
     grace_period: Duration,
+    lease_acquired_at: tokio::time::Instant,
     cancellation_token: CancellationToken,
 ) -> AbortOnDropHandle<()> {
     let renewal_interval = calculate_renewal_interval(lock_timeout, buffer);
@@ -1122,7 +1184,7 @@ fn spawn_activity_manager(
     );
 
     // Note: grace_period is passed but not used here - the grace period waiting
-    // is handled by handle_activity_cancellation() after this task signals cancellation.
+    // is handled by run_activity_with_cancellation() after this task signals cancellation.
     // This task's only jobs are: (1) renew locks, (2) detect terminal state and signal.
     let _ = grace_period;
 
@@ -1131,15 +1193,22 @@ fn spawn_activity_manager(
     // node steal the work item and execute it twice. The owning worker stops this
     // task instead (this handle aborts on drop).
     AbortOnDropHandle::new(runtime.clone().spawn_tracked(TaskRole::ActivityManager, async move {
-        let mut interval = tokio::time::interval(renewal_interval);
-        interval.tick().await; // Skip first immediate tick
+        // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla RenewStart, RenewCommitOk, RenewCommitReplyLost, RenewFailRetryable, RenewFailPermanent
+        let mut lease_deadline = lease_acquired_at + lock_timeout;
+        let mut next_renewal_at = lease_acquired_at + renewal_interval;
+        let mut retry_delay = INITIAL_RENEWAL_RETRY_BACKOFF;
 
         loop {
-            interval.tick().await;
+            tokio::time::sleep_until(next_renewal_at).await;
 
+            let attempt_started_at = tokio::time::Instant::now();
             match store.renew_work_item_lock(&token, lock_timeout).await {
                 Ok(()) => {
-                    // Lock renewed successfully - orchestration is still running
+                    // Lock renewed successfully - orchestration is still running.
+                    // Anchor the new deadline conservatively to attempt_started_at.
+                    lease_deadline = attempt_started_at + lock_timeout;
+                    next_renewal_at = attempt_started_at + renewal_interval;
+                    retry_delay = INITIAL_RENEWAL_RETRY_BACKOFF;
                     tracing::trace!(
                         target: "duroxide::runtime::worker",
                         lock_token = %token,
@@ -1147,8 +1216,34 @@ fn spawn_activity_manager(
                         "Work item lock renewed"
                     );
                 }
+                Err(e) if e.is_retryable() => {
+                    let now = tokio::time::Instant::now();
+                    if let Some(remaining) = lease_deadline.checked_duration_since(now)
+                        && retry_delay < remaining
+                    {
+                        tracing::warn!(
+                            target: "duroxide::runtime::worker",
+                            lock_token = %token,
+                            retry_in_ms = %retry_delay.as_millis(),
+                            remaining_lease_ms = %remaining.as_millis(),
+                            error = %e,
+                            "Work item lock renewal failed (retryable), retrying before lease expiry"
+                        );
+                        next_renewal_at = now + retry_delay;
+                        retry_delay = (retry_delay * 2).min(MAX_RENEWAL_RETRY_BACKOFF);
+                        continue;
+                    }
+                    tracing::info!(
+                        target: "duroxide::runtime::worker",
+                        lock_token = %token,
+                        error = %e,
+                        "Work item lock renewal failed (retryable) with no safe retry window before lease expiry, signaling activity cancellation"
+                    );
+                    cancellation_token.cancel();
+                    break;
+                }
                 Err(e) => {
-                    // Lock renewal failed - activity was cancelled (lock stolen) or lock expired
+                    // Permanent error - activity was cancelled (lock stolen) or lock expired
                     tracing::info!(
                         target: "duroxide::runtime::worker",
                         lock_token = %token,

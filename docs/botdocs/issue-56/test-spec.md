@@ -6,18 +6,15 @@
 
 This plan defines six new RED-to-GREEN regression tests and three approved existing-test updates.
 It also lists the targeted test suites covering touched worker paths and the full local gate command.
-Every test runs on the checked-out `pse-devws10` builder pod with ambient `PG*` and `AZURE_*` variables unset.
 
-## Environment Setup Command
+## Environment Setup
 
-Run every Cargo command in `/workspace/tasks/duroxide-issue-56` on `pse-devws10` with this prefix:
+Use Rust 1.97.1 (`rust-toolchain.toml`) and `cargo-nextest` with the bundled SQLite provider.
+Clear any ambient `PG*` or `AZURE_*` variables before running tests:
 
 ```bash
 unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE \
       AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_FEDERATED_TOKEN_FILE
-export RUSTUP_HOME=/workspace/toolchains/rust-duroxide/rustup
-export CARGO_HOME=/workspace/toolchains/rust-duroxide/cargo
-export PATH="$CARGO_HOME/bin:$PATH"
 ```
 
 ## New Regression Tests (Must Fail Before Fix)
@@ -71,8 +68,8 @@ for cfg in ActivityLockRenewal ActivityLockRenewal_bug \
            ActivityLockRenewal_witness_redeliver \
            ActivityLockRenewal_witness_fenced \
            ActivityLockRenewal_witness_clean_cancel; do
-  /workspace/toolchains/jdk-21/bin/java -XX:+UseParallelGC \
-    -cp /workspace/toolchains/tla/tla2tools.jar tlc2.TLC \
+  java -XX:+UseParallelGC \
+    -cp tla2tools.jar tlc2.TLC \
     -workers auto -deadlock -config "docs/formal/activity-lock-renewal/${cfg}.cfg" \
     docs/formal/activity-lock-renewal/ActivityLockRenewal.tla
 done
