@@ -21,6 +21,10 @@
  *
  * Not modelled:
  * - Multi-activity concurrency on the same worker or session affinity leases.
+ * - Fetch-reply latency between DB locked_until assignment and worker-local
+ *   lease_acquired_at capture (subsequent renewals anchor on attempt_started_at
+ *   before the call; any late first retry fails permanent and falls through to
+ *   fenced abandon and redelivery under at-least-once semantics).
  * - Sub-millisecond wall-clock skew between worker host and database server.
  * - Activity admission deferral (ActivityInvocation::Deferred).
  * - Orchestrator turn lock renewal (orchestration.rs).
@@ -63,9 +67,10 @@ VARIABLES
     wHandlerDone,          \* "none" | "real_ok" | "cancel_err" | "cancel_ok_stub" | "aborted"
     wAckAttempts,          \* 0..MaxAckAttempts
 
-    \* Observability and witness counters
+    \* Observability and witness state
     infraErrorCount,
-    faultInfraCount,
+    hadRetryableAbandonFault,
+    hadAckFailure,
     retryRecovered,        \* TRUE once a worker succeeded on renewal after a retryable error
     falseCancelRedelivered,\* TRUE once a falsely cancelled live item was abandoned and re-fetched
     staleAbandonRejected,  \* TRUE once a stale worker's abandon was fenced off a live owner
@@ -76,7 +81,7 @@ vars == <<
     orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
     wState, wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight, wAttemptStart,
     wHandlerDone, wAckAttempts,
-    infraErrorCount, faultInfraCount,
+    infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
     retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone
 >>
 
@@ -113,7 +118,8 @@ Init ==
     /\ wHandlerDone = [w \in Workers |-> "none"]
     /\ wAckAttempts = [w \in Workers |-> 0]
     /\ infraErrorCount = 0
-    /\ faultInfraCount = 0
+    /\ hadRetryableAbandonFault = FALSE
+    /\ hadAckFailure = FALSE
     /\ retryRecovered = FALSE
     /\ falseCancelRedelivered = FALSE
     /\ staleAbandonRejected = FALSE
@@ -138,7 +144,7 @@ FetchWorkItem(w) ==
            /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCancelled, orchCompleted,
                           wState, wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight,
                           wAttemptStart, wHandlerDone, wAckAttempts,
-                          infraErrorCount, faultInfraCount,
+                          infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                           retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
        ELSE
            /\ dbOwner' = w
@@ -156,7 +162,7 @@ FetchWorkItem(w) ==
            /\ wAckAttempts' = [wAckAttempts EXCEPT ![w] = 0]
            /\ falseCancelRedelivered' = (falseCancelRedelivered \/ (dbAttemptCount > 0 /\ dbOwner = "none"))
            /\ UNCHANGED <<now, rowExists, orchCancelled, orchCompletionQueued, orchCompleted,
-                          orchCompletionKind, infraErrorCount, faultInfraCount,
+                          orchCompletionKind, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                           retryRecovered, staleAbandonRejected, cleanCancelDone>>
 
 \* --------------------------------------------------------------------------
@@ -170,7 +176,7 @@ RenewStart(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wState, wToken, wLeaseDeadline, wRetryDelay, wHandlerDone, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 RenewCommitOk(w) ==
@@ -185,7 +191,7 @@ RenewCommitOk(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wState, wToken, wAttemptStart, wHandlerDone, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* Helper for worker reaction to a retryable renewal error (either before or after DB commit).
@@ -213,7 +219,7 @@ RenewCommitReplyLost(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wToken, wLeaseDeadline, wAttemptStart, wHandlerDone, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 RenewFailRetryable(w) ==
@@ -223,7 +229,7 @@ RenewFailRetryable(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wToken, wLeaseDeadline, wAttemptStart, wHandlerDone, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* Permanent error: either lock genuinely gone/expired, OR a hostile provider
@@ -236,7 +242,7 @@ RenewFailPermanent(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wToken, wLeaseDeadline, wRetryDelay, wAttemptStart, wHandlerDone, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* --------------------------------------------------------------------------
@@ -250,7 +256,7 @@ HandlerCompleteNormally(w) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight, wAttemptStart,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 HandlerFinishOrAbortOnCancel(w, outcome) ==
@@ -262,7 +268,7 @@ HandlerFinishOrAbortOnCancel(w, outcome) ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wToken, wLeaseDeadline, wRetryDelay, wAttemptStart, wAckAttempts,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* --------------------------------------------------------------------------
@@ -279,7 +285,7 @@ CancelCleanupOldAckNone(w) ==
            /\ dbLockedUntil' = 0
            /\ ResetWorker(w)
            /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCancelled, orchCompletionQueued,
-                          orchCompleted, orchCompletionKind, infraErrorCount, faultInfraCount,
+                          orchCompleted, orchCompletionKind, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                           retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
        ELSE
            \* Row gone/expired -> ack(None) fails, logs warnings, records infra error
@@ -288,7 +294,7 @@ CancelCleanupOldAckNone(w) ==
            /\ ResetWorker(w)
            /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                           orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
-                          faultInfraCount, retryRecovered, falseCancelRedelivered, staleAbandonRejected>>
+                          hadRetryableAbandonFault, hadAckFailure, retryRecovered, falseCancelRedelivered, staleAbandonRejected>>
 
 CancelCleanupFaultAckOkStub(w) ==
     /\ Mode = "ack_ok_on_cancel"
@@ -303,7 +309,7 @@ CancelCleanupFaultAckOkStub(w) ==
     /\ orchCompletionKind' = "cancel_ok_stub"
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCancelled, orchCompleted,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 CancelCleanupUnfencedAbandon(w) ==
@@ -315,7 +321,7 @@ CancelCleanupUnfencedAbandon(w) ==
     /\ dbLockedUntil' = 0
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbAttemptCount, nextToken, orchCancelled, orchCompletionQueued,
-                   orchCompleted, orchCompletionKind, infraErrorCount, faultInfraCount,
+                   orchCompleted, orchCompletionKind, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AbandonOnCancelOk(w) ==
@@ -328,7 +334,7 @@ AbandonOnCancelOk(w) ==
     /\ dbLockedUntil' = 0
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbAttemptCount, nextToken, orchCancelled, orchCompletionQueued,
-                   orchCompleted, orchCompletionKind, infraErrorCount, faultInfraCount,
+                   orchCompleted, orchCompletionKind, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AbandonOnCancelCommitReplyLost(w) ==
@@ -340,10 +346,10 @@ AbandonOnCancelCommitReplyLost(w) ==
     /\ dbLockToken' = 0
     /\ dbLockedUntil' = 0
     /\ infraErrorCount' = infraErrorCount + 1
-    /\ faultInfraCount' = faultInfraCount + 1
+    /\ hadRetryableAbandonFault' = TRUE
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbAttemptCount, nextToken, orchCancelled, orchCompletionQueued,
-                   orchCompleted, orchCompletionKind,
+                   orchCompleted, orchCompletionKind, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AbandonOnCancelPermanentErr(w) ==
@@ -356,16 +362,16 @@ AbandonOnCancelPermanentErr(w) ==
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
-                   faultInfraCount, retryRecovered, falseCancelRedelivered>>
+                   hadRetryableAbandonFault, hadAckFailure, retryRecovered, falseCancelRedelivered>>
 
 AbandonOnCancelRetryableErr(w) ==
     /\ Mode \in {"fix", "infra_err_on_perm_abandon", "ack_ok_on_cancel"}
     /\ wState[w] = "cancel_cleanup"
     /\ infraErrorCount' = infraErrorCount + 1
-    /\ faultInfraCount' = faultInfraCount + 1
+    /\ hadRetryableAbandonFault' = TRUE
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
-                   orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
+                   orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* --------------------------------------------------------------------------
@@ -382,7 +388,7 @@ AckCompletionOk(w) ==
     /\ orchCompletionKind' = "real_ok"
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCancelled, orchCompleted,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AckCompletionCommitReplyLost(w) ==
@@ -402,7 +408,7 @@ AckCompletionCommitReplyLost(w) ==
            /\ wRenewInFlight' = [wRenewInFlight EXCEPT ![w] = FALSE]
            /\ UNCHANGED <<wToken, wLeaseDeadline, wRetryDelay, wAttemptStart, wHandlerDone, wAckAttempts>>
     /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCancelled, orchCompleted,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AckCompletionFailRetryable(w) ==
@@ -416,7 +422,7 @@ AckCompletionFailRetryable(w) ==
            /\ UNCHANGED <<wToken, wLeaseDeadline, wRetryDelay, wAttemptStart, wHandlerDone, wAckAttempts>>
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AckCompletionFailPermanent(w) ==
@@ -425,12 +431,12 @@ AckCompletionFailPermanent(w) ==
     /\ IF wAckAttempts[w] > 0 THEN
            \* Uncertain outcome after retry: do not abandon or record infra error
            /\ ResetWorker(w)
-           /\ UNCHANGED <<infraErrorCount, faultInfraCount>>
+           /\ UNCHANGED <<infraErrorCount, hadRetryableAbandonFault, hadAckFailure>>
        ELSE
            /\ wState' = [wState EXCEPT ![w] = "ack_failed_abandon"]
            /\ wRenewInFlight' = [wRenewInFlight EXCEPT ![w] = FALSE]
            /\ UNCHANGED <<wToken, wLeaseDeadline, wRetryDelay, wAttemptStart, wHandlerDone, wAckAttempts,
-                          infraErrorCount, faultInfraCount>>
+                          infraErrorCount, hadRetryableAbandonFault, hadAckFailure>>
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
@@ -444,10 +450,10 @@ AbandonAfterAckFailure(w) ==
        ELSE
            /\ UNCHANGED <<dbOwner, dbLockToken, dbLockedUntil>>
     /\ infraErrorCount' = infraErrorCount + 1
-    /\ faultInfraCount' = faultInfraCount + 1
+    /\ hadAckFailure' = TRUE
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbAttemptCount, nextToken, orchCancelled, orchCompletionQueued,
-                   orchCompleted, orchCompletionKind,
+                   orchCompleted, orchCompletionKind, hadRetryableAbandonFault,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 \* --------------------------------------------------------------------------
@@ -464,7 +470,7 @@ OrchestratorCancel ==
     /\ dbLockedUntil' = 0
     /\ UNCHANGED <<now, dbAttemptCount, nextToken, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wState, wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight, wAttemptStart,
-                   wHandlerDone, wAckAttempts, infraErrorCount, faultInfraCount,
+                   wHandlerDone, wAckAttempts, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 OrchestratorConsumeCompletion ==
@@ -475,7 +481,7 @@ OrchestratorConsumeCompletion ==
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionKind,
                    wState, wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight, wAttemptStart,
-                   wHandlerDone, wAckAttempts, infraErrorCount, faultInfraCount,
+                   wHandlerDone, wAckAttempts, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 AdvanceClock ==
@@ -484,7 +490,7 @@ AdvanceClock ==
     /\ UNCHANGED <<rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
                    wState, wToken, wLeaseDeadline, wRetryDelay, wRenewInFlight, wAttemptStart,
-                   wHandlerDone, wAckAttempts, infraErrorCount, faultInfraCount,
+                   wHandlerDone, wAckAttempts, infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 WorkerCrash(w) ==
@@ -492,7 +498,7 @@ WorkerCrash(w) ==
     /\ ResetWorker(w)
     /\ UNCHANGED <<now, rowExists, dbOwner, dbLockToken, dbLockedUntil, dbAttemptCount, nextToken,
                    orchCancelled, orchCompletionQueued, orchCompleted, orchCompletionKind,
-                   infraErrorCount, faultInfraCount,
+                   infraErrorCount, hadRetryableAbandonFault, hadAckFailure,
                    retryRecovered, falseCancelRedelivered, staleAbandonRejected, cleanCancelDone>>
 
 Next ==
@@ -550,7 +556,8 @@ TypeOK ==
         /\ wHandlerDone[w] \in {"none", "real_ok", "cancel_err", "cancel_ok_stub", "aborted"}
         /\ wAckAttempts[w] \in 0..MaxAckAttempts
     /\ infraErrorCount >= 0
-    /\ faultInfraCount >= 0
+    /\ hadRetryableAbandonFault \in BOOLEAN
+    /\ hadAckFailure \in BOOLEAN
 
 \* Promise 1: An uncancelled, incomplete activity is never lost from both queues.
 NoLostActivity ==
@@ -571,10 +578,11 @@ LiveLeaseOwnership ==
 NoBogusCancelCompletion ==
     orchCompletionKind /= "cancel_ok_stub"
 
-\* Promise 4: Every recorded infra error corresponds to a real infra/ack fault,
-\* never a normal permanent lock-stolen error during cancellation cleanup.
+\* Promise 4: In any run where the orchestration genuinely cancelled the activity
+\* and no retryable abandon fault or completion-ack failure occurred, the worker
+\* records zero activity infrastructure errors.
 NoInfraErrorOnCleanCancel ==
-    infraErrorCount <= faultInfraCount
+    (orchCancelled /\ ~hadRetryableAbandonFault /\ ~hadAckFailure) => (infraErrorCount = 0)
 
 \* --------------------------------------------------------------------------
 \* Non-Vacuity Witness Canaries (negated; TLC must find a counterexample)

@@ -260,7 +260,8 @@ async fn user_cleanup_cancellation_preserves_original_worker_and_single_ack() {
         until(|| f.hooks.hits(entered_fetch) > fetches_while_running).await;
         assert_eq!(f.hooks.hits(entered_ack), previous_enters);
         assert_eq!(f.hooks.hits(returned_ack), previous_returns);
-        // Cancellation abandons under its lock token without calling ack_work_item.
+        // Cancellation abandons under its lock token without calling ack_work_item;
+        // test_hooks::ProviderOperation does not hook abandon_work_item (covered by worker_reliability_test).
         assert_eq!(f.hooks.hits(committed_ack), previous_commits);
         let history = f.inner.read(&instance).await.unwrap();
         assert!(history.iter().any(|event| matches!(&event.kind,

@@ -14,6 +14,7 @@ No public types, traits, options, or storage schemas change.
 |---|---|
 | `src/runtime/dispatchers/worker.rs` | Retry retryable renewal errors within `lease_deadline`; replace `ack_work_item(token, None)` with fenced `abandon_cancelled_activity`; add `TLA+:` annotations. |
 | `src/providers/mod.rs` | Update `renew_work_item_lock` doc comment to describe retryable error retries before cancellation. |
+| `docs/provider-implementation-guide.md` | Replace the removed `ack_work_item(token, None)` cancellation paragraph with fenced abandon, renewal retry, and permanent-error provider contract rules. |
 | `docs/formal/activity-lock-renewal/ActivityLockRenewal.tla` | Directed finite TLA+ model of renewal, retry, cancellation, fenced abandon, ack, expiry, and crashes. |
 | `docs/formal/activity-lock-renewal/*.cfg` | Exhaustive safety config (`fix`), bug reproduction config (`old`), fault-injection configs, and non-vacuity witness configs. |
 | `docs/formal/activity-lock-renewal/README.md` | Packet usage, commands, assumptions, and "Not modelled" list. |
@@ -30,7 +31,7 @@ No public types, traits, options, or storage schemas change.
 2. Model each provider call as an atomic step with hostile outcomes: commit-ok, commit-reply-lost (retryable error after DB commit), fail-retryable, and fail-permanent.
    Include a misclassified permanent error on a live lock.
 3. Model worker crash, lock expiry, redelivery to `w2`, and orchestrator lock-stealing cancellation.
-4. Write invariants over state predicates: `TypeOK`, `NoLostActivity`, `NoStaleOwnerSteal`, `NoBogusCancelCompletion`, `NoInfraErrorOnCleanCancel`.
+4. Write invariants over state predicates: `TypeOK`, `NoLostActivity`, `LiveLeaseOwnership`, `NoBogusCancelCompletion`, `NoInfraErrorOnCleanCancel`.
 5. Run exhaustive TLC using OpenJDK 21 and `tla2tools.jar` v1.7.4 across:
    - `ActivityLockRenewal.cfg` (`Mode = "fix"`): must pass with 0 errors and `distinct states > 0`.
    - `ActivityLockRenewal_bug.cfg` (`Mode = "old_ack_none"`): must fail `NoLostActivity` with the issue #56 trace.
@@ -40,12 +41,12 @@ No public types, traits, options, or storage schemas change.
 
 ### Step 2 — Add Additive Test Helpers and RED Tests
 
-1. In `tests/common/fault_injection.rs`, extend `FailingProvider` with additive fields and methods without altering any existing method contract:
+1. In `tests/common/fault_injection.rs`, extend `FailingProvider` with purely additive fields and methods without altering any existing line or method contract:
    - `fail_next_renew_work_item_lock_retryable(&self, count: u32)`
    - `fail_next_renew_work_item_lock_permanent(&self, count: u32)`
    - `renew_work_item_lock_calls(&self) -> u32`
    - `fail_next_abandon_work_item_retryable(&self, count: u32)`
-   - Keep `fail_next_renew_work_item_lock(&self)` delegating to `fail_next_renew_work_item_lock_retryable(1)`.
+   - Keep `fail_next_renew_work_item_lock` and its `AtomicBool` field verbatim.
 2. Append the six new regression tests from `test-spec.md` to `tests/worker_reliability_test.rs`.
 3. Run the six new tests against unmodified `src/runtime/dispatchers/worker.rs` and confirm every one fails for the expected pre-fix reason.
 
@@ -80,9 +81,9 @@ Apply only the three test updates authorized in `design-spec.md` ("Rules Relaxed
 2. `tests/worker_reliability_test.rs`: `worker_redelivers_after_transient_renewal_and_cancellation_ack_failures`
 3. `tests/user_cleanup_tests.rs`: `user_cleanup_cancellation_preserves_original_worker_and_single_ack`
 
-### Step 5 — Verify, Format, Lint, and Seal Diff
+### Step 5 — Verify, Format, and Lint
 
 1. Run all targeted tests in `test-spec.md` until green.
 2. Run `cargo fmt --all --check` and `cargo clippy --all-targets --all-features -- -D warnings`.
 3. Re-check `TLA+:` annotations against `CORRESPONDENCE.md` and confirm TLC receipts match the final code.
-4. Commit with bot identity (`waldemort-auto[bot]`) and seal `issue-56-review-r1.diff`.
+4. Run the full local test suite (`./run-tests.sh` and `cargo test --doc --all-features`).

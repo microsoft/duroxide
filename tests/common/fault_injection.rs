@@ -720,6 +720,7 @@ pub struct FailingProvider {
     fail_next_ack_orchestration_item: AtomicBool,
     fail_next_fetch_orchestration_item: AtomicBool,
     fail_next_fetch_work_item: AtomicBool,
+    fail_next_renew_work_item_lock: AtomicBool,
     retryable_renew_work_item_lock_failures: AtomicU32,
     permanent_renew_work_item_lock_failures: AtomicU32,
     renew_work_item_lock_calls: AtomicU32,
@@ -740,6 +741,7 @@ impl FailingProvider {
             fail_next_ack_orchestration_item: AtomicBool::new(false),
             fail_next_fetch_orchestration_item: AtomicBool::new(false),
             fail_next_fetch_work_item: AtomicBool::new(false),
+            fail_next_renew_work_item_lock: AtomicBool::new(false),
             retryable_renew_work_item_lock_failures: AtomicU32::new(0),
             permanent_renew_work_item_lock_failures: AtomicU32::new(0),
             renew_work_item_lock_calls: AtomicU32::new(0),
@@ -783,7 +785,7 @@ impl FailingProvider {
     }
 
     pub fn fail_next_renew_work_item_lock(&self) {
-        self.fail_next_renew_work_item_lock_retryable(1);
+        self.fail_next_renew_work_item_lock.store(true, Ordering::SeqCst);
     }
 
     /// Fail the next `count` `renew_work_item_lock` calls with a *retryable* error
@@ -962,11 +964,15 @@ impl Provider for FailingProvider {
 
     async fn renew_work_item_lock(&self, token: &str, extension: Duration) -> Result<(), ProviderError> {
         self.renew_work_item_lock_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_renew_work_item_lock.swap(false, Ordering::SeqCst) {
+            return Err(ProviderError::retryable(
+                "renew_work_item_lock",
+                "simulated transient renewal failure",
+            ));
+        }
         if self
             .retryable_renew_work_item_lock_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                n.checked_sub(1).filter(|_| n > 0)
-            })
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
             .is_ok()
         {
             return Err(ProviderError::retryable(
@@ -976,9 +982,7 @@ impl Provider for FailingProvider {
         }
         if self
             .permanent_renew_work_item_lock_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                n.checked_sub(1).filter(|_| n > 0)
-            })
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
             .is_ok()
         {
             return Err(ProviderError::permanent(
@@ -1000,9 +1004,7 @@ impl Provider for FailingProvider {
         });
         if self
             .retryable_abandon_work_item_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                n.checked_sub(1).filter(|_| n > 0)
-            })
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
             .is_ok()
         {
             return Err(ProviderError::retryable(

@@ -36,6 +36,7 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
 ## Not Modelled
 
 - Multi-activity concurrency on the same worker or session affinity leases.
+- Fetch-reply latency between the provider setting `locked_until` inside `fetch_work_item` and the worker capturing `lease_acquired_at` after `fetch_work_item` returns (subsequent renewals anchor conservatively on `attempt_started_at` before calling `renew_work_item_lock`; if a first retry lands late after expiry, SQLite rejects it as permanent and the worker falls through to fenced abandon and redelivery under at-least-once semantics).
 - Sub-millisecond wall-clock skew between worker host and database server.
 - Activity admission deferral (`ActivityInvocation::Deferred`).
 - Orchestrator turn lock renewal (`src/runtime/dispatchers/orchestration.rs`).

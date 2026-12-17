@@ -674,7 +674,7 @@ async fn run_activity_with_cancellation(
                 worker_id = %ctx.worker_id,
                 activity_tag = ?ctx.tag,
                 grace_ms = %grace.as_millis(),
-                "Orchestration terminated, waiting for activity grace period"
+                "Activity cancellation signaled, waiting for grace period"
             );
 
             // Wait for activity to finish within grace period, or abort it
@@ -1078,10 +1078,11 @@ async fn abandon_after_activity_failure(
 
 /// Abandon a cancelled activity's work item under its lock token instead of deleting it.
 ///
-/// If cancellation was genuine (lock stolen by the orchestrator) or the lease expired,
-/// the fenced abandon returns a permanent error and does nothing. If cancellation was
-/// triggered by a renewal failure while the lock is still valid, abandoning releases the
-/// row for redelivery instead of deleting live work.
+/// If the row was already removed (genuine cancellation via lock stealing) or
+/// reassigned to another worker, the fenced abandon returns a permanent error and
+/// does nothing. If the row still carries this worker's lock token (whether still
+/// valid or expired and not yet claimed), abandoning releases it for redelivery
+/// instead of deleting live work.
 async fn abandon_cancelled_activity(rt: &Arc<Runtime>, ctx: &ActivityWorkContext) {
     // TLA+: docs/formal/activity-lock-renewal/ActivityLockRenewal.tla AbandonOnCancelOk, AbandonOnCancelCommitReplyLost, AbandonOnCancelPermanentErr, AbandonOnCancelRetryableErr
     match rt
@@ -1097,7 +1098,7 @@ async fn abandon_cancelled_activity(rt: &Arc<Runtime>, ctx: &ActivityWorkContext
                 activity_name = %ctx.activity_name,
                 activity_id = %ctx.activity_id,
                 worker_id = %ctx.worker_id,
-                "Cancelled activity lock was still held; abandoned work item for redelivery"
+                "Cancelled activity work item still carried this lock token; abandoned for redelivery"
             );
         }
         Err(e) if !e.is_retryable() => {

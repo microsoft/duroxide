@@ -57,7 +57,7 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-## Formal Verification Command (Gate 1)
+## Formal Verification Command
 
 ```bash
 for cfg in ActivityLockRenewal ActivityLockRenewal_bug \
@@ -75,7 +75,7 @@ for cfg in ActivityLockRenewal ActivityLockRenewal_bug \
 done
 ```
 
-## Full Local Suite Command (Gate F1 at Publish)
+## Full Local Suite Command
 
 ```bash
 ./run-tests.sh
