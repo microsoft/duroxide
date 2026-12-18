@@ -261,26 +261,63 @@ impl Runtime {
             retryable: false,
         };
 
-        // Replace any terminal event emitted earlier in this turn so history has
-        // exactly one terminal event with contiguous event IDs.
-        history_mgr.replace_terminal_with_failed(instance, execution_id, error.clone());
-
-        metadata.status = Some("Failed".to_string());
-        metadata.output = Some(error.display_message());
+        // Remove any terminal event emitted earlier in this turn so cancel breadcrumbs
+        // precede the single replacement OrchestrationFailed with contiguous event IDs.
+        history_mgr.pop_trailing_terminal();
 
         worker_items.clear();
         orchestrator_items.clear();
 
-        // Cancel sub-orchestrations already started in earlier committed turns.
+        // Cancel sub-orchestrations started in earlier committed turns that still have
+        // no result in committed history or this turn's delta, recording breadcrumbs
+        // consistently with the fallback commit path.
         if !is_continue_as_new {
+            let resolved_in_delta: std::collections::HashSet<u64> = history_mgr
+                .delta()
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EventKind::SubOrchestrationCompleted { .. } | EventKind::SubOrchestrationFailed { .. } => {
+                        e.source_event_id
+                    }
+                    _ => None,
+                })
+                .collect();
+            let cancelled_in_delta: std::collections::HashSet<u64> = history_mgr
+                .delta()
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    EventKind::SubOrchestrationCancelRequested { .. } => e.source_event_id,
+                    _ => None,
+                })
+                .collect();
             let outstanding = Self::get_outstanding_schedule_ids(persisted_history.iter());
-            for (_schedule_id, child_suffix) in &outstanding.sub_orchestrations {
+            for (schedule_id, child_suffix) in &outstanding.sub_orchestrations {
+                if resolved_in_delta.contains(schedule_id) {
+                    continue;
+                }
+                if !cancelled_in_delta.contains(schedule_id) {
+                    let breadcrumb_id = history_mgr.next_event_id();
+                    history_mgr.append(Event::with_event_id(
+                        breadcrumb_id,
+                        instance,
+                        execution_id,
+                        Some(*schedule_id),
+                        EventKind::SubOrchestrationCancelRequested {
+                            reason: "parent_failed".to_string(),
+                        },
+                    ));
+                }
                 orchestrator_items.push(WorkItem::CancelInstance {
                     instance: crate::build_child_instance_id(instance, child_suffix),
                     reason: "parent failed".to_string(),
                 });
             }
         }
+
+        history_mgr.append_failed(instance, execution_id, error.clone());
+
+        metadata.status = Some("Failed".to_string());
+        metadata.output = Some(error.display_message());
 
         // Notify parent if this is a sub-orchestration so it does not wait forever.
         let (_, parent_link) = history_mgr.extract_context();
@@ -623,7 +660,10 @@ impl Runtime {
                 .iter()
                 .any(|m| matches!(m, WorkItem::CancelInstance { .. }));
             if has_cancel {
-                let budget = self.options.missing_instance_cancel_max_attempts;
+                let budget = self
+                    .options
+                    .missing_instance_cancel_max_attempts
+                    .min(self.options.max_attempts);
                 if attempt_count < budget {
                     let backoff = missing_instance_cancel_delay(attempt_count);
                     tracing::debug!(

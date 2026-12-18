@@ -358,6 +358,14 @@ pub struct RuntimeOptions {
     /// per attempt, capped at 60s). On attempt `budget`, the cancel is dropped
     /// with a warning and counter increment.
     ///
+    /// **Interaction with `max_attempts`:** attempts collected while waiting count
+    /// toward the batch `attempt_count` checked against `max_attempts` (poison
+    /// detection) once the child's history appears. The runtime clamps the effective
+    /// budget to `missing_instance_cancel_max_attempts.min(max_attempts)` so a
+    /// waiting cancel cannot exceed `max_attempts` and immediately poison the child
+    /// on arrival. Raise `max_attempts` above this value if a delayed start may also
+    /// hit transient turn failures.
+    ///
     /// Default: 10 (9 backoff delays totaling ~4 minutes before drop)
     pub missing_instance_cancel_max_attempts: u32,
 }

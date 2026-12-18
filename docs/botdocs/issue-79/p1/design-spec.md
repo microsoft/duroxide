@@ -93,8 +93,9 @@ Exact file and line citations appear in the Source References table below.
 SQLite hands non-`QueueMessage` batches without history or start to the dispatcher, matching PostgreSQL.
 When a batch has no history error, empty history, and no start, the dispatcher applies one rule:
 
-- If the batch contains `CancelInstance` and `attempt_count < missing_instance_cancel_max_attempts`, abandon it with delay `min(1s * 2^(attempt_count - 1), 60s)`.
-- At `attempt_count >= missing_instance_cancel_max_attempts` (default `10`, about 4 minutes total delay), log a warning, ack empty, and increment `duroxide_missing_instance_cancels_dropped_total`.
+- Compute `budget = missing_instance_cancel_max_attempts.min(max_attempts)` so waiting attempts cannot exceed the poison limit.
+- If the batch contains `CancelInstance` and `attempt_count < budget`, abandon it with delay `min(1s * 2^(attempt_count - 1), 60s)`.
+- At `attempt_count >= budget` (default `10`, about 4 minutes total delay), log a warning, ack empty, and increment `duroxide_missing_instance_cancels_dropped_total`.
 - If the batch contains no `CancelInstance`, log a warning and ack empty at once.
 - On SQLite, an empty ack for a missing instance does not insert a phantom row into `executions`.
 
@@ -120,8 +121,8 @@ Second path for Fix 1 (early cancel before delayed child start):
 
 ### Fix 2: Size-limit failure reply and single terminal event
 
-`fail_orchestration_for_limit` replaces any trailing terminal event in the delta with `OrchestrationFailed`, keeping contiguous event ids.
-After clearing turn messages, it enqueues `CancelInstance` for running children from earlier turns and `SubOrchFailed` for the parent.
+`fail_orchestration_for_limit` removes any trailing terminal event in the delta, clears turn messages, and cancels earlier-committed children that still have no result in history or delta.
+It writes `SubOrchestrationCancelRequested` breadcrumbs for those children when absent from the delta, appends one `OrchestrationFailed` with contiguous event ids, and sends `SubOrchFailed` to the parent.
 
 Same repro for Bug 2:
 
@@ -169,16 +170,25 @@ Same repro for Bug 3:
 
 ---
 
-## (h) Compatibility and Risks
+## (h) Compatibility, Risks, and What This Adds
 
-- **Public surface additions (purely additive):**
-  - `RuntimeOptions::missing_instance_cancel_max_attempts: u32` (default `10`).
-  - `MetricsProvider::record_missing_instance_cancel_dropped(&self)` and `MetricsProvider::missing_instance_cancels_dropped(&self) -> u64`.
-  - Metric counter `duroxide_missing_instance_cancels_dropped_total`.
-  - Provider validation function `duroxide::provider_validations::test_message_for_missing_instance_blocks_no_other_instance`.
-- **No schema migration, no wire-format change, no orchestration version change, and no existing test edited.**
-- **Risk:** A missing-instance batch containing both `CancelInstance` and a non-cancel message waits with the cancel until start or budget expiry.
-  This is safe because delayed rows never block other instances and are dropped together if the instance never starts.
+### What this adds
+
+| Kind | Addition |
+|---|---|
+| `RuntimeOptions` field | `missing_instance_cancel_max_attempts: u32` (default `10`, clamped to `max_attempts`) |
+| `MetricsProvider` methods | `record_missing_instance_cancel_dropped(&self)` and `missing_instance_cancels_dropped(&self) -> u64` |
+| Metric counter | `duroxide_missing_instance_cancels_dropped_total` |
+| `HistoryManager` helpers | `pop_trailing_terminal(&mut self)` and `replace_terminal_with_failed(&mut self, ...)` |
+| Provider validation test | `duroxide::provider_validations::test_message_for_missing_instance_blocks_no_other_instance` |
+| Stress crate build fix | Add `"sqlite"` feature in `sqlite-stress/Cargo.toml` so `./run-stress-tests.sh` compiles after `0.3.0` removed default `sqlite` |
+
+- **Compatibility:** Zero schema migrations, zero wire-format changes, zero orchestration version changes, and zero existing test edits.
+- **Poison interaction:** Attempts accrued while a missing-instance cancel waits count toward the child batch's `attempt_count`.
+  Clamping the cancel budget to `max_attempts` prevents a waiting cancel from immediately poisoning the child upon arrival.
+  If a delayed child may also hit transient turn errors on arrival, raise `max_attempts` above `missing_instance_cancel_max_attempts`.
+- **Mixed batch risk:** A missing-instance batch holding both `CancelInstance` and another message waits with the cancel until start or budget expiry.
+  Delayed rows do not block other instances and drop together if the instance never starts.
 
 ---
 

@@ -185,9 +185,9 @@ impl HistoryManager {
         ));
     }
 
-    /// Replace any trailing terminal event in this turn's delta with `OrchestrationFailed`,
-    /// preserving contiguous event IDs and guaranteeing a single terminal event in history.
-    pub fn replace_terminal_with_failed(&mut self, instance_id: &str, execution_id: u64, details: crate::ErrorDetails) {
+    /// Remove any trailing terminal event in this turn's delta so callers can append
+    /// cleanup breadcrumbs followed by a single replacement terminal event with contiguous IDs.
+    pub fn pop_trailing_terminal(&mut self) {
         while matches!(
             self.delta.last().map(|e| &e.kind),
             Some(
@@ -198,6 +198,12 @@ impl HistoryManager {
         ) {
             self.delta.pop();
         }
+    }
+
+    /// Replace any trailing terminal event in this turn's delta with `OrchestrationFailed`,
+    /// preserving contiguous event IDs and guaranteeing a single terminal event in history.
+    pub fn replace_terminal_with_failed(&mut self, instance_id: &str, execution_id: u64, details: crate::ErrorDetails) {
+        self.pop_trailing_terminal();
         self.append_failed(instance_id, execution_id, details);
     }
 

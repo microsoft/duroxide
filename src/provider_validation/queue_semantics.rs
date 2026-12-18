@@ -780,6 +780,28 @@ pub async fn test_message_for_missing_instance_blocks_no_other_instance<F: Provi
             )
             .await
             .unwrap();
+
+        // Drain the still-visible missing-instance cancel so Part 2 starts with a clean queue.
+        let (leftover, leftover_token, leftover_attempt) = provider
+            .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("provider must still hand missing-instance cancel batch to dispatcher");
+        assert_eq!(leftover.instance, "missing-cancel-inst");
+        assert!(leftover.history.is_empty());
+        assert_eq!(leftover_attempt, 1);
+        provider
+            .ack_orchestration_item(
+                &leftover_token,
+                leftover.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
     }
 
     // --- Part 2: Non-cancel message (ExternalRaised) for missing instance does not block ---
@@ -845,6 +867,27 @@ pub async fn test_message_for_missing_instance_blocks_no_other_instance<F: Provi
             .ack_orchestration_item(
                 &ev_token,
                 ev_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Drain the still-visible missing-instance ExternalRaised batch as well.
+        let (leftover, leftover_token, _attempt) = provider
+            .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("provider must still hand missing-instance ExternalRaised batch to dispatcher");
+        assert_eq!(leftover.instance, "missing-event-inst");
+        assert!(leftover.history.is_empty());
+        provider
+            .ack_orchestration_item(
+                &leftover_token,
+                leftover.execution_id,
                 vec![],
                 vec![],
                 vec![],

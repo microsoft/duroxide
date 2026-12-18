@@ -37,7 +37,8 @@ unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE \
 | `dropped_child_at_completion_does_not_block_queue` | Ported RED | `"dx79-real-b1"` times out as `NotFound` (`orchestrator_queue: 2`). | `"dx79-real-b1"` completes `"hi"`. |
 | `cancel_fetched_before_child_start_waits_and_cancels` | New RED | `"other"` is blocked while child start is hidden behind abandon delay. | `"other"` completes at once; child cancels once its start becomes visible. |
 | `cancel_for_instance_that_never_starts_is_dropped_after_budget` | New RED | Ghost cancel blocks queue and never drops or increments counter. | Other instance completes; cancel drops at budget with warning and counter `1`. |
-| `reply_to_deleted_parent_is_dropped_with_warning` | New RED | Orphan `SubOrchCompleted` blocks queue on SQLite. | Reply drops at once with warning; later instance completes; queue depth `0`. |
+| `reply_to_deleted_parent_is_dropped_with_warning` | New RED | Orphan `SubOrchCompleted` after real `delete_instance` blocks queue on SQLite. | Real parent is created and deleted; late reply drops at once with warning; later instance completes; queue depth `0`. |
+| `missing_instance_cancel_budget_clamped_to_max_attempts` | New RED | Setting `missing_instance_cancel_max_attempts = 10` with `max_attempts = 2` keeps retrying past `max_attempts`. | Effective budget clamps to `max_attempts = 2`; cancel drops at attempt 2 with counter `1`. |
 
 ### Fix 2 and Fix 3 — `tests/limit_and_fallback_reply_tests.rs`
 
@@ -46,7 +47,11 @@ unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE \
 | `child_limit_failure_control` | Control | Passes | Parent completes `"replied:true"`. |
 | `child_limit_failure_sends_reply_to_parent` | Ported RED | Parent returns `"no-reply"` because child sends no `SubOrchFailed`. | Parent returns `"replied:false"`. |
 | `limit_failure_leaves_one_terminal_event` | New RED | Child history holds both `OrchestrationCompleted` and `OrchestrationFailed`. | History holds exactly one terminal event (`OrchestrationFailed`) with contiguous ids. |
+| `limit_failure_cancels_running_child` | New RED | Running child from turn 1 stays `Running` without cancel loop; parent history misses cancel breadcrumb. | Parent fails with `SubOrchestrationCancelRequested` before `OrchestrationFailed`; child ends `Cancelled`. |
+| `limit_failure_does_not_cancel_child_resolved_in_same_turn` | New RED | Child completed in the same failing turn still receives a spurious `CancelInstance`. | Only the still-running sibling receives `CancelInstance` and a cancel breadcrumb. |
 | `fallback_commit_sends_parent_reply_and_cancels` | New RED | Grandparent times out with no reply and running child stays `Running`. | Grandparent receives `Infrastructure` failure; running child ends `Cancelled`. |
+| `fallback_commit_first_turn_preserves_start_and_replies_to_parent` | New RED | First-turn fallback writes `[Failed]` without `#1 Started` and drops parent `SubOrchFailed`. | Child history is `[Started, Failed]` and parent receives `Infrastructure` failure. |
+| `fallback_commit_continue_as_new_first_turn_preserves_start_and_replies_to_parent` | New RED | CAN successor fallback appends to execution 1 history without `#1 Started` in execution 2. | Execution 1 stays `ContinuedAsNew`; execution 2 is `[Started, Failed]`; parent receives `Infrastructure` failure. |
 
 ### Provider Validation — `src/provider_validation/queue_semantics.rs`
 
@@ -79,7 +84,7 @@ cd docs/formal/missing-instance-fetch
 JAVA=/workspace/toolchains/jdk/bin/java TLA_JAR=/workspace/toolchains/tla-tools/tla2tools.jar bash check.sh
 ```
 
-Every positive case must complete exhaustively with 0 errors.
+TLC runs without `-deadlock` (using an explicit `Terminal` self-loop) and checks `Live_NoQueueBlock` and `Live_EarlyCancelDelivers` under weak fairness. Every positive case must complete exhaustively with 0 errors.
 Every reachability witness must emit a trace, and every broken variant must violate its expected invariant.
 
 ---

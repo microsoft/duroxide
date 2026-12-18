@@ -4,16 +4,18 @@ Finite TLA+ model of `microsoft/duroxide#79` Part 1 (Fix 1): orchestrator-queue 
 
 ## Promises Checked
 
-| Invariant | Promise |
-|---|---|
-| `TypeOK` | Every queue, lock, attempt, status, and counter variable stays in its finite domain. |
-| `Inv_NoQueueBlock` | A message for a missing instance never blocks a ready message of another instance. |
-| `Inv_EarlyCancelDelivers` | A cancel whose child start appears within the retry budget is never dropped and cancels that child. |
-| `Inv_DropOnlyAfterBudget` | A cancel is dropped only after reaching the retry budget, never when the child already had history, and increments the drop counter once. |
+| Property | Kind | Promise |
+|---|---|---|
+| `TypeOK` | Invariant | Every queue, lock, attempt, status, crash, and counter variable stays in its finite domain (`cancelAttempts \in 0..(Budget + 1)`). |
+| Deadlock freedom (no `-deadlock`, explicit `Terminal` self-loop) | Safety | No non-terminal state can get stuck with no enabled system transition. |
+| `Live_NoQueueBlock` | Liveness (`WF`) | A message for a missing instance never blocks a ready message of another instance (`<>(otherStatus = "Completed")`), even if `child` never starts and up to `Budget + 1` lock expiries occur. |
+| `Inv_EarlyCancelDelivers` | Invariant | A cancel whose child start appeared within the retry budget is never dropped. |
+| `Live_EarlyCancelDelivers` | Liveness (`WF`) | A cancel whose child start appeared within the retry budget eventually cancels that child. |
+| `Inv_DropOnlyAfterBudget` | Invariant | A cancel is dropped only at `attempt >= Budget`, only when no child start appeared within the budget, and increments the drop counter once. |
 
 ## Recorded TLC Results
 
-Run with OpenJDK 21 and `tla2tools.jar` on `pse-devws7`:
+Run without `-deadlock` using OpenJDK 21 and `tla2tools.jar` on `pse-devws7`:
 
 ```bash
 cd docs/formal/missing-instance-fetch
@@ -22,15 +24,16 @@ JAVA=/workspace/toolchains/jdk/bin/java TLA_JAR=/workspace/toolchains/tla-tools/
 
 | Config | Kind | Mode | Expected | Result | States (generated / distinct) | Depth |
 |---|---|---|---|---|---|---:|
-| `MissingInstanceFetch.cfg` | Positive | `fix` | `PASS` | `PASS` | 409 / 149 | 16 |
-| `MissingInstanceFetch_other_only.cfg` | Positive | `fix` | `PASS` | `PASS` | 15 / 9 | 5 |
-| `MissingInstanceFetch_old_sqlite.cfg` | Broken variant | `old_sqlite` | Reject `Inv_NoQueueBlock` | Rejected (`Inv_NoQueueBlock`) | 75 / 38 | — |
-| `MissingInstanceFetch_old_drop.cfg` | Broken variant | `old_drop` | Reject `Inv_EarlyCancelDelivers` | Rejected (`Inv_EarlyCancelDelivers`) | 126 / 73 | — |
-| `MissingInstanceFetch_old_drop_budget.cfg` | Broken variant | `old_drop` | Reject `Inv_DropOnlyAfterBudget` | Rejected (`Inv_DropOnlyAfterBudget`) | 33 / 26 | — |
-| `Witness_OtherInstanceRuns.cfg` | Witness | `fix` | Trace `Canary_OtherInstanceRuns` | Reached (`Canary_OtherInstanceRuns`) | 159 / 87 | — |
-| `Witness_EarlyCancelDelivers.cfg` | Witness | `fix` | Trace `Canary_EarlyCancelDelivers` | Reached (`Canary_EarlyCancelDelivers`) | 156 / 86 | — |
-| `Witness_CancelDropsAfterBudget.cfg` | Witness | `fix` | Trace `Canary_CancelDropsAfterBudget` | Reached (`Canary_CancelDropsAfterBudget`) | 47 / 28 | — |
-| `Witness_OtherMsgDropped.cfg` | Witness | `fix` | Trace `Canary_OtherMsgDropped` | Reached (`Canary_OtherMsgDropped`) | 15 / 9 | — |
+| `MissingInstanceFetch.cfg` | Positive | `fix` | `PASS` | `PASS` | 1,610 / 602 | 18 |
+| `MissingInstanceFetch_no_start.cfg` | Positive | `fix` | `PASS` | `PASS` | 159 / 94 | 13 |
+| `MissingInstanceFetch_other_only.cfg` | Positive | `fix` | `PASS` | `PASS` | 70 / 43 | 13 |
+| `MissingInstanceFetch_old_sqlite.cfg` | Broken variant | `old_sqlite` | Reject `Live_NoQueueBlock` | Rejected (`Live_NoQueueBlock`) | 101 / 44 | — |
+| `MissingInstanceFetch_old_drop.cfg` | Broken variant | `old_drop` | Reject `Inv_EarlyCancelDelivers` | Rejected (`Inv_EarlyCancelDelivers`) | 121 / 72 | — |
+| `MissingInstanceFetch_old_drop_budget.cfg` | Broken variant | `old_drop` | Reject `Inv_DropOnlyAfterBudget` | Rejected (`Inv_DropOnlyAfterBudget`) | 57 / 40 | — |
+| `Witness_OtherInstanceRuns.cfg` | Witness | `fix` | Trace `Canary_OtherInstanceRuns` | Reached (`Canary_OtherInstanceRuns`) | 197 / 117 | — |
+| `Witness_EarlyCancelDelivers.cfg` | Witness | `fix` | Trace `Canary_EarlyCancelDelivers` | Reached (`Canary_EarlyCancelDelivers`) | 144 / 89 | — |
+| `Witness_CancelDropsAfterBudget.cfg` | Witness | `fix` | Trace `Canary_CancelDropsAfterBudget` | Reached (`Canary_CancelDropsAfterBudget`) | 147 / 94 | — |
+| `Witness_OtherMsgDropped.cfg` | Witness | `fix` | Trace `Canary_OtherMsgDropped` | Reached (`Canary_OtherMsgDropped`) | 65 / 43 | — |
 
 ## What This Discharges
 

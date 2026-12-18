@@ -481,7 +481,38 @@ async fn reply_to_deleted_parent_is_dropped_with_warning() {
     let deleted_parent = "dx79-deleted-parent";
     let real_id = "dx79-after-deleted-parent";
 
-    // Simulate a surviving child delivering SubOrchCompleted after its parent was deleted.
+    let rt = runtime::Runtime::start_with_options(
+        store.clone(),
+        ActivityRegistry::builder().build(),
+        orchestrations,
+        fast_options(),
+    )
+    .await;
+    let client = Client::new(store.clone());
+
+    // Create a real parent orchestration, let it complete, and delete it with delete_instance.
+    client
+        .start_orchestration(deleted_parent, "Echo", "parent-done")
+        .await
+        .unwrap();
+    let initial_parent = client
+        .wait_for_orchestration(deleted_parent, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        matches!(initial_parent, OrchestrationStatus::Completed { .. }),
+        "parent must complete before deletion: {initial_parent:?}"
+    );
+    client.delete_instance(deleted_parent, false).await.unwrap();
+    assert!(
+        matches!(
+            client.get_orchestration_status(deleted_parent).await.unwrap(),
+            OrchestrationStatus::NotFound
+        ),
+        "deleted parent must be NotFound before late child reply arrives"
+    );
+
+    // Deliver a late SubOrchCompleted reply for the deleted parent, followed by a real start.
     store
         .enqueue_for_orchestrator(
             WorkItem::SubOrchCompleted {
@@ -494,15 +525,6 @@ async fn reply_to_deleted_parent_is_dropped_with_warning() {
         )
         .await
         .unwrap();
-
-    let rt = runtime::Runtime::start_with_options(
-        store.clone(),
-        ActivityRegistry::builder().build(),
-        orchestrations,
-        fast_options(),
-    )
-    .await;
-    let client = Client::new(store.clone());
 
     client.start_orchestration(real_id, "Echo", "ok").await.unwrap();
     let real_res = client.wait_for_orchestration(real_id, Duration::from_secs(5)).await;
@@ -548,4 +570,57 @@ async fn reply_to_deleted_parent_is_dropped_with_warning() {
         saw_warn,
         "expected WARN log when dropping reply for deleted parent {deleted_parent}"
     );
+}
+
+/// When `missing_instance_cancel_max_attempts` exceeds `max_attempts`, the effective
+/// retry budget is clamped to `max_attempts` so a waiting cancel never accumulates
+/// enough attempts to immediately poison the child when its start appears.
+#[tokio::test]
+async fn missing_instance_cancel_budget_clamped_to_max_attempts() {
+    let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
+    let orchestrations = OrchestrationRegistry::builder()
+        .register(
+            "Echo",
+            |_ctx: OrchestrationContext, input: String| async move { Ok(input) },
+        )
+        .build();
+
+    let mut opts = fast_options();
+    opts.max_attempts = 2;
+    opts.missing_instance_cancel_max_attempts = 10;
+
+    let rt =
+        runtime::Runtime::start_with_options(store.clone(), ActivityRegistry::builder().build(), orchestrations, opts)
+            .await;
+    let client = Client::new(store.clone());
+
+    client
+        .cancel_instance("dx79-clamped-ghost", "never-started")
+        .await
+        .unwrap();
+
+    // With max_attempts=2, attempt 1 delays 1s and attempt 2 drops the cancel (~1s total).
+    // Without clamping to max_attempts, budget=10 would take ~4 minutes and time out here.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut dropped = 0u64;
+    while Instant::now() < deadline {
+        dropped = rt
+            .observability_handle()
+            .unwrap()
+            .metrics_provider()
+            .missing_instance_cancels_dropped();
+        if dropped >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let depths = client.get_queue_depths().await.unwrap();
+    rt.shutdown(None).await;
+
+    assert_eq!(
+        dropped, 1,
+        "cancel should drop at clamped budget max_attempts=2; dropped={dropped}, depths={depths:?}"
+    );
+    assert_eq!(depths.orchestrator_queue, 0);
 }

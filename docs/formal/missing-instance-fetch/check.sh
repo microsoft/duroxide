@@ -13,7 +13,7 @@ run_case() {
     local out="$TMP/${cfg}.out"
     set +e
     "$JAVA" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
-        -workers auto -deadlock -metadir "$TMP/meta-${cfg}" \
+        -workers auto -metadir "$TMP/meta-${cfg}" \
         -config "$DIR/$cfg" "$DIR/MissingInstanceFetch.tla" >"$out" 2>&1
     local rc=$?
     set -e
@@ -23,7 +23,7 @@ run_case() {
     local depth
     depth=$(grep -E 'The depth of the complete state graph search is' "$out" | tail -n 1 || true)
     local violated
-    violated=$(grep -E 'Invariant .* is violated\.' "$out" | head -n 1 || true)
+    violated=$(grep -E '(Invariant .* is violated\.|Temporal properties were violated\.|Deadlock reached\.)' "$out" | head -n 1 || true)
 
     if [ "$expect" = "PASS" ]; then
         if [ "$rc" -ne 0 ] || ! grep -q "Model checking completed. No error has been found." "$out"; then
@@ -32,6 +32,13 @@ run_case() {
             exit 1
         fi
         echo "OK   $cfg -> PASS | $stats | $depth"
+    elif [ "$expect" = "TEMPORAL" ]; then
+        if [ "$rc" -eq 0 ] || ! grep -q "Temporal properties were violated." "$out"; then
+            echo "FAIL $cfg: expected temporal property violation, got rc=$rc ($violated)"
+            tail -n 30 "$out"
+            exit 1
+        fi
+        echo "OK   $cfg -> REJECTED (Live_NoQueueBlock) | $stats"
     else
         if [ "$rc" -eq 0 ] || ! grep -q "Invariant $expect is violated." "$out"; then
             echo "FAIL $cfg: expected violation of $expect, got rc=$rc ($violated)"
@@ -43,8 +50,9 @@ run_case() {
 }
 
 run_case MissingInstanceFetch.cfg                 PASS
+run_case MissingInstanceFetch_no_start.cfg        PASS
 run_case MissingInstanceFetch_other_only.cfg      PASS
-run_case MissingInstanceFetch_old_sqlite.cfg      Inv_NoQueueBlock
+run_case MissingInstanceFetch_old_sqlite.cfg      TEMPORAL
 run_case MissingInstanceFetch_old_drop.cfg        Inv_EarlyCancelDelivers
 run_case MissingInstanceFetch_old_drop_budget.cfg Inv_DropOnlyAfterBudget
 run_case Witness_OtherInstanceRuns.cfg            Canary_OtherInstanceRuns
@@ -52,4 +60,4 @@ run_case Witness_EarlyCancelDelivers.cfg          Canary_EarlyCancelDelivers
 run_case Witness_CancelDropsAfterBudget.cfg       Canary_CancelDropsAfterBudget
 run_case Witness_OtherMsgDropped.cfg              Canary_OtherMsgDropped
 
-echo "ALL 9 TLC CASES MATCHED EXPECTED OUTCOMES."
+echo "ALL 10 TLC CASES MATCHED EXPECTED OUTCOMES."
