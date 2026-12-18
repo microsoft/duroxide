@@ -1107,16 +1107,17 @@ impl Provider for SqliteProvider {
                     return Ok(None);
                 }
 
-                // Non-QueueMessage items racing with StartOrchestration — release locks
-                // and leave messages in queue for the next poll.
+                // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla ProviderFetchMissing
+                // Hand non-QueueMessage batches for an instance with no history to the dispatcher
+                // (matching PostgreSQL) so the unified dispatcher rule can back off early cancels
+                // and drop other orphan messages without blocking the orchestrator queue.
                 tracing::debug!(
                     target="duroxide::providers::sqlite",
                     instance=%instance_id,
                     message_count=work_items.len(),
-                    "Work items without orchestration context; releasing for retry"
+                    "Work items without orchestration context; handing batch to dispatcher"
                 );
-                tx.rollback().await.ok();
-                return Ok(None);
+                ("Unknown".to_string(), "unknown".to_string(), 1u64, Vec::new())
             }
         };
 
@@ -1228,18 +1229,23 @@ impl Provider for SqliteProvider {
             .map_err(|e| Self::sqlx_to_provider_error("list_instances", e))?;
         }
 
-        // Create execution record if it doesn't exist (idempotent).
-        // INSERT OR IGNORE is correct here: the execution may already exist from a previous
-        // ack cycle (e.g., second turn of the same execution). We only need to ensure the
-        // row exists; we never want to overwrite an existing execution's status.
+        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla AckDropMissing
+        // Create execution record if it doesn't exist (idempotent), except when an empty ack
+        // drops orphan messages for a missing instance (which must leave no phantom row).
+        let writes_execution_state = !history_delta.is_empty()
+            || metadata.orchestration_name.is_some()
+            || metadata.status.is_some()
+            || metadata.pinned_duroxide_version.is_some();
         sqlx::query(
             r#"
             INSERT OR IGNORE INTO executions (instance_id, execution_id, status)
-            VALUES (?, ?, 'Running')
+            SELECT ?1, ?2, 'Running'
+            WHERE ?3 != 0 OR EXISTS (SELECT 1 FROM instances WHERE instance_id = ?1)
             "#,
         )
         .bind(&instance_id)
         .bind(execution_id as i64)
+        .bind(i64::from(writes_execution_state))
         .execute(&mut *tx)
         .await
         .map_err(|e| Self::sqlx_to_provider_error("ack_orchestration_item", e))?;
@@ -2249,6 +2255,7 @@ impl Provider for SqliteProvider {
                 .map_err(|e| Self::sqlx_to_provider_error("abandon_orchestration_item", e))?;
         }
 
+        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla AbandonCancelWithDelay
         // Optionally delay only the messages this fetch locked. Rows that became visible
         // after the fetch (for example a continue-as-new start) keep their visibility.
         if let Some(delay) = delay {

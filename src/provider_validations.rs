@@ -179,10 +179,10 @@ pub use crate::provider_validation::multi_execution::{
 
 #[cfg(feature = "provider-test")]
 pub use crate::provider_validation::queue_semantics::{
-    test_lost_lock_token_handling, test_orphan_queue_messages_dropped, test_timer_delayed_visibility,
-    test_worker_ack_atomicity, test_worker_deferred_item_does_not_starve_ready_work,
-    test_worker_delayed_visibility_skips_future_items, test_worker_item_immediate_visibility,
-    test_worker_peek_lock_semantics, test_worker_queue_fifo_ordering,
+    test_lost_lock_token_handling, test_message_for_missing_instance_blocks_no_other_instance,
+    test_orphan_queue_messages_dropped, test_timer_delayed_visibility, test_worker_ack_atomicity,
+    test_worker_deferred_item_does_not_starve_ready_work, test_worker_delayed_visibility_skips_future_items,
+    test_worker_item_immediate_visibility, test_worker_peek_lock_semantics, test_worker_queue_fifo_ordering,
 };
 
 #[cfg(feature = "provider-test")]

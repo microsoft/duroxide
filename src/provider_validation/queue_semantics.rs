@@ -698,3 +698,162 @@ pub async fn test_orphan_queue_messages_dropped<F: ProviderFactory>(factory: &F)
 
     tracing::info!("✓ Test passed: orphan queue messages dropped, existing instance events kept");
 }
+
+/// Test 5.9: Message for Missing Instance Blocks No Other Instance
+/// Goal: Verify that a non-QueueMessage item (such as CancelInstance or ExternalRaised)
+/// for an instance with no history is returned to the dispatcher (not rolled back in place)
+/// so the dispatcher can delay or drop it without blocking ready messages of other instances.
+pub async fn test_message_for_missing_instance_blocks_no_other_instance<F: ProviderFactory>(factory: &F) {
+    tracing::info!("→ Testing queue semantics: message for missing instance blocks no other instance");
+    let provider = factory.create_provider().await;
+
+    // --- Part 1: CancelInstance for missing instance does not block ready StartOrchestration ---
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::CancelInstance {
+                instance: "missing-cancel-inst".to_string(),
+                reason: "ghost".to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    provider
+        .enqueue_for_orchestrator(start_item("ready-after-cancel"), None)
+        .await
+        .unwrap();
+
+    let (first_item, first_token, first_attempt) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .expect("provider must hand missing-instance cancel batch to dispatcher, not roll back");
+
+    if first_item.instance == "missing-cancel-inst" {
+        assert!(
+            first_item.history.is_empty(),
+            "missing instance should have empty history"
+        );
+        assert_eq!(first_attempt, 1);
+        assert!(
+            first_item
+                .messages
+                .iter()
+                .any(|m| matches!(m, WorkItem::CancelInstance { .. })),
+            "expected CancelInstance in fetched batch"
+        );
+        // Abandon with delay (as dispatcher does for early cancels)
+        provider
+            .abandon_orchestration_item(&first_token, Some(Duration::from_secs(60)), false)
+            .await
+            .unwrap();
+
+        let (second_item, second_token, _attempt) = provider
+            .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("ready instance must be fetchable after missing-instance cancel is delayed");
+        assert_eq!(second_item.instance, "ready-after-cancel");
+        provider
+            .ack_orchestration_item(
+                &second_token,
+                second_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+    } else {
+        assert_eq!(first_item.instance, "ready-after-cancel");
+        provider
+            .ack_orchestration_item(
+                &first_token,
+                first_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+
+    // --- Part 2: Non-cancel message (ExternalRaised) for missing instance does not block ---
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::ExternalRaised {
+                instance: "missing-event-inst".to_string(),
+                name: "Ev".to_string(),
+                data: "payload".to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    provider
+        .enqueue_for_orchestrator(start_item("ready-after-event"), None)
+        .await
+        .unwrap();
+
+    let (ev_item, ev_token, _attempt) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .expect("provider must hand missing-instance ExternalRaised batch to dispatcher");
+
+    if ev_item.instance == "missing-event-inst" {
+        assert!(ev_item.history.is_empty());
+        // Drop by empty ack (as dispatcher does for non-cancel missing-instance messages)
+        provider
+            .ack_orchestration_item(
+                &ev_token,
+                ev_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let (next_item, next_token, _attempt) = provider
+            .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+            .await
+            .unwrap()
+            .expect("ready instance must be fetchable after missing-instance event is dropped");
+        assert_eq!(next_item.instance, "ready-after-event");
+        provider
+            .ack_orchestration_item(
+                &next_token,
+                next_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+    } else {
+        assert_eq!(ev_item.instance, "ready-after-event");
+        provider
+            .ack_orchestration_item(
+                &ev_token,
+                ev_item.execution_id,
+                vec![],
+                vec![],
+                vec![],
+                ExecutionMetadata::default(),
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+
+    tracing::info!("✓ Test passed: message for missing instance blocks no other instance");
+}
