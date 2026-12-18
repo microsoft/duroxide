@@ -1,0 +1,34 @@
+ProtocolCrash	DurableHandles	comparison	PASS	Parent and first child crash around a rollover
+ProtocolTakeover	DurableHandles	comparison	PASS	Two workers, crash, expired lock and rejected stale ack
+ProtocolEcho	DurableHandles	comparison	PASS	Fixed old child, duplicate or reordered replies and system failures
+ProtocolCleanup	DurableHandles	comparison	PASS	Readable poison in gap, fallback and limit after release
+ProtocolCancel	DurableHandles	comparison	PASS	External owner cancellation with carried work and partial visibility
+ProtocolCarry	DurableHandles	comparison	PASS	Three executions, discarded read, explicit release and take
+ProtocolEmpty	DurableHandles	comparison	PASS	Released mark, empty successor and a new seed on slot reuse
+ProtocolRecreate	DurableHandles	comparison	PASS	Delete can miss queued or inflight owned child before lifetime reuse
+ProtocolOrder	DurableHandles	comparison	PASS	Two schedules, both detach orders and later turns in one execution
+ProtocolMixed	DurableHandles	comparison	PASS	Held, dropped and owned work including late attempts beside a detach
+ProtocolSamePos	DurableHandles	comparison	PASS	Carried and fresh handle at one schedule position and ordinal
+ProtocolOrdinary	DurableHandles	comparison	PASS	Ordinary hold, late detach, drop or rollover alongside handle alternatives
+ProtocolLive	DurableHandles	comparison	PASS	Fair dispatch eventually makes an emitted wanted reply readable or unwanted
+ProtocolCrashTrace	DurableHandles	diagnostic	Wit_PCrash	Crash after detach before ack then fresh successful retry
+ProtocolTakeoverTrace	DurableHandles	diagnostic	Wit_PTakeover	Takeover after detach, reject stale worker and start on new attempt
+ProtocolLateTrace	DurableHandles	diagnostic	Wit_PLate	Reject late detach, consume ordinary future and request ordinary cancellation
+ProtocolDropTrace	DurableHandles	diagnostic	Wit_PDrop	Ordinary drop cancels while owned sibling stays wanted
+ProtocolOrderTrace	DurableHandles	diagnostic	Wit_POrder	Detach the second schedule first at ordinal one
+ProtocolCarryTrace	DurableHandles	diagnostic	Wit_PCarry	Carried record settles from old child system failure on successor fetch
+ProtocolSameTrace	DurableHandles	diagnostic	Wit_PSame	Carry seed and reuse ordinal one under another origin
+ProtocolEmptyTrace	DurableHandles	diagnostic	Wit_PEmpty	Two committed starts separated by empty carry use distinct seeds
+ProtocolRecreatedTrace	DurableHandles	diagnostic	Wit_PRecreated	Old echoed reply dropped against matching new origin and ordinal
+ProtocolEarlyStart	DurableHandles	deliberate	Inv_NoEarlyPublish	Enqueue the real start during detach
+ProtocolLateAccepted	DurableHandles	deliberate	Inv_LateRefused	Convert a drained ordinary future into a handle
+ProtocolSlotKey	DurableHandles	deliberate	Inv_DetachOrdinal	Use schedule order instead of detach order
+ProtocolRedraw	DurableHandles	deliberate	Inv_Seed	Redraw despite carried live handle
+ProtocolReuseSeed	DurableHandles	deliberate	Inv_Seed	Repeat the seed in the recreated lifetime
+ProtocolIgnoreSeed	DurableHandles	deliberate	Inv_NoCrossRunLeak	Match only the packed id field of an old reply
+ProtocolLoseStart	DurableHandles	deliberate	Inv_StartNotLost	Omit owned start at rollover
+ProtocolRestart	DurableHandles	deliberate	Inv_StartOnce	Reissue carried child at successor ack
+ProtocolEarlyCancel	DurableHandles	deliberate	Inv_NoCancelWithoutStart	Sweep the terminal turn delta without a committed start
+ProtocolMissCleanup	DurableHandles	deliberate	Inv_OwnerEndCleans	Omit cleanup for pending carried child at owner end
+ProtocolCancelWait	DurableHandles	deliberate	Inv_NoUnaskedCancel	Treat dropping a wait as dropping the original ordinary future
+ProtocolLostFence	DurableHandles	deliberate	Inv_NoStaleCommit	Let expired worker commit after takeover

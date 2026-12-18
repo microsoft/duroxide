@@ -560,7 +560,9 @@ impl Runtime {
     ///
     /// This is used to emit `*CancelRequested` / `*Cancelled` breadcrumbs when an
     /// orchestration reaches a terminal state (Completed, Failed, ContinueAsNew, Cancelled).
-    fn get_outstanding_schedule_ids<'a>(history: impl Iterator<Item = &'a Event>) -> OutstandingSchedules {
+    pub(in crate::runtime) fn get_outstanding_schedule_ids<'a>(
+        history: impl Iterator<Item = &'a Event>,
+    ) -> OutstandingSchedules {
         use std::collections::{HashMap, HashSet};
 
         let mut scheduled_activities: Vec<u64> = Vec::new();
@@ -743,14 +745,14 @@ impl Runtime {
 }
 
 /// Outstanding schedule IDs at an orchestration terminal state.
-struct OutstandingSchedules {
+pub(in crate::runtime) struct OutstandingSchedules {
     /// Activity schedule IDs that are unresolved and uncancelled.
     /// Not used for breadcrumb emission (dispatcher handles via lock-stealing),
     /// but computed for completeness and potential future use.
     #[allow(dead_code)]
-    activities: Vec<u64>,
+    pub(in crate::runtime) activities: Vec<u64>,
     /// Sub-orchestration schedule IDs (with child suffix) that are unresolved and uncancelled.
-    sub_orchestrations: Vec<(u64, String)>,
+    pub(in crate::runtime) sub_orchestrations: Vec<(u64, String)>,
     /// Positional subscription schedule IDs that are unresolved and uncancelled.
     positional_subscriptions: Vec<u64>,
     /// Persistent subscription schedule IDs that are unresolved and uncancelled.
