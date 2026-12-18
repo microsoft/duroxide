@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Breaking Changes - planned 0.3.0
+## [0.3.0] - 2026-12-17
+
+**Release:** <https://crates.io/crates/duroxide/0.3.0>
+
+Includes [#86](https://github.com/microsoft/duroxide/pull/86).
+
+### Breaking Changes
 
 - **SQLx 0.9 dependency upgrade** - Move the optional SQLite provider to
   SQLx 0.9.1 and bundled `libsqlite3-sys` 0.39.1, removing the SQLx 0.8
@@ -22,8 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   core 0.2.1, but does not establish rolling-upgrade or downgrade compatibility.
   Stop and drain all callers, take a consistent backup, and restart only new
   binaries. New 0.3-pinned executions cannot be claimed by default 0.2 workers.
-  See the [upgrade and rollback guidance](README.md#planned-030-upgrade-unreleased).
-  This entry is unreleased; publication remains separately approved.
+  See the [upgrade and rollback guidance](README.md#030-upgrade).
 
 - **SQLite file-backed startup fails closed** - Migration validation and
   application failures now return an error instead of falling back to direct
@@ -31,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   may no longer start. In-memory initialization is unchanged. Migration files
   now use LF checkout endings; no historical SQL or stored checksums are rewritten.
   Keep callers stopped on failure and follow the
-  [upgrade and recovery guidance](README.md#planned-030-upgrade-unreleased).
+  [upgrade and recovery guidance](README.md#030-upgrade).
 
 ## [0.2.1] - 2026-11-25
 
