@@ -9,7 +9,9 @@
 use duroxide::runtime::registry::ActivityRegistry;
 use duroxide::runtime::{self, OrchestrationStatus};
 use duroxide::{ActivityContext, Client, OrchestrationContext, OrchestrationRegistry};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 mod common;
 
@@ -318,10 +320,19 @@ async fn test_status_cancelled() {
 async fn test_status_lifecycle_transitions() {
     let (store, _temp_dir) = common::create_sqlite_store_disk().await;
 
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let activity_started = Arc::clone(&started);
+    let activity_release = Arc::clone(&release);
     let activities = ActivityRegistry::builder()
-        .register("QuickTask", |_ctx: ActivityContext, _: String| async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            Ok("quick".to_string())
+        .register("QuickTask", move |_ctx: ActivityContext, _: String| {
+            let started = Arc::clone(&activity_started);
+            let release = Arc::clone(&activity_release);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok("quick".to_string())
+            }
         })
         .build();
 
@@ -332,7 +343,6 @@ async fn test_status_lifecycle_transitions() {
         .register("LifecycleOrch", orchestration)
         .build();
 
-    // TIMING-SENSITIVE: Test checks status after 50ms, needs fast polling to see Running state
     let options = runtime::RuntimeOptions {
         dispatcher_min_poll_interval: Duration::from_millis(10),
         ..Default::default()
@@ -351,13 +361,17 @@ async fn test_status_lifecycle_transitions() {
         .await
         .unwrap();
 
-    // Brief moment: should be Running
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Keep the started activity blocked until Running has been observed.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("QuickTask should start within five seconds");
     let status = client.get_orchestration_status("test-lifecycle").await.unwrap();
     assert!(
         matches!(status, OrchestrationStatus::Running { .. }),
         "Should be Running after start, got: {status:?}"
     );
+
+    release.notify_one();
 
     // Wait for completion: should be Completed
     let status = client
