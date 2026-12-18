@@ -244,6 +244,7 @@ async fn user_cleanup_cancellation_preserves_original_worker_and_single_ack() {
     Arc::clone(&runtime).start_execution().await.unwrap();
     for occurrence in 0..2 {
         let instance = format!("cancel-{occurrence}");
+        let entered_fetch = LifecyclePoint::ProviderEnter(ProviderOperation::FetchActivity);
         let entered_ack = LifecyclePoint::ProviderEnter(ProviderOperation::AcknowledgeActivity);
         let returned_ack = LifecyclePoint::ProviderReturn(ProviderOperation::AcknowledgeActivity);
         let committed_ack = LifecyclePoint::ProviderCommit(ProviderOperation::AcknowledgeActivity);
@@ -253,11 +254,14 @@ async fn user_cleanup_cancellation_preserves_original_worker_and_single_ack() {
         let client = f.client();
         client.start_orchestration(&instance, "flow", "").await.unwrap();
         bounded(starts.recv()).await.unwrap();
+        let fetches_while_running = f.hooks.hits(entered_fetch);
         client.cancel_instance(&instance, "cancel user activity").await.unwrap();
         until(|| drops.load(Ordering::SeqCst) == occurrence + 1).await;
-        until(|| f.hooks.hits(returned_ack) == previous_returns + 1).await;
-        assert_eq!(f.hooks.hits(entered_ack), previous_enters + 1);
-        // Cancellation steals the SQLite lease; the single ack attempt fails.
+        until(|| f.hooks.hits(entered_fetch) > fetches_while_running).await;
+        assert_eq!(f.hooks.hits(entered_ack), previous_enters);
+        assert_eq!(f.hooks.hits(returned_ack), previous_returns);
+        // Cancellation abandons under its lock token without calling ack_work_item;
+        // test_hooks::ProviderOperation does not hook abandon_work_item (covered by worker_reliability_test).
         assert_eq!(f.hooks.hits(committed_ack), previous_commits);
         let history = f.inner.read(&instance).await.unwrap();
         assert!(history.iter().any(|event| matches!(&event.kind,

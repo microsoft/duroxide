@@ -721,6 +721,10 @@ pub struct FailingProvider {
     fail_next_fetch_orchestration_item: AtomicBool,
     fail_next_fetch_work_item: AtomicBool,
     fail_next_renew_work_item_lock: AtomicBool,
+    retryable_renew_work_item_lock_failures: AtomicU32,
+    permanent_renew_work_item_lock_failures: AtomicU32,
+    renew_work_item_lock_calls: AtomicU32,
+    retryable_abandon_work_item_failures: AtomicU32,
     /// If true, allow failure event commits to succeed even when failing acks
     allow_failure_commits: AtomicBool,
     /// If true, do the actual ack before returning error (for testing post-ack failures)
@@ -738,6 +742,10 @@ impl FailingProvider {
             fail_next_fetch_orchestration_item: AtomicBool::new(false),
             fail_next_fetch_work_item: AtomicBool::new(false),
             fail_next_renew_work_item_lock: AtomicBool::new(false),
+            retryable_renew_work_item_lock_failures: AtomicU32::new(0),
+            permanent_renew_work_item_lock_failures: AtomicU32::new(0),
+            renew_work_item_lock_calls: AtomicU32::new(0),
+            retryable_abandon_work_item_failures: AtomicU32::new(0),
             allow_failure_commits: AtomicBool::new(false),
             ack_then_fail: AtomicBool::new(false),
         }
@@ -778,6 +786,31 @@ impl FailingProvider {
 
     pub fn fail_next_renew_work_item_lock(&self) {
         self.fail_next_renew_work_item_lock.store(true, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` `renew_work_item_lock` calls with a *retryable* error
+    /// while leaving the underlying lock row intact.
+    pub fn fail_next_renew_work_item_lock_retryable(&self, count: u32) {
+        self.retryable_renew_work_item_lock_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` `renew_work_item_lock` calls with a *permanent* error
+    /// while leaving the underlying lock row intact.
+    pub fn fail_next_renew_work_item_lock_permanent(&self, count: u32) {
+        self.permanent_renew_work_item_lock_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    /// Number of `renew_work_item_lock` calls observed so far.
+    pub fn renew_work_item_lock_calls(&self) -> u32 {
+        self.renew_work_item_lock_calls.load(Ordering::SeqCst)
+    }
+
+    /// Fail the next `count` `abandon_work_item` calls with a *retryable* error
+    /// while leaving the underlying lock row intact.
+    pub fn fail_next_abandon_work_item_retryable(&self, count: u32) {
+        self.retryable_abandon_work_item_failures.store(count, Ordering::SeqCst);
     }
 
     /// When set, failure event commits (OrchestrationFailed) will succeed
@@ -930,10 +963,31 @@ impl Provider for FailingProvider {
     }
 
     async fn renew_work_item_lock(&self, token: &str, extension: Duration) -> Result<(), ProviderError> {
+        self.renew_work_item_lock_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_next_renew_work_item_lock.swap(false, Ordering::SeqCst) {
             return Err(ProviderError::retryable(
                 "renew_work_item_lock",
                 "simulated transient renewal failure",
+            ));
+        }
+        if self
+            .retryable_renew_work_item_lock_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ProviderError::retryable(
+                "renew_work_item_lock",
+                "simulated transient renewal failure",
+            ));
+        }
+        if self
+            .permanent_renew_work_item_lock_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ProviderError::permanent(
+                "renew_work_item_lock",
+                "simulated permanent renewal failure",
             ));
         }
         self.inner.renew_work_item_lock(token, extension).await
@@ -948,6 +1002,16 @@ impl Provider for FailingProvider {
         self.work_item_calls.lock().unwrap().push(WorkItemCall::Abandon {
             token: token.to_string(),
         });
+        if self
+            .retryable_abandon_work_item_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ProviderError::retryable(
+                "abandon_work_item",
+                "simulated transient abandon failure",
+            ));
+        }
         self.inner.abandon_work_item(token, delay, ignore_attempt).await
     }
 

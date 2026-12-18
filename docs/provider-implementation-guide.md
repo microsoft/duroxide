@@ -928,9 +928,21 @@ excluding time spent in provider calls. Normal activity completion retains lock
 renewal while acknowledgement is pending. Activities still have at-least-once
 execution semantics; exhausted retries or lost locks can lead to re-execution.
 
-Cancellation acknowledgements (`ack_work_item(token, None)`) are attempted only
-once. If that attempt fails, the worker falls back to abandonment rather than
-retrying the acknowledgement.
+For activity lock renewals (`renew_work_item_lock`), the runtime retries retryable
+errors with bounded exponential backoff (200 ms doubling up to 1 s) while time
+remains before the last known lease deadline. A permanent error or an exhausted
+lease signals activity cancellation immediately.
+
+When an activity is cancelled, the worker does not call `ack_work_item(token, None)`,
+because deleting a still-valid row after a false cancellation would lose the
+activity result permanently. Instead, after waiting up to the cancellation grace
+period, the worker makes one fenced `abandon_work_item(token, Some(100 ms), false)`
+call. Providers must return a **permanent** `ProviderError` from both
+`renew_work_item_lock` and `abandon_work_item` when a lock token is missing
+(cancelled/stolen) or reassigned to another worker; returning a retryable error
+for a missing or reassigned token delays genuine cancellation until lease expiry
+and causes the cancellation abandon to be logged as an activity infrastructure
+error.
 
 A retryable error does not necessarily mean the transaction rolled back: a
 connection failure can leave the commit outcome unknown. If an acknowledgement
