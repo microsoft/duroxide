@@ -32,7 +32,7 @@ unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE AZURE_CLIENT_ID AZURE
 cargo nextest run --all-features --test replay_poll_rule_tests
 
 # 2. Existing replay-engine and version-switch suites
-cargo nextest run --all-features --test replay_engine --test queue_race_upgrade --test cancellation_corner_cases
+cargo nextest run --all-features --test replay_engine_tests --test queue_race_upgrade --test cancellation_corner_cases
 ```
 
 ---
