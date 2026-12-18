@@ -14,13 +14,15 @@ Each step keeps changes minimal, additive, and verified by failing tests first.
 |---|---|
 | `src/runtime/mod.rs` | Add `RuntimeOptions::missing_instance_cancel_max_attempts` (default `10`, documented `max_attempts` clamp) and `Runtime::record_missing_instance_cancel_dropped`. |
 | `src/runtime/observability.rs` | Add `missing_instance_cancels_dropped_atomic`, `record_missing_instance_cancel_dropped`, and `missing_instance_cancels_dropped`. |
-| `src/runtime/state_helpers.rs` | Add `HistoryManager::pop_trailing_terminal` and `HistoryManager::replace_terminal_with_failed`. |
+| `src/runtime/state_helpers.rs` | Add `HistoryManager::pop_trailing_terminal` to pop trailing terminal events before appending cleanup breadcrumbs and `OrchestrationFailed`. |
 | `src/runtime/execution.rs` | Widen `OutstandingSchedules` and `Runtime::get_outstanding_schedule_ids` visibility to `pub(in crate::runtime)`. |
 | `src/providers/sqlite.rs` | Hand non-`QueueMessage` missing-instance batches to dispatcher; skip phantom `executions` row on empty ack; add `TLA+:` annotations. |
 | `src/runtime/dispatchers/orchestration.rs` | Implement Fix 1 missing-instance rule with `TLA+:` annotations, Fix 2 limit-failure reply and single terminal event, and Fix 3 fallback reply and cancels. |
 | `src/provider_validation/queue_semantics.rs` | Add `test_message_for_missing_instance_blocks_no_other_instance`. |
 | `src/provider_validations.rs` | Re-export `test_message_for_missing_instance_blocks_no_other_instance` on its own `pub use` line without reflowing existing exports. |
 | `sqlite-stress/Cargo.toml` | Add `"sqlite"` feature to `duroxide` dependency so `./run-stress-tests.sh` compiles on `0.3.0`. |
+| `src/client/mod.rs` | Update `Client::raise_event` and `Client::cancel_instance` doc comments to match Fix 1 missing-instance behavior. |
+| `docs/provider-implementation-guide.md`, `docs/provider-testing-guide.md`, `docs/metrics-specification.md`, `docs/observability-guide.md` | Document the missing-instance provider rule, new validation test, and `duroxide_missing_instance_cancels_dropped_total` metric. |
 | `tests/sqlite_provider_validations.rs` | Register `test_sqlite_message_for_missing_instance_blocks_no_other_instance`. |
 | `tests/missing_instance_messages_tests.rs` | New test file covering Fix 1 ported scratch tests, controls, and new cases. |
 | `tests/limit_and_fallback_reply_tests.rs` | New test file covering Fix 2 and Fix 3 ported scratch test, control, and new cases. |
@@ -71,14 +73,14 @@ Each step keeps changes minimal, additive, and verified by failing tests first.
 
 ### Step 4: Implement Fix 2 (size-limit reply and single terminal event)
 
-1. Add `HistoryManager::replace_terminal_with_failed` in `src/runtime/state_helpers.rs` to pop any trailing terminal event in `delta` and append `OrchestrationFailed`.
+1. Add `HistoryManager::pop_trailing_terminal` in `src/runtime/state_helpers.rs` to pop any trailing terminal event in `delta` before appending cancel breadcrumbs and `OrchestrationFailed`.
 2. Widen `Runtime::get_outstanding_schedule_ids` visibility to `pub(in crate::runtime)` in `src/runtime/execution.rs`.
 3. Convert `validate_limits` and `fail_orchestration_for_limit` to `async` methods on `Runtime` in `src/runtime/dispatchers/orchestration.rs`.
 4. Inside `fail_orchestration_for_limit`:
    - Call `history_mgr.pop_trailing_terminal()`.
    - Clear `worker_items` and `orchestrator_items`.
    - When `!is_continue_as_new`, find children scheduled in `persisted_history` that have no completion/failure in `persisted_history` or `history_mgr.delta()`.
-   - Append `SubOrchestrationCancelRequested` if absent from the delta and enqueue `CancelInstance` for each such child.
+   - Append `SubOrchestrationCancelRequested { reason: "parent_failed" }` if absent from the delta and enqueue `CancelInstance { reason: "parent failed" }` for each such child.
    - Call `history_mgr.append_failed(instance, execution_id, error.clone())`.
    - Resolve `parent_link` from `history_mgr.extract_context()` and enqueue `SubOrchFailed` to the parent.
    - Update `metadata.status` and `metadata.output`.
@@ -89,7 +91,7 @@ Each step keeps changes minimal, additive, and verified by failing tests first.
 1. In `process_orchestration_item`'s `Err(e)` ack-failure branch in `src/runtime/dispatchers/orchestration.rs`:
    - Build `failure_history_mgr` from `&[]` when `workitem_reader.is_continue_as_new`, else `&item.history`.
    - If `failure_history_mgr.is_empty()`, clone the `#1 OrchestrationStarted` event from `history_mgr.delta()` if present.
-   - When `!workitem_reader.is_continue_as_new`, find running children from `item.history` via `Self::get_outstanding_schedule_ids`, append `SubOrchestrationCancelRequested` breadcrumbs, and enqueue `WorkItem::CancelInstance` for each.
+   - When `!workitem_reader.is_continue_as_new`, find running children from `item.history` via `Self::get_outstanding_schedule_ids`, append `SubOrchestrationCancelRequested { reason: "parent_failed" }` breadcrumbs, and enqueue `WorkItem::CancelInstance { reason: "parent failed" }` for each.
    - Append `OrchestrationFailed` with `execution_id_for_ack`.
    - Extract `parent_link` from `failure_history_mgr.extract_context()`, resolve `parent_execution_id`, and enqueue `WorkItem::SubOrchFailed`.
    - Compute `failure_metadata` with `execution_id_for_ack` and commit via `ack_orchestration_with_changes`.

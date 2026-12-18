@@ -561,7 +561,7 @@ The validation test suite includes the following categories:
    - `test_continue_as_new_creates_new_execution` - ContinueAsNew creates new execution
    - `test_execution_history_persistence` - All executions' history persists independently
 
-6. **Queue Semantics Tests (9 tests)**
+6. **Queue Semantics Tests (10 tests)**
    - `test_worker_queue_fifo_ordering` - Worker items dequeued in FIFO order
    - `test_worker_deferred_item_does_not_starve_ready_work` - Expired deferrals yield to already-ready work for session and non-session fetches, retaining attempt restoration
    - `test_worker_peek_lock_semantics` - Dequeue doesn't remove item until ack
@@ -571,6 +571,7 @@ The validation test suite includes the following categories:
    - `test_worker_delayed_visibility_skips_future_items` - Future-visible worker items skipped
    - `test_worker_item_immediate_visibility` - Worker items immediately visible by default
    - `test_orphan_queue_messages_dropped` - QueueMessage for non-existent instance is dropped; QueueMessage for existing instance is kept
+   - `test_message_for_missing_instance_blocks_no_other_instance` - Non-QueueMessage batch for a missing instance is handed to the dispatcher without blocking ready instances
 
 7. **Instance Creation Tests (4 tests)**
    - `test_instance_creation_via_metadata` - Instances created via ack metadata, not on enqueue

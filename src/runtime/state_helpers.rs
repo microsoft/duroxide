@@ -200,13 +200,6 @@ impl HistoryManager {
         }
     }
 
-    /// Replace any trailing terminal event in this turn's delta with `OrchestrationFailed`,
-    /// preserving contiguous event IDs and guaranteeing a single terminal event in history.
-    pub fn replace_terminal_with_failed(&mut self, instance_id: &str, execution_id: u64, details: crate::ErrorDetails) {
-        self.pop_trailing_terminal();
-        self.append_failed(instance_id, execution_id, details);
-    }
-
     /// Extend delta with multiple events
     pub fn extend(&mut self, events: Vec<Event>) {
         self.delta.extend(events);

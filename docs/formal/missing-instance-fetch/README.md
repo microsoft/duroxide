@@ -8,7 +8,7 @@ Finite TLA+ model of `microsoft/duroxide#79` Part 1 (Fix 1): orchestrator-queue 
 |---|---|---|
 | `TypeOK` | Invariant | Every queue, lock, attempt, status, crash, and counter variable stays in its finite domain (`cancelAttempts \in 0..(Budget + 1)`). |
 | Deadlock freedom (no `-deadlock`, explicit `Terminal` self-loop) | Safety | No non-terminal state can get stuck with no enabled system transition. |
-| `Live_NoQueueBlock` | Liveness (`WF`) | A message for a missing instance never blocks a ready message of another instance (`<>(otherStatus = "Completed")`), even if `child` never starts and up to `Budget + 1` lock expiries occur. |
+| `Live_NoQueueBlock` | Liveness (`WF`) | No permanent block: a message for a missing instance never permanently prevents another instance from completing (`<>(otherStatus = "Completed")`), even if `child` never starts and up to `Budget + 1` lock expiries occur. Running during the backoff window is witnessed by `Witness_OtherInstanceRuns` and verified in wall-clock time by `cancel_fetched_before_child_start_waits_and_cancels`. |
 | `Inv_EarlyCancelDelivers` | Invariant | A cancel whose child start appeared within the retry budget is never dropped. |
 | `Live_EarlyCancelDelivers` | Liveness (`WF`) | A cancel whose child start appeared within the retry budget eventually cancels that child. |
 | `Inv_DropOnlyAfterBudget` | Invariant | A cancel is dropped only at `attempt >= Budget`, only when no child start appeared within the budget, and increments the drop counter once. |

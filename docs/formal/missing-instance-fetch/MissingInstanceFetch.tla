@@ -257,7 +257,7 @@ ProviderFetchOther ==
 
 (* ---- Dispatcher actions ---- *)
 
-\* DispatcherRetryCancel + AbandonCancelWithDelay:
+\* DispatcherRetryCancel:
 \* Missing-instance batch with CancelInstance and attempt < Budget -> abandon with delay.
 DispatcherRetryCancel ==
     /\ Mode = "fix"
@@ -280,7 +280,7 @@ DispatcherRetryCancel ==
         lockExpiries, droppedCounter, startAppearedBeforeBudget
        >>
 
-\* DispatcherDropCancelAtBudget + AckDropMissing:
+\* DispatcherDropCancelAtBudget:
 \* Missing-instance batch with CancelInstance at attempt >= Budget (or attempt 1 in old_drop)
 \* -> ack empty (drop) with warning and increment counter.
 DispatcherDropCancelAtBudget ==
@@ -304,7 +304,7 @@ DispatcherDropCancelAtBudget ==
         lockExpiries, startAppearedBeforeBudget
        >>
 
-\* DispatcherDropOtherMissing + AckDropMissing:
+\* DispatcherDropOtherMissing:
 \* Missing-instance batch with NO CancelInstance and NO Start -> drop at once with warning.
 DispatcherDropOtherMissing ==
     /\ childLocked
@@ -424,8 +424,8 @@ Inv_DropOnlyAfterBudget ==
 
 (* ---- Liveness Properties (User Promises under Weak Fairness) ---- *)
 
-\* Promise 1 (liveness): A message for a missing instance never blocks a ready message
-\* of another instance — "other" always eventually completes, even if "child" never starts.
+\* Promise 1 (liveness): No permanent block — a message for a missing instance never
+\* permanently prevents "other" from completing, even if "child" never starts.
 Live_NoQueueBlock ==
     <>(otherStatus = "Completed")
 

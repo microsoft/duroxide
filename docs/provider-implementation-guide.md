@@ -217,6 +217,8 @@ Work queues hold items waiting to be processed. Each item represents something t
 - `SubOrchCompleted` / `SubOrchFailed` — Child orchestration finished
 - `CancelInstance` — Cancellation requested
 
+**Missing-instance rule (non-`QueueMessage` items):** If a batch for an instance with no persisted history and no `StartOrchestration`/`ContinueAsNew` contains non-`QueueMessage` items (such as `CancelInstance`, `ExternalRaised`, or a late `SubOrchCompleted` for a deleted parent), the provider must lock and return the batch to the dispatcher with empty history (not roll it back in place). The dispatcher backs off `CancelInstance` with exponential delay and drops other missing-instance messages via an empty `ack_orchestration_item`. On an empty ack (no history delta and no execution metadata) for an instance that does not exist in `instances`, the provider must delete the locked queue rows and release the lock without creating a phantom `executions` row.
+
 **Worker Queue items:**
 - `ActivityExecute` — Execute an activity
 

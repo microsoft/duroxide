@@ -1229,7 +1229,7 @@ impl Provider for SqliteProvider {
             .map_err(|e| Self::sqlx_to_provider_error("list_instances", e))?;
         }
 
-        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla AckDropMissing
+        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla DispatcherDropCancelAtBudget, DispatcherDropOtherMissing
         // Create execution record if it doesn't exist (idempotent), except when an empty ack
         // drops orphan messages for a missing instance (which must leave no phantom row).
         let writes_execution_state = !history_delta.is_empty()
@@ -2255,7 +2255,7 @@ impl Provider for SqliteProvider {
                 .map_err(|e| Self::sqlx_to_provider_error("abandon_orchestration_item", e))?;
         }
 
-        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla AbandonCancelWithDelay
+        // TLA+: docs/formal/missing-instance-fetch/MissingInstanceFetch.tla DispatcherRetryCancel
         // Optionally delay only the messages this fetch locked. Rows that became visible
         // after the fetch (for example a continue-as-new start) keep their visibility.
         if let Some(delay) = delay {

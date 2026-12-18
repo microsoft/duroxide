@@ -153,6 +153,7 @@ Same repro for Bug 3:
 ## (f) What the Fix Does Not Cover
 
 - **Hidden child start.** If a start stays hidden past 10 attempts (about 4 minutes), the cancel drops. The child then runs when it starts.
+- **Early external event before visible start.** On SQLite, an event raised before the target start is visible is now dropped with a warning. This can happen while a start waits in unregistered-handler backoff during a rolling deploy.
 - **Orphan `QueueMessage` batches:** SQLite and PostgreSQL keep dropping `QueueMessage`-only batches for missing instances inside the provider, preserving `test_orphan_queue_messages_dropped`.
 - **Parent force-delete while child start is queued:** Delete behavior stays unchanged; a surviving child's late reply to the deleted parent is dropped with a warning by Fix 1.
 - **Handle types, replay poll rule (`H30`), and other repositories:** Deferred to parts `p2`, `p3a`–`p3c`, and later provider/binding PRs.
@@ -179,7 +180,10 @@ Same repro for Bug 3:
 | `RuntimeOptions` field | `missing_instance_cancel_max_attempts: u32` (default `10`, clamped to `max_attempts`) |
 | `MetricsProvider` methods | `record_missing_instance_cancel_dropped(&self)` and `missing_instance_cancels_dropped(&self) -> u64` |
 | Metric counter | `duroxide_missing_instance_cancels_dropped_total` |
-| `HistoryManager` helpers | `pop_trailing_terminal(&mut self)` and `replace_terminal_with_failed(&mut self, ...)` |
+| `HistoryManager` helper | `pop_trailing_terminal(&mut self)` |
+| Stored event value | `SubOrchestrationCancelRequested { reason: "parent_failed" }` on Fix 2 size-limit failure and Fix 3 fallback commit (matches snake_case `"dropped_future"`) |
+| Child cancel reason value | `CancelInstance { reason: "parent failed" }` on Fix 2 and Fix 3, ending child as `Cancelled { reason: "parent failed" }` (matches `"parent canceled"`) |
+| SQLite provider return value | `SqliteProvider::fetch_orchestration_item` returns `OrchestrationItem` with `orchestration_name: "Unknown"` and `version: "unknown"` for missing-instance batches (previously `Ok(None)`) |
 | Provider validation test | `duroxide::provider_validations::test_message_for_missing_instance_blocks_no_other_instance` |
 | Stress crate build fix | Add `"sqlite"` feature in `sqlite-stress/Cargo.toml` so `./run-stress-tests.sh` compiles after `0.3.0` removed default `sqlite` |
 
