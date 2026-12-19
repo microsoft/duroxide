@@ -155,6 +155,7 @@ fn completion_for_different_execution() {
         execution_id: 999, // Wrong - stale execution
         id: 2,
         result: "result".to_string(),
+        handle: None,
     };
     engine.prep_completions(vec![msg]);
 
@@ -269,6 +270,7 @@ fn completion_wrong_execution() {
         execution_id: 999, // Wrong execution
         id: 2,
         result: "result".to_string(),
+        handle: None,
     };
     engine.prep_completions(vec![msg]);
 

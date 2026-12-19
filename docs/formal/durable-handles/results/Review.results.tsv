@@ -1,0 +1,5 @@
+ProtocolLiveReply	DurableHandles	diagnostic	Wit_LiveTrigger	Wit_LiveTrigger	82	12
+ProtocolLiveDetach	DurableHandles	diagnostic	Wit_DetachTrigger	Wit_DetachTrigger	10	12
+ProtocolRefusal	DurableHandles	diagnostic	Wit_PRefusal	Wit_PRefusal	160	12
+ProtocolBadRefusal	DurableHandles	deliberate	Inv_CommitBoundary	Inv_CommitBoundary	21	12
+ProtocolLateCrash	DurableHandles	comparison	PASS	PASS	7129	0

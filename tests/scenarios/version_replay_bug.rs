@@ -315,6 +315,7 @@ fn unit_workitem_reader_completion_only_must_preserve_version() {
         execution_id: 1,
         id: 1,
         result: "result".to_string(),
+        handle: None,
     }];
 
     // History contains OrchestrationStarted with ALL fields populated
@@ -332,6 +333,8 @@ fn unit_workitem_reader_completion_only_must_preserve_version() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
+            owned_activities_unsupported: None,
         },
     )];
 
@@ -381,6 +384,7 @@ fn unit_workitem_reader_nth_execution_must_preserve_version() {
         execution_id: 2, // Execution 2
         id: 1,
         result: "result".to_string(),
+        handle: None,
     }];
 
     // History for execution 2 ONLY (provider filters by execution_id)
@@ -400,6 +404,8 @@ fn unit_workitem_reader_nth_execution_must_preserve_version() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -412,6 +418,7 @@ fn unit_workitem_reader_nth_execution_must_preserve_version() {
                 input: "activity-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -470,6 +477,7 @@ fn unit_workitem_reader_completion_only_tuple_field_analysis() {
         execution_id: 1,
         id: 1,
         result: "result".to_string(),
+        handle: None,
     }];
 
     // History with all fields populated
@@ -487,6 +495,8 @@ fn unit_workitem_reader_completion_only_tuple_field_analysis() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
+            owned_activities_unsupported: None,
         },
     )];
 
@@ -541,6 +551,7 @@ fn unit_input_comes_from_extract_context_not_workitem_reader() {
         execution_id: 1,
         id: 1,
         result: "result".to_string(),
+        handle: None,
     }];
 
     // History with specific input
@@ -559,6 +570,8 @@ fn unit_input_comes_from_extract_context_not_workitem_reader() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -571,6 +584,7 @@ fn unit_input_comes_from_extract_context_not_workitem_reader() {
                 input: "activity-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -625,6 +639,8 @@ fn unit_nth_execution_history_starts_with_orchestration_started() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         // Second event: Activity scheduled
@@ -638,6 +654,7 @@ fn unit_nth_execution_history_starts_with_orchestration_started() {
                 input: "activity-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -817,6 +834,7 @@ fn unit_completion_only_replay_uses_nth_execution_input() {
         execution_id: 2, // Execution 2
         id: 1,
         result: "activity-result".to_string(),
+        handle: None,
     }];
 
     // History for execution 2 ONLY (as returned by provider)
@@ -836,6 +854,8 @@ fn unit_completion_only_replay_uses_nth_execution_input() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -848,6 +868,7 @@ fn unit_completion_only_replay_uses_nth_execution_input() {
                 input: "activity-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];

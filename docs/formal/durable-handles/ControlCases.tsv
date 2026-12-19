@@ -1,0 +1,9 @@
+WITNESS-W1	DurableHandles	diagnostic	Wit_W1	Reply in rollover batch
+WITNESS-W3	DurableHandles	diagnostic	Wit_W3	Crash before rollover commit
+WITNESS-W8	DurableHandles	diagnostic	Wit_W8	Reject stale acknowledgement after takeover
+WITNESS-W12	DurableHandles	diagnostic	Wit_W12	Ignore a late reply after delete
+WITNESS-W17	DurableHandles	diagnostic	Wit_W17	Reuse a schedule position in another execution
+REPLAY-shape-dq-group	HandleReplay	comparison	PASS	Queue binding order
+REPLAY-shape-wake-group	HandleReplay	comparison	PASS	Wake at the group boundary
+REPLAY-shape-rb2-group-keep	HandleReplay	comparison	PASS	Keep an untaken result across replay
+REPLAY-group-spawn-wake	HandleReplay	comparison	PASS	Historical atomic creation and wake

@@ -796,6 +796,7 @@ async fn admission_metadata_uses_the_activity_execution() {
                 input: String::new(),
                 session_id: None,
                 tag: None,
+                owned: None,
             })
             .await
             .unwrap();

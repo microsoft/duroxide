@@ -44,6 +44,8 @@ pub fn started_event(event_id: u64) -> Event {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     // This is the reviewed immediate-policy boundary, independent of the
@@ -64,6 +66,7 @@ pub fn activity_scheduled(event_id: u64, name: &str, input: &str) -> Event {
             input: input.to_string(),
             session_id: None,
             tag: None,
+            handle: None,
         },
     )
 }
@@ -156,6 +159,7 @@ pub fn sub_orch_scheduled(event_id: u64, name: &str, instance: &str, input: &str
             name: name.to_string(),
             instance: instance.to_string(),
             input: input.to_string(),
+            handle: None,
         },
     )
 }
@@ -298,6 +302,7 @@ pub fn activity_completed_msg(id: u64, result: &str) -> WorkItem {
         execution_id: TEST_EXECUTION_ID,
         id,
         result: result.to_string(),
+        handle: None,
     }
 }
 
@@ -311,6 +316,7 @@ pub fn activity_failed_msg(id: u64, message: &str) -> WorkItem {
             message: message.to_string(),
             retryable: false,
         },
+        handle: None,
     }
 }
 
@@ -324,6 +330,7 @@ pub fn activity_failed_infra_msg(id: u64, message: &str) -> WorkItem {
             message: message.to_string(),
             retryable: false,
         },
+        handle: None,
     }
 }
 
@@ -337,6 +344,7 @@ pub fn activity_failed_config_msg(id: u64, message: &str) -> WorkItem {
             resource: "test".to_string(),
             message: Some(message.to_string()),
         },
+        handle: None,
     }
 }
 

@@ -202,6 +202,7 @@ async fn activity_duplicate_completion_workitems_dedup() {
         execution_id: 1,
         id,
         result: "x".to_string(),
+        handle: None,
     };
     let _ = store.enqueue_for_orchestrator(wi.clone(), None).await;
     let _ = store.enqueue_for_orchestrator(wi.clone(), None).await;

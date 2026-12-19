@@ -17,6 +17,7 @@ mod edge_cases;
 mod event_allocation;
 mod failure_handling;
 mod fresh_execution;
+mod handles;
 mod history_corruption;
 mod is_replaying;
 mod kv;

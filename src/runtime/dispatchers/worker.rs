@@ -31,7 +31,7 @@
 //! 3. The worker dispatcher waits up to the grace period for the activity to complete
 //! 4. If the activity doesn't complete, it's aborted and the work item is dropped
 
-use crate::providers::{ProviderError, WorkItem, instrumented::instrument_provider_operation};
+use crate::providers::{OwnedActivityMetadata, ProviderError, WorkItem, instrumented::instrument_provider_operation};
 use futures_util::FutureExt;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -169,6 +169,8 @@ struct ActivityWorkContext {
     session_id: Option<String>,
     /// Optional activity tag for worker specialization
     tag: Option<String>,
+    /// Owned handle metadata when this activity was detached (rules H39-H41)
+    owned: Option<OwnedActivityMetadata>,
     /// Monotonic timestamp when this work item's initial lease was acquired
     lease_acquired_at: tokio::time::Instant,
 }
@@ -356,6 +358,7 @@ async fn process_next_work_item(
             input,
             session_id,
             tag,
+            owned,
         } => {
             // If this is a session-bound item, acquire a session slot via a guard.
             // The guard releases the slot on drop (when activity processing completes).
@@ -397,6 +400,7 @@ async fn process_next_work_item(
                 worker_id: worker_id.to_string(),
                 session_id,
                 tag,
+                owned,
                 lease_acquired_at,
             };
 
@@ -476,6 +480,7 @@ async fn handle_poison_message(rt: &Arc<Runtime>, ctx: &ActivityWorkContext) {
                 execution_id: ctx.execution_id,
                 id: ctx.activity_id,
                 details: error,
+                handle: ctx.owned.as_ref().map(|o| o.handle.clone()),
             }),
         )
         .await;
@@ -547,59 +552,68 @@ async fn execute_activity(rt: &Arc<Runtime>, activities: &Arc<registry::Activity
 }
 
 /// Build the ActivityContext with orchestration metadata.
+// TLA+: docs/formal/activity-handles/ActivityDetach.tla Fetch
 async fn build_activity_context(
     rt: &Arc<Runtime>,
     ctx: &ActivityWorkContext,
     cancellation_token: CancellationToken,
 ) -> Result<crate::ActivityContext, crate::providers::ProviderError> {
-    let metadata = if let Some(admin) = rt.history_store.as_management_capability() {
-        match instrument_provider_operation(
-            rt.metrics_provider(),
-            "get_instance_info",
-            admin.get_instance_info(&ctx.instance),
-        )
-        .await
-        {
-            Ok(info) if info.current_execution_id == ctx.execution_id && info.orchestration_version != "unknown" => {
-                Some((info.orchestration_name, info.orchestration_version))
-            }
-            Ok(_) => None,
-            Err(error) => {
-                warn!(
-                    instance = %ctx.instance,
-                    execution_id = ctx.execution_id,
-                    %error,
-                    "Failed to read activity metadata; falling back to execution history"
-                );
-                None
-            }
-        }
+    let (orch_name, orch_version) = if let Some(ref owned) = ctx.owned {
+        // Rule H39: owned activities carry their originating orchestration metadata in the
+        // work item so redelivery after history pruning never reads origin history.
+        (owned.orchestration_name.clone(), owned.orchestration_version.clone())
     } else {
-        None
-    };
-    let (orch_name, orch_version) = match metadata {
-        Some(metadata) => metadata,
-        None => {
-            let history = rt
-                .history_store
-                .read_with_execution(&ctx.instance, ctx.execution_id)
-                .await?;
-            history
-                .iter()
-                .find_map(|event| match &event.kind {
-                    crate::EventKind::OrchestrationStarted { name, version, .. } => {
-                        Some((name.clone(), version.clone()))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
+        let metadata = if let Some(admin) = rt.history_store.as_management_capability() {
+            match instrument_provider_operation(
+                rt.metrics_provider(),
+                "get_instance_info",
+                admin.get_instance_info(&ctx.instance),
+            )
+            .await
+            {
+                Ok(info)
+                    if info.current_execution_id == ctx.execution_id && info.orchestration_version != "unknown" =>
+                {
+                    Some((info.orchestration_name, info.orchestration_version))
+                }
+                Ok(_) => None,
+                Err(error) => {
                     warn!(
                         instance = %ctx.instance,
                         execution_id = ctx.execution_id,
-                        "Orchestration metadata missing for activity"
+                        %error,
+                        "Failed to read activity metadata; falling back to execution history"
                     );
-                    ("unknown".to_string(), "unknown".to_string())
-                })
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match metadata {
+            Some(metadata) => metadata,
+            None => {
+                let history = rt
+                    .history_store
+                    .read_with_execution(&ctx.instance, ctx.execution_id)
+                    .await?;
+                history
+                    .iter()
+                    .find_map(|event| match &event.kind {
+                        crate::EventKind::OrchestrationStarted { name, version, .. } => {
+                            Some((name.clone(), version.clone()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        warn!(
+                            instance = %ctx.instance,
+                            execution_id = ctx.execution_id,
+                            "Orchestration metadata missing for activity"
+                        );
+                        ("unknown".to_string(), "unknown".to_string())
+                    })
+            }
         }
     };
 
@@ -915,6 +929,7 @@ async fn handle_activity_success(
             execution_id: ctx.execution_id,
             id: ctx.activity_id,
             result,
+            handle: ctx.owned.as_ref().map(|o| o.handle.clone()),
         },
     )
     .await;
@@ -960,6 +975,7 @@ async fn handle_activity_error(
                 message: error,
                 retryable: false,
             },
+            handle: ctx.owned.as_ref().map(|o| o.handle.clone()),
         },
     )
     .await;

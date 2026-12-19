@@ -698,6 +698,8 @@ impl Provider for FilterBypassProvider {
     }
 }
 
+// carried_handles on WorkItem::ContinueAsNew (issue #79 p3b) makes Ack exceed clippy's 200-byte variant threshold.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkItemCall {
     Ack {

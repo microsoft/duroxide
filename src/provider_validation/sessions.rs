@@ -20,6 +20,7 @@ fn session_activity(instance: &str, id: u64, session_id: &str) -> WorkItem {
         input: "{}".to_string(),
         session_id: Some(session_id.to_string()),
         tag: None,
+        owned: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn plain_activity(instance: &str, id: u64) -> WorkItem {
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     }
 }
 
@@ -705,6 +707,7 @@ pub async fn test_ack_updates_session_last_activity(factory: &dyn ProviderFactor
                 execution_id: 1,
                 id: 1,
                 result: "ok".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -1536,6 +1539,7 @@ pub async fn test_session_lock_expires_activity_lock_valid_ack_succeeds(factory:
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await;

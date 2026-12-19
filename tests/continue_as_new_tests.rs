@@ -474,6 +474,7 @@ async fn old_execution_completions_are_ignored() {
                 execution_id: 0, // Old execution ID (current is 1)
                 id: 999,         // Some activity ID
                 result: "old_execution_result".to_string(),
+                handle: None,
             },
             None,
         )
@@ -532,6 +533,7 @@ async fn future_execution_completions_are_ignored() {
                 execution_id: 999, // Future execution ID
                 id: 1,
                 result: "future_completion".to_string(),
+                handle: None,
             },
             None,
         )

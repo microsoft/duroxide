@@ -170,6 +170,8 @@ pub async fn test_lock_renewal_on_ack<F: ProviderFactory>(factory: &F) {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],
@@ -265,6 +267,7 @@ pub async fn test_worker_lock_renewal_success<F: ProviderFactory>(factory: &F) {
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -336,6 +339,7 @@ pub async fn test_worker_lock_renewal_after_expiration<F: ProviderFactory>(facto
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -390,6 +394,7 @@ pub async fn test_worker_lock_renewal_extends_timeout<F: ProviderFactory>(factor
         input: "test".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     // Ack with Running status and enqueue the activity
@@ -411,6 +416,8 @@ pub async fn test_worker_lock_renewal_extends_timeout<F: ProviderFactory>(factor
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![activity_item],
@@ -476,6 +483,7 @@ pub async fn test_worker_lock_renewal_after_ack<F: ProviderFactory>(factory: &F)
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -497,6 +505,7 @@ pub async fn test_worker_lock_renewal_after_ack<F: ProviderFactory>(factory: &F)
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -526,6 +535,7 @@ pub async fn test_abandon_work_item_releases_lock<F: ProviderFactory>(factory: &
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -569,6 +579,7 @@ pub async fn test_abandon_work_item_releases_lock<F: ProviderFactory>(factory: &
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -594,6 +605,7 @@ pub async fn test_abandon_work_item_with_delay<F: ProviderFactory>(factory: &F) 
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -639,6 +651,7 @@ pub async fn test_abandon_work_item_with_delay<F: ProviderFactory>(factory: &F) 
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -663,6 +676,7 @@ pub async fn test_worker_ack_fails_after_lock_expiry<F: ProviderFactory>(factory
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -686,6 +700,7 @@ pub async fn test_worker_ack_fails_after_lock_expiry<F: ProviderFactory>(factory
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await;
