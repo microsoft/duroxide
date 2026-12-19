@@ -49,15 +49,6 @@ impl HandleKind {
         }
     }
 
-    /// Metric label value for observability counters.
-    pub(crate) const fn metric_label(self) -> &'static str {
-        match self {
-            HandleKind::SubOrchestration => "sub_orchestration",
-            #[cfg(test)]
-            HandleKind::TestOther => "test_other",
-        }
-    }
-
     /// Parse a tag embedded in a handle id.
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         match tag {
@@ -109,7 +100,7 @@ pub(crate) trait HandleKindSpec {
     }
 
     /// Encode the wire identity fields for starting an owned operation of this kind.
-    fn encode_start_wire(&self, parsed: &ParsedHandleId) -> (u64, u64);
+    fn encode_start_wire(&self, seed: u64, execution: u64, position: u64) -> (u64, u64);
 
     /// Decode a reply's wire fields back into the handle id for `owner` and this kind.
     fn decode_reply_wire(&self, owner: &str, wire_exec: u64, wire_id: u64) -> Option<String>;
@@ -144,8 +135,8 @@ impl HandleKindSpec for SubOrchestrationKind {
         Ok(())
     }
 
-    fn encode_start_wire(&self, parsed: &ParsedHandleId) -> (u64, u64) {
-        encode_child_wire_ids(parsed.seed, parsed.execution, parsed.position)
+    fn encode_start_wire(&self, seed: u64, execution: u64, position: u64) -> (u64, u64) {
+        encode_child_wire_ids(seed, execution, position)
     }
 
     fn decode_reply_wire(&self, owner: &str, wire_exec: u64, wire_id: u64) -> Option<String> {
@@ -167,13 +158,14 @@ impl HandleKindSpec for SubOrchestrationKind {
     }
 }
 
-/// Draw a uniform random seed in `[2^62, 2^63 - 1]` (rule H2).
+/// Draw a uniform random seed in `[2^62, 2^63 - 1]` with 62 independent random bits (rule H2).
+///
+/// The low 64 bits of `Uuid::new_v4().as_u128()` come from bytes `8..16` (big-endian), where
+/// only the top 2 bits of byte 8 hold the RFC 4122 variant (`10`). Masking with `HANDLE_SEED_MIN - 1`
+/// discards those 2 variant bits and keeps all 62 uniform random bits in positions `0..62`.
 // TLA+: docs/formal/durable-handles/DurableHandles.tla DrawOrReuse
 pub(crate) fn draw_handle_seed() -> u64 {
-    let bytes = uuid::Uuid::new_v4().into_bytes();
-    let raw = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
+    let raw = uuid::Uuid::new_v4().as_u128() as u64;
     let seed = (raw & (HANDLE_SEED_MIN - 1)) | HANDLE_SEED_MIN;
     debug_assert!((HANDLE_SEED_MIN..=HANDLE_SEED_MAX).contains(&seed));
     seed
@@ -450,8 +442,8 @@ mod tests {
             Ok(())
         }
 
-        fn encode_start_wire(&self, parsed: &ParsedHandleId) -> (u64, u64) {
-            encode_child_wire_ids(parsed.seed, parsed.execution, parsed.position)
+        fn encode_start_wire(&self, seed: u64, execution: u64, position: u64) -> (u64, u64) {
+            encode_child_wire_ids(seed, execution, position)
         }
 
         fn decode_reply_wire(&self, owner: &str, wire_exec: u64, wire_id: u64) -> Option<String> {
@@ -500,6 +492,30 @@ mod tests {
         assert_eq!(parsed_grand.owner, "root::sub::2");
         assert_eq!(parsed_grand.execution, 3);
         assert_eq!(parsed_grand.position, 7);
+    }
+
+    #[test]
+    fn draw_handle_seed_has_62_uniform_random_bits() {
+        let mut nibbles_52_55 = HashSet::new();
+        let mut or_bits: u64 = 0;
+        let mut and_bits: u64 = u64::MAX;
+        for _ in 0..512 {
+            let seed = draw_handle_seed();
+            assert!((HANDLE_SEED_MIN..=HANDLE_SEED_MAX).contains(&seed));
+            nibbles_52_55.insert((seed >> 52) & 0xf);
+            or_bits |= seed;
+            and_bits &= seed;
+        }
+        // Bits 52..55 must vary across draws (not stuck at UUID v4 version nibble 0x4).
+        assert!(
+            nibbles_52_55.len() > 8,
+            "bits 52..55 should vary uniformly, got {nibbles_52_55:?}"
+        );
+        // Bit 63 is always 0, bit 62 is always 1, and every bit 0..62 saw both 0 and 1.
+        assert_eq!(or_bits >> 62, 0b01);
+        assert_eq!(and_bits >> 62, 0b01);
+        assert_eq!(or_bits & (HANDLE_SEED_MIN - 1), HANDLE_SEED_MIN - 1);
+        assert_eq!(and_bits & (HANDLE_SEED_MIN - 1), 0);
     }
 
     #[test]

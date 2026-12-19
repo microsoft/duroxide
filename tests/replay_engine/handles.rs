@@ -266,9 +266,10 @@ fn detach_with_execution_id_at_limit_returns_limit_reached() {
 
 #[test]
 fn handles_same_event_id_two_executions_both_outcomes_arrive() {
-    // Two owned sub-orchestrations with distinct execution coordinates (e=1, p=1) and (e=2, p=1)
-    // plus an ordinary timer at event_id=2. Both replies carry high wire parent_ids and settle
-    // their respective records by handle id without touching the timer at event 2.
+    // Note: In p3a (before p3b rollover carry), this test constructs an execution-2 history
+    // containing both an execution-1 handle and an execution-2 handle plus an ordinary timer
+    // at event_id=2 to prove reply routing matches by handle id, never by local event number.
+    // Part p3b extends this with end-to-end rollover carry across E1 and E2.
     let h1 = handle_id_for(TEST_INSTANCE, TEST_SEED, 1, 1);
     let h2 = handle_id_for(TEST_INSTANCE, TEST_SEED, 2, 1);
     let history = vec![
@@ -978,6 +979,44 @@ fn early_return_with_unmatched_commands_fails_replay() {
             engine.history_delta().is_empty(),
             "matched HandleReleased must not be duplicated in delta: {:?}",
             engine.history_delta()
+        );
+    }
+}
+
+#[test]
+fn early_return_ordinary_and_pre_040_keep_todays_behavior() {
+    // Rule H34 / G10: early-return handle reconciliation must NEVER alter ordinary or pre-0.4.0
+    // executions that have no recorded handle commands.
+    for ver in ["0.3.0", "0.4.0"] {
+        // 1. Mismatched leftover ordinary activity on early return still completes cleanly (today's behavior).
+        let history = vec![started_event_with_version(1, ver), activity_scheduled(2, "A", "x")];
+        let mut engine = create_engine(history);
+        let result = execute(
+            &mut engine,
+            fn_handler(|ctx, _| async move {
+                drop(ctx.schedule_activity("B", "y"));
+                Ok("done".to_string())
+            }),
+        );
+        assert_completed(&result, "done");
+
+        // 2. Matching leftover ordinary activity on early return keeps today's delta (re-emits as base did).
+        let history2 = vec![started_event_with_version(1, ver), activity_scheduled(2, "A", "x")];
+        let mut engine2 = create_engine(history2);
+        let result2 = execute(
+            &mut engine2,
+            fn_handler(|ctx, _| async move {
+                drop(ctx.schedule_activity("A", "x"));
+                Ok("done".to_string())
+            }),
+        );
+        assert_completed(&result2, "done");
+        assert!(
+            engine2
+                .history_delta()
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::ActivityScheduled { name, .. } if name == "A")),
+            "version {ver} ordinary early return must preserve base history_delta"
         );
     }
 }
