@@ -31,7 +31,7 @@ Init == x = [phase |-> "new", kind |-> Nil, state |-> Nil, epoch |-> 1,
              badAck |-> FALSE, wrong |-> FALSE, replied |-> 0,
              cancelled |-> FALSE, dropped |-> FALSE, retriedPruned |-> FALSE,
              capPinned |-> "capable", provCap |-> "capable",
-             fallbackUsed |-> FALSE, capDiverged |-> FALSE, downgraded |-> FALSE]
+             recordedKind |-> Nil, replayedKind |-> Nil, downgraded |-> FALSE]
 
 (* Rule H42: execution starts on an incapable provider and records owned_activities_unsupported. *)
 StartIncapable ==
@@ -46,19 +46,22 @@ Schedule ==
 DetachHandle ==
     /\ x.phase = "scheduled" /\ x.capPinned = "capable"
     /\ x' = [x EXCEPT !.phase = "marked", !.kind = "owned"]
-(* Rule H42: detach on an execution pinned incapable returns Unsupported; caller falls back to ordinary work. *)
+(* Rule H42: detach on an execution pinned incapable returns Unsupported; caller falls back to
+   an ordinary schedule, recording ActivityScheduled { handle: None } (`recordedKind = "ordinary"`). *)
 DetachIncapableFallback ==
     /\ x.phase = "scheduled" /\ x.capPinned = "incapable"
-    /\ x' = [x EXCEPT !.phase = "fallback", !.kind = "ordinary", !.fallbackUsed = TRUE]
+    /\ x' = [x EXCEPT !.phase = "fallback", !.kind = "ordinary", !.recordedKind = "ordinary"]
 ProviderUpgrade ==
     /\ x.provCap = "incapable"
     /\ x' = [x EXCEPT !.provCap = "capable"]
-(* Rule H42: replay after a mid-execution provider upgrade reads capPinned, never live provCap. *)
+(* Rule H42: replay after a mid-execution provider upgrade re-runs detach_handle using capPinned
+   (or live provCap under Fault="liveCap"), producing a replayed schedule kind that must match
+   recordedKind to avoid Nondeterminism. *)
 ReplayAfterUpgrade ==
-    /\ x.phase = "fallback" /\ x.provCap = "capable" /\ ~x.capDiverged
+    /\ x.phase = "fallback" /\ x.provCap = "capable" /\ x.replayedKind = Nil
     /\ LET effectiveCap == IF Fault = "liveCap" THEN x.provCap ELSE x.capPinned
-       IN x' = [x EXCEPT !.phase = "done",
-                         !.capDiverged = (effectiveCap = "capable")]
+           replayed == IF effectiveCap = "capable" THEN "owned" ELSE "ordinary"
+       IN x' = [x EXCEPT !.phase = "done", !.replayedKind = replayed]
 (* Rule H42: provider loses capability on an execution pinned capable; owned-activity turns refuse until restored. *)
 ProviderDowngrade ==
     /\ x.capPinned = "capable" /\ x.provCap = "capable" /\ ~x.downgraded
@@ -183,9 +186,9 @@ TypeOK == /\ x.phase \in {"new","scheduled","marked","fallback","drained","live"
           /\ x.taken \in Results \cup {Nil} /\ x.accepted \in Results \cup {Nil}
           /\ x.carried \in {<<>>, Key}
           /\ x.capPinned \in {"capable","incapable"} /\ x.provCap \in {"capable","incapable"}
+          /\ x.recordedKind \in {Nil,"ordinary","owned"} /\ x.replayedKind \in {Nil,"ordinary","owned"}
           /\ {x.pruned,x.stale,x.handoff,x.late,x.crash,x.rejected,x.badAck,
-               x.wrong,x.cancelled,x.dropped,x.row,x.retriedPruned,
-               x.fallbackUsed,x.capDiverged,x.downgraded} \subseteq BOOLEAN
+               x.wrong,x.cancelled,x.dropped,x.row,x.retriedPruned,x.downgraded} \subseteq BOOLEAN
 OnlyPending == x.late => x.kind = "ordinary" /\ x.starts = 0
 OneSchedule == IF x.phase = "live" THEN x.starts = 1 ELSE x.starts = 0
 ContextIntact == x.attempts > 0 => x.captured = Origin
@@ -197,7 +200,7 @@ WinnerKept == /\ x.replied <= 1 /\ (x.q # Nil => x.q = x.first)
 NoStaleWrite == ~x.badAck
 NoCrossRun == ~x.wrong
 NoLeak == ~Live => ~x.row
-CapPinStable == ~x.capDiverged
+CapPinStable == x.replayedKind # Nil => x.replayedKind = x.recordedKind
 CanaryPrune == ~(x.retriedPruned /\ x.epoch = 3 /\ x.rejected
                 /\ x.dropped /\ x.taken = "ok" /\ x.crash)
 CanaryWorker == ~(x.cancelled /\ x.first = "ok" /\ x.taken = "ok")
@@ -205,5 +208,5 @@ CanaryCancel == ~(x.attempts > 0 /\ x.taken = "cancelled" /\ x.pruned)
 CanarySameTurn == ~(x.handoff /\ x.epoch = 2 /\ x.attempts = 0 /\ x.q = "cancelled")
 CanaryLate == ~x.late
 CanaryCapPin == ~(x.capPinned = "incapable" /\ x.provCap = "capable"
-                  /\ x.fallbackUsed /\ x.phase = "done" /\ ~x.capDiverged)
+                  /\ x.recordedKind = "ordinary" /\ x.replayedKind = "ordinary")
 =============================================================================

@@ -64,7 +64,7 @@ changed enum variants literally or matches `EventKind` exhaustively:
   `continue_as_new` successor) records its own capability at start.
 - Pre-`0.4.0` JSON without `"handle"`, `"owned"`, `"carried_handles"`, `"owned_activities_unsupported"`,
   or `"schedule_id"` decodes cleanly to `None`.
-- Orchestrations that never call `detach_handle()` write no new events or fields.
+- On capable providers, orchestrations that never call `detach_handle()` write no new events or fields.
 - In `>= 0.4.0` executions, explicit sub-orchestration instance IDs matching the reserved handle
   form (`{owner}::sub::h{16 lowercase hex}_{execution}_{position}`) are rejected immediately;
   pre-`0.4.0` executions keep their existing rule.

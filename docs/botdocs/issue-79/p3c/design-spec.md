@@ -9,7 +9,7 @@
 
 Part `p3b` gave sub-orchestrations durable handles across rollovers, but activities still cancel on rollover and callers cannot wait on a list of handles.
 Part `p3c` lets orchestrations detach pending activities, keep them running across rollovers and history pruning, and wait on mixed lists with `wait_on_any`.
-It adds an atomic cancel-versus-completion transaction in SQLite, additive provider capability gating, and 27 bounded formal checks.
+It adds an atomic cancel-versus-completion transaction in SQLite, additive provider capability gating, and 30 bounded formal checks.
 
 ---
 
