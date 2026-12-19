@@ -20,6 +20,7 @@ use duroxide::{
     OrchestrationRegistry, OrchestrationStatus,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -30,6 +31,10 @@ fn fast_options() -> RuntimeOptions {
         dispatcher_min_poll_interval: Duration::from_millis(10),
         ..Default::default()
     }
+}
+
+fn sha256_hex(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
 async fn wait_for_history<F>(store: &Arc<dyn Provider>, instance: &str, predicate: F, timeout: Duration) -> bool
@@ -303,6 +308,7 @@ async fn run_inmemory_wake(mode: &str, instance: &str) {
     let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
     let observed_steps: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let steps_for_orch = Arc::clone(&observed_steps);
+    let detached_id = format!("{instance}-detached");
 
     let activities = ActivityRegistry::builder()
         .register("First", |_ctx: ActivityContext, _input: String| async move {
@@ -314,8 +320,12 @@ async fn run_inmemory_wake(mode: &str, instance: &str) {
         .build();
 
     let orchestrations = OrchestrationRegistry::builder()
+        .register("EchoChild", |_ctx: OrchestrationContext, input: String| async move {
+            Ok(input)
+        })
         .register("InMemoryWake", move |ctx: OrchestrationContext, mode: String| {
             let observed = Arc::clone(&steps_for_orch);
+            let detached_id = detached_id.clone();
             async move {
                 let flag = Arc::new(AtomicBool::new(false));
                 let (f1, f2) = (flag.clone(), flag.clone());
@@ -403,6 +413,193 @@ async fn run_inmemory_wake(mode: &str, instance: &str) {
                         observed.lock().unwrap().push(combined.clone());
                         Ok(combined)
                     }
+                    "timer_group" => {
+                        // Poll 1 ends on TimerCreated; Poll 2 wakes Branch 1 to schedule Woken.
+                        let (woken, ()) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.schedule_timer(Duration::from_millis(50)).await
+                                },
+                            )
+                            .await;
+                        let combined = format!("timer+{}", woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "external_wait_group" => {
+                        // Poll 1 ends on ExternalSubscribed; Poll 2 wakes Branch 1 to schedule Woken.
+                        let outcome = ctx
+                            .select2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.schedule_wait("wake_ext").await
+                                },
+                            )
+                            .await;
+                        let woken = match outcome {
+                            Either2::First(res) => res?,
+                            Either2::Second(ev) => return Err(format!("unexpected external event {ev}")),
+                        };
+                        let combined = format!("ext+{woken}");
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "sub_orch_group" => {
+                        // Poll 1 ends on SubOrchestrationScheduled; Poll 2 wakes Branch 1 to schedule Woken.
+                        let (woken, child) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.schedule_sub_orchestration("EchoChild", "child").await
+                                },
+                            )
+                            .await;
+                        let combined = format!("{}+{}", child?, woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "chained_orch_group" => {
+                        // Poll 1 ends on OrchestrationChained; Poll 2 wakes Branch 1 to schedule Woken.
+                        let (woken, chained) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.schedule_orchestration("EchoChild", &detached_id, "detached");
+                                    "chained"
+                                },
+                            )
+                            .await;
+                        let combined = format!("{chained}+{}", woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "status_only_group" => {
+                        // Poll 1 ends on CustomStatusUpdated as the sole/last command; Poll 2 wakes Branch 1.
+                        let (woken, status) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.set_custom_status("status-only");
+                                    "status"
+                                },
+                            )
+                            .await;
+                        let combined = format!("{status}+{}", woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "kv_clear_group" => {
+                        // Seed key in turn 1 so clear_kv_value is the sole/last command of turn 2's group.
+                        ctx.set_kv_value("k", "v");
+                        let _ = ctx.schedule_activity("First", "").await?;
+                        let (woken, cleared) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.clear_kv_value("k");
+                                    "cleared"
+                                },
+                            )
+                            .await;
+                        let combined = format!("{cleared}+{}", woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
+                    "kv_clear_all_group" => {
+                        // Seed key in turn 1 so clear_all_kv_values is the sole/last command of turn 2's group.
+                        ctx.set_kv_value("k", "v");
+                        let _ = ctx.schedule_activity("First", "").await?;
+                        let (woken, cleared) = ctx
+                            .join2(
+                                async move {
+                                    std::future::poll_fn(|_| {
+                                        if f1.load(Ordering::SeqCst) {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    })
+                                    .await;
+                                    c1.schedule_activity("Woken", "").await
+                                },
+                                async move {
+                                    f2.store(true, Ordering::SeqCst);
+                                    c2.clear_all_kv_values();
+                                    "cleared_all"
+                                },
+                            )
+                            .await;
+                        let combined = format!("{cleared}+{}", woken?);
+                        observed.lock().unwrap().push(combined.clone());
+                        Ok(combined)
+                    }
                     other => Err(format!("unknown mode: {other}")),
                 }
             }
@@ -428,6 +625,13 @@ async fn run_inmemory_wake(mode: &str, instance: &str) {
         "no_replay_control" => "set+woken",
         "activity_group" => "first+woken",
         "status_kv_group" => "marked+woken",
+        "timer_group" => "timer+woken",
+        "external_wait_group" => "ext+woken",
+        "sub_orch_group" => "child+woken",
+        "chained_orch_group" => "chained+woken",
+        "status_only_group" => "status+woken",
+        "kv_clear_group" => "cleared+woken",
+        "kv_clear_all_group" => "cleared_all+woken",
         _ => unreachable!(),
     };
 
@@ -456,6 +660,22 @@ async fn replay_inmemory_wake_between_matched_actions() {
     run_inmemory_wake("status_kv_group", "h30-inmem-status-kv-red").await;
 }
 
+#[tokio::test]
+async fn replay_inmemory_wake_every_recorded_command_arm() {
+    let modes = [
+        ("timer_group", "h30-inmem-timer"),
+        ("external_wait_group", "h30-inmem-ext"),
+        ("sub_orch_group", "h30-inmem-suborch"),
+        ("chained_orch_group", "h30-inmem-chained"),
+        ("status_only_group", "h30-inmem-status"),
+        ("kv_clear_group", "h30-inmem-kvclear"),
+        ("kv_clear_all_group", "h30-inmem-kvclearall"),
+    ];
+    for (mode, instance) in modes {
+        run_inmemory_wake(mode, instance).await;
+    }
+}
+
 // ============================================================================
 // 4. Version switch: pre-0.4.0 executions keep legacy poll points,
 //    0.4.0+ executions use rule H30 (real duroxide 0.2.1 recordings + stamp matrix,
@@ -465,6 +685,8 @@ async fn replay_inmemory_wake_between_matched_actions() {
 #[derive(Debug, Deserialize)]
 struct Recorded021Fixture {
     recorded_by: String,
+    recorder_manifest_sha256: String,
+    recorder_source_sha256: String,
     silent_flag_history_before_completion: Vec<Event>,
     silent_flag_021_status: String,
     reverse_select2_history_before_activity_completion: Vec<Event>,
@@ -478,6 +700,16 @@ fn read_021_fixture() -> Recorded021Fixture {
         fixture.recorded_by.contains("0.2.1"),
         "expected fixture recorded by duroxide 0.2.1, got {:?}",
         fixture.recorded_by
+    );
+    assert_eq!(
+        fixture.recorder_manifest_sha256,
+        sha256_hex(include_str!("fixtures/replay-poll-rule-recorder/Cargo.toml")),
+        "fixture recorder_manifest_sha256 must match checked-in recorder Cargo.toml"
+    );
+    assert_eq!(
+        fixture.recorder_source_sha256,
+        sha256_hex(include_str!("fixtures/replay-poll-rule-recorder/src/main.rs")),
+        "fixture recorder_source_sha256 must match checked-in recorder src/main.rs"
     );
     assert!(
         fixture

@@ -156,14 +156,16 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 
 ## (h) Compatibility and Risks
 
-- **Version pin:** `REPLAY_POLL_GROUP_SINCE` is `0.4.0`. `Cargo.toml` bumps from `0.3.0` to `0.4.0` so the full test suite exercises rule `H30`.
-- **Release policy:** `RELEASE_POLICY.md` reserves `0.4.0` for this cutover, following the `0.1.31` precedent. No tag, release, or `CHANGELOG.md` edit is made here; the `0.3.x` fix release from part `p1` must be tagged before part `p2` merges.
-- **SQLx upgrade CI fixture:** `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` pins the checkout version (`^0.3.0`), which rejects `0.4.0` during Cargo resolution. `workload.rs` already accepts minor `>= 3`, so updating only the candidate pin (and its README row) under the owner relaxation restores CI.
-- **Warning log compatibility:** The invalid-version warning retains the exact prefix `"Invalid pinned version; retaining legacy race cancellation semantics"`.
-- **No wire or API changes:** No event variant, serialized field, public trait, or configuration flag changes.
-- **Extra replay polls:** Sequential histories execute one extra replay poll per matched group, matching first-run quiescence polls. Stress tests measure the overhead.
-- **Skipped carry-forward status/KV events:** A `CustomStatusUpdated` or `KeyValue*` event can appear when `emitted_actions` is already empty.
-  Nothing is popped, so no group finishes and `must_poll` stays `false`, matching `HandleReplay.tla`'s `skip` branch.
+| Area | Detail |
+|---|---|
+| Version pin | `REPLAY_POLL_GROUP_SINCE` is `0.4.0`. `Cargo.toml` bumps from `0.3.0` to `0.4.0` so the full test suite exercises rule `H30`. |
+| Release policy | `RELEASE_POLICY.md` reserves `0.4.0` for this cutover, following `0.1.31`. No tag, release, or `CHANGELOG.md` edit is made; tag `0.3.x` (`p1`) before merging `p2`. |
+| Crate packaging | `Cargo.toml` excludes `tests/fixtures/**` and `tests/queue_race_upgrade.rs`. `tests/replay_poll_rule_tests.rs` is also excluded so packaged `cargo test` compiles cleanly. |
+| SQLx upgrade CI fixture | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` pins `^0.3.0`, which rejects `0.4.0`. `workload.rs` accepts minor `>= 3`, so updating only the pin and README row under owner relaxation restores CI. |
+| Warning log prefix | The invalid-version warning keeps the exact prefix `"Invalid pinned version; retaining legacy race cancellation semantics"`. |
+| Wire and public API | No event variant, serialized field, public trait, or configuration flag changes. |
+| Extra replay polls | Sequential histories run one extra replay poll per matched group, matching first-run quiescence polls. Stress tests measure the overhead. |
+| Carry-forward status/KV | A `CustomStatusUpdated` or `KeyValue*` event with empty `emitted_actions` pops nothing and leaves `must_poll` false (`skip` in `HandleReplay.tla`). |
 
 ---
 
@@ -171,7 +173,7 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 
 | Rule | Why needed | Exact files and lines touched | Owner approval |
 |---|---|---|---|
-| `existing-test-edit` | Bumping root `Cargo.toml` to `0.4.0` for `REPLAY_POLL_GROUP_SINCE` breaks Cargo path-dependency resolution (`^0.3.0` rejects `0.4.0`) in the CI `sqlx-upgrade` fixture step. | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` line 11 (`"0.3.0"` -> `"0.4.0"`); `tests/fixtures/sqlx-upgrade/README.md` line 10 candidate table row (`0.3.0` -> `0.4.0`; line 3 kept unchanged). | Affan Dar (`@affandar`), 2026-12-18 16:32 PST (`"Allow it"`), part `p2` only. |
+| `existing-test-edit` | Bumping root `Cargo.toml` to `0.4.0` for `REPLAY_POLL_GROUP_SINCE` breaks Cargo path-dependency resolution (`^0.3.0` rejects `0.4.0`) in the CI `sqlx-upgrade` fixture step. | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` line 11 (`"0.3.0"` -> `"0.4.0"`); `tests/fixtures/sqlx-upgrade/README.md` line 10 candidate table row (`0.3.0` -> `0.4.0`; line 3 kept unchanged). | Affan Dar, 2026-12-18 16:32 PST (`"Allow it"`), for part `p2` only. |
 
 ---
 
@@ -181,10 +183,10 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 |---|---|---|
 | Internal constant | `REPLAY_POLL_GROUP_SINCE` (`0.4.0`) in `src/runtime/replay_engine.rs` | `pub(crate)` |
 | Internal enum | `ReplayPollPolicy` (`Legacy`, `GroupBoundary`) in `src/runtime/replay_engine.rs` | Private to `replay_engine` |
-| Crate version & policy | `Cargo.toml` version `0.3.0` -> `0.4.0`; reservation note in `RELEASE_POLICY.md` | Package metadata and release policy |
+| Crate version & packaging | `Cargo.toml` version `0.3.0` -> `0.4.0` and `exclude` entry `"tests/replay_poll_rule_tests.rs"`; reservation note in `RELEASE_POLICY.md` | Package metadata and release policy |
 | Documentation | Updated replay poll-point invariant and pseudocode in `docs/durable-futures-internals.md` | Internals documentation |
 | Formal correspondence | `docs/formal/durable-handles/SOURCE-MAP.md`, `TLA+:` annotations, and updated `README.md` run counts | Formal verification artifacts |
-| Tests & fixtures | `tests/replay_poll_rule_tests.rs`, real `0.2.1` recording `tests/fixtures/replay_poll_rule_0_2_1.json`, and relaxed `0.4.0` pin in `tests/fixtures/sqlx-upgrade/candidate` | Integration, replay-engine, and CI upgrade tests |
+| Tests & fixtures | `tests/replay_poll_rule_tests.rs`, real `0.2.1` recording `tests/fixtures/replay_poll_rule_0_2_1.json`, reproducible recorder `tests/fixtures/replay-poll-rule-recorder/`, and relaxed `0.4.0` pin in `tests/fixtures/sqlx-upgrade/candidate` | Integration, replay-engine, and CI upgrade tests |
 
 No new public API, event variant, wire field, CLI flag, runtime option, or stored column is added.
 
@@ -202,6 +204,7 @@ No new public API, event variant, wire field, CLI flag, runtime option, or store
 | Live group conversion and 100-iteration quiescence loop | `src/runtime/replay_engine.rs:707-711`, `src/runtime/replay_engine.rs:1073-1109`, `src/runtime/replay_engine.rs:1166-1204` |
 | Formal model poll rules (`Legacy` vs `GroupBoundary`) | `docs/formal/durable-handles/HandleReplay.tla:697-781` |
 | Release version reservation precedent | `RELEASE_POLICY.md:11-17` |
+| Package fixture exclude precedent | `Cargo.toml:11` |
 | Fixture replay test style | `tests/queue_race_upgrade.rs:276-360` |
 | SQLx upgrade CI fixture pin | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml:11`, `tests/fixtures/sqlx-upgrade/README.md:10` |
 | Replay internals poll invariant | `docs/durable-futures-internals.md:473-540` |
