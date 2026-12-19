@@ -587,6 +587,7 @@ pub async fn test_tag_preserved_through_ack_orchestration_item(factory: &dyn Pro
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
             vec![gpu_activity, cpu_activity],

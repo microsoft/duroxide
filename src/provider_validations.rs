@@ -33,6 +33,8 @@
 #[cfg(feature = "provider-test")]
 pub use crate::provider_validation::ProviderFactory;
 #[cfg(feature = "provider-test")]
+pub use crate::provider_validation::handles;
+#[cfg(feature = "provider-test")]
 pub use crate::provider_validation::race_replay;
 
 /// ## Individual Test Functions

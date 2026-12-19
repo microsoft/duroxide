@@ -157,6 +157,7 @@ async fn new_fields_round_trip_with_todays_shapes() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     )];
     delta.push(Event::with_event_id(2, instance, 1, None, owned_sched));
@@ -326,4 +327,96 @@ async fn orchestration_without_handles_writes_todays_history_and_messages() {
         "ordinary dropped child must receive ordinary CancelInstance, got {child_st:?}"
     );
     rt2.shutdown(None).await;
+}
+
+#[test]
+fn carried_handles_round_trip_and_omit_when_empty() {
+    use duroxide::providers::WorkItem;
+    use duroxide::{CarriedHandle, CarriedState, HandleKind};
+
+    // 1. Legacy OrchestrationStarted JSON without carried_handles decodes to None and omits it on encode.
+    let legacy_started = r#"{"type":"OrchestrationStarted","name":"Orch","version":"1.0.0","input":"in","parent_instance":null,"parent_id":null}"#;
+    let decoded_started: EventKind = serde_json::from_str(legacy_started).expect("legacy OrchestrationStarted");
+    assert!(matches!(
+        decoded_started,
+        EventKind::OrchestrationStarted {
+            carried_handles: None,
+            ..
+        }
+    ));
+    let reencoded_started = serde_json::to_string(&decoded_started).expect("encode started");
+    assert!(
+        !reencoded_started.contains("carried_handles"),
+        "None carried_handles must be omitted from OrchestrationStarted JSON: {reencoded_started}"
+    );
+
+    // 2. Legacy WorkItem::ContinueAsNew JSON without carried_handles decodes to None and omits it on encode.
+    let legacy_can = r#"{"ContinueAsNew":{"instance":"i1","orchestration":"Orch","input":"next","version":null,"carry_forward_events":[]}}"#;
+    let decoded_can: WorkItem = serde_json::from_str(legacy_can).expect("legacy ContinueAsNew");
+    assert!(matches!(
+        decoded_can,
+        WorkItem::ContinueAsNew {
+            carried_handles: None,
+            ..
+        }
+    ));
+    let reencoded_can = serde_json::to_string(&decoded_can).expect("encode can");
+    assert!(
+        !reencoded_can.contains("carried_handles"),
+        "None carried_handles must be omitted from ContinueAsNew JSON: {reencoded_can}"
+    );
+
+    // 3. Populated carried_handles round-trip on both EventKind::OrchestrationStarted and WorkItem::ContinueAsNew.
+    let carried = vec![
+        CarriedHandle {
+            id: "o::sub::h5f3a61c2d4e5b7a8_1_1".to_string(),
+            kind: HandleKind::SubOrchestration,
+            state: CarriedState::Running,
+        },
+        CarriedHandle {
+            id: "o::sub::h5f3a61c2d4e5b7a8_1_2".to_string(),
+            kind: HandleKind::SubOrchestration,
+            state: CarriedState::CancelRequested,
+        },
+        CarriedHandle {
+            id: "o::sub::h5f3a61c2d4e5b7a8_1_3".to_string(),
+            kind: HandleKind::SubOrchestration,
+            state: CarriedState::Settled(HandleOutcome::Completed {
+                result: "done".to_string(),
+            }),
+        },
+    ];
+    let carried_json = serde_json::to_string(&carried).expect("encode carried");
+    assert!(carried_json.contains(r#""kind":"sub_orchestration""#), "{carried_json}");
+    assert!(carried_json.contains(r#""state":"running""#), "{carried_json}");
+    assert!(carried_json.contains(r#""state":"cancel_requested""#), "{carried_json}");
+
+    let started_with_carried = EventKind::OrchestrationStarted {
+        name: "Orch".to_string(),
+        version: "1.0.0".to_string(),
+        input: "next".to_string(),
+        parent_instance: None,
+        parent_id: None,
+        parent_execution_id: None,
+        carry_forward_events: None,
+        initial_custom_status: None,
+        carried_handles: Some(carried.clone()),
+    };
+    let rt_started: EventKind = serde_json::from_str(&serde_json::to_string(&started_with_carried).unwrap()).unwrap();
+    assert_eq!(rt_started, started_with_carried);
+
+    let can_with_carried = WorkItem::ContinueAsNew {
+        instance: "o".to_string(),
+        orchestration: "Orch".to_string(),
+        input: "next".to_string(),
+        version: None,
+        parent_instance: None,
+        parent_id: None,
+        parent_execution_id: None,
+        carry_forward_events: vec![],
+        initial_custom_status: None,
+        carried_handles: Some(carried),
+    };
+    let rt_can: WorkItem = serde_json::from_str(&serde_json::to_string(&can_with_carried).unwrap()).unwrap();
+    assert_eq!(rt_can, can_with_carried);
 }

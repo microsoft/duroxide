@@ -855,6 +855,47 @@ pub enum HandleReleaseReason {
     Explicit,
 }
 
+/// Kind of an owned operation tracked by a durable handle.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandleKind {
+    /// Owned sub-orchestration child.
+    SubOrchestration,
+}
+
+impl HandleKind {
+    /// Lowercase metric and wire label for this kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HandleKind::SubOrchestration => "sub_orchestration",
+        }
+    }
+}
+
+/// State of a durable handle record carried across a `continue_as_new` boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CarriedState {
+    /// Operation is running and has no cancel requested.
+    Running,
+    /// Cancellation was requested; waiting for the final outcome.
+    CancelRequested,
+    /// Operation finished with an untaken outcome.
+    Settled(HandleOutcome),
+}
+
+/// One durable handle record carried across a `continue_as_new` boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CarriedHandle {
+    /// Handle id (`{owner}::{tag}::h{seed}_{execution}_{position}`).
+    pub id: String,
+    /// Kind of owned operation.
+    pub kind: HandleKind,
+    /// Current state (never `Released`).
+    pub state: CarriedState,
+}
+
 /// Names one owned operation of the orchestration that detached it.
 ///
 /// Plain serializable data with JSON form `{"id":"wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1"}`.
@@ -1546,6 +1587,11 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[serde(default)]
         initial_custom_status: Option<String>,
+        /// Durable handle records carried forward from the previous execution during continue-as-new.
+        /// Present only when non-empty.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        carried_handles: Option<Vec<CarriedHandle>>,
     },
 
     /// Orchestration completed with a final result.
@@ -3244,6 +3290,10 @@ impl OrchestrationContext {
         self.inner.lock().unwrap().handle_seed = seed;
     }
 
+    pub(crate) fn seed_carried_handles(&self, carried: &[CarriedHandle]) {
+        self.inner.lock().unwrap().handle_records.seed_carried_handles(carried);
+    }
+
     pub(crate) fn apply_handle_settled(&self, handle: &str, outcome: HandleOutcome) {
         self.inner.lock().unwrap().handle_records.mark_settled(handle, outcome);
     }
@@ -4623,6 +4673,30 @@ impl OrchestrationContext {
                  use an id that does not begin with it"
             );
             // Reserve a token so token numbering matches the emitting path.
+            inner.next_token += 1;
+            let token = inner.next_token;
+            drop(inner);
+            return DurableFuture::new(
+                token,
+                ScheduleKind::SubOrchestration { token },
+                self.clone(),
+                std::future::ready(Err(message)),
+            )
+            .with_explicit_instance_id(true);
+        }
+
+        // Rule H33: in >= 0.4.0 executions, handle ids are reserved among instance ids.
+        // Reject explicit child ids whose suffix after the last `::sub::` matches the handle id form.
+        // Deterministic on replay: depends only on the execution's pinned version and caller id.
+        if inner.handles_enabled
+            && let Some(explicit_id) = instance
+                .as_ref()
+                .filter(|id| crate::runtime::handles::is_reserved_handle_instance_id(id))
+        {
+            let message = format!(
+                "sub-orchestration instance id '{explicit_id}' uses the reserved durable handle id form \
+                 '{{owner}}::sub::h{{seed}}_{{execution}}_{{position}}'; choose an id that does not match it"
+            );
             inner.next_token += 1;
             let token = inner.next_token;
             drop(inner);

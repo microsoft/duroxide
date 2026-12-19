@@ -1,7 +1,7 @@
 # Durable Handles Formal Model Source Map
 
-Maps each implemented `DurableHandles.tla` and `HandleReplay.tla` action to the corresponding Rust code in `duroxide` on branch `waldemort/issue-79-p3a` (stacked on `waldemort/issue-79-p2`).
-Rollover carry, owner-end cleanup, and mixed-fleet actions ship in `p3b`; owned activities and `wait_on_any` ship in `p3c`.
+Maps each implemented `DurableHandles.tla` and `HandleReplay.tla` action to the corresponding Rust code in `duroxide` on branch `waldemort/issue-79-p3b` (stacked on `waldemort/issue-79-p3a`).
+Owned activities and `wait_on_any` ship in `p3c`.
 
 ## `HandleReplay.tla` (Part `p2` — Rule `H30` and Version Switch)
 
@@ -35,3 +35,13 @@ Rollover carry, owner-end cleanup, and mixed-fleet actions ship in `p3b`; owned 
 | `OpOk`, `ApplyOp` | `src/lib.rs:946-1025`, `src/lib.rs:3270-3319` | `DurableHandleClaim::{take, take_typed}`, `OrchestrationContext::{cancel_handle, release_handle}` enforce state-based transitions on the code view and emit `CancelHandle` / `ReleaseHandle` commands |
 | `DetachHandle`, `RefusePending` | `src/lib.rs:651-734` | `DurableFuture::detach_handle` marks pending schedules before drain, suppresses pending starts on refusal, and preserves ordinary drop cancellation on late refusal |
 | `OpStart`, `OpCancel`, `EndCancel` | `src/runtime/execution.rs:229-342`, `src/runtime/execution.rs:437-512` | Dispatches owned `StartOrchestration` before `CancelInstance` on `Continue` and `ContinueAsNew` (`OpStart`, `OpCancel`, `H3`); on terminal endings (`Completed`, `Failed`, `Cancelled`), suppresses starts and same-turn cancels (`H4`, `H16`) and skips settled handles (`EndCancel`; full owner-end cleanup of all running handles ships in `p3b`); excludes marked schedules from ordinary `get_outstanding_schedule_ids` |
+
+## `DurableHandles.tla` & `HandleReplay.tla` (Part `p3b` — Rollover Carry, Owner End, Poison, and Lifetimes)
+
+| TLA+ Action / Operator | File and lines | Symbol / Guard |
+|---|---|---|
+| `CarryOf` | `src/runtime/handles.rs:520-536`, `src/runtime/execution.rs:415-425, 575-593` | `HandleTable::to_carried_handles` folds unreleased records (`Running`, `CancelRequested`, `Settled`) from full history (including replies admitted in the rollover batch) onto `WorkItem::ContinueAsNew.carried_handles`; enforces the 256-record and 1 MiB hard caps before publishing the rollover |
+| `HistorySeed`, `LoadedSeed`, `FoldFrom` | `src/runtime/handles.rs:398-445`, `src/runtime/replay_engine.rs:741-810`, `src/runtime/dispatchers/orchestration.rs:1440-1475` | `resolve_and_execute_orchestration_handler` copies `WorkItem::ContinueAsNew.carried_handles` onto `EventKind::OrchestrationStarted`; `HandleTable::first_seed_in_history` reads the seed from `carried_handles` first; `execute_orchestration_scoped` pre-seeds `OrchestrationContext::seed_carried_handles` before poll 1 |
+| `EndCancel` | `src/runtime/handles.rs:617-656`, `src/runtime/execution.rs:307-325, 358-375, 456-470, 626-643`, `src/runtime/dispatchers/orchestration.rs:326-346, 1309-1321` | `plan_owner_end` cancels every handle whose pre-turn durable state is `Running` and that has no `HandleSettled` in the turn delta across `Completed`, `Failed`, `Cancelled`, carry-cap failure, `fail_orchestration_for_limit`, and fallback commit; suppresses starts/cancels for same-turn detaches and skips settled or already-cancelled records |
+| `AckPoison` | `src/runtime/dispatchers/orchestration.rs:1840-1895` | `fail_orchestration_as_poison` cancels running owned children from `ContinueAsNew.carried_handles` on a poisoned `E2` first turn with the rollover message, or from `E1` history (`item.history`) when the rollover message is absent (writing `carried_handles: None` on `E2`); pins `pinned_duroxide_version` whenever a poisoned first turn writes `OrchestrationStarted`; skips cancels and logs when history is unreadable (`history_error.is_some()`) |
+| `Route` (earlier lifetimes & reserved handle form) | `src/runtime/handles.rs:254-262, 540-556`, `src/lib.rs:4635-4658` | `is_reserved_handle_instance_id` + `schedule_sub_orchestration_versioned_with_id_internal` reject forged handle-shaped explicit child ids in `>= 0.4.0` executions (`H33`); fresh 62-bit seed per owner lifetime + high-range decode drops replies from deleted/recreated lifetimes at `warn` (`H26`) |

@@ -1,18 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Durable handle identity, wire encoding, kind interface, and record state fold.
+//! Durable handle identity, wire encoding, kind interface, record state fold,
+//! rollover carry, and owner-end cleanup planning.
 //!
 //! Every owned operation has a handle id of the form:
 //! `{owner}::{tag}::h{seed:016x}_{execution}_{position}`
 //!
 //! Record state is never stored in a separate table: each turn folds the owner's
-//! history into a monotonic `HandleTable` (`Running < CancelRequested < Settled < Released`).
+//! history (including `OrchestrationStarted.carried_handles`) into a monotonic
+//! `HandleTable` (`Running < CancelRequested < Settled < Released`).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::providers::WorkItem;
-use crate::{Event, EventKind, HandleOutcome, NotDetachable, ScheduleKind};
+use crate::{CarriedHandle, CarriedState, Event, EventKind, HandleKind, HandleOutcome, NotDetachable, ScheduleKind};
 
 /// Lower bound for the random handle id seed (`2^62`).
 pub(crate) const HANDLE_SEED_MIN: u64 = 1u64 << 62;
@@ -31,31 +33,49 @@ pub(crate) const MAX_HANDLE_POSITION: u64 = (1u64 << HANDLE_EXEC_SHIFT) - 1;
 /// Maximum execution number supported by handle wire encoding (`2^32 - 1`).
 pub(crate) const MAX_HANDLE_EXECUTION: u64 = (1u64 << 32) - 1;
 
-/// Internal kind discriminator for owned operations.
+/// Internal kind discriminator for owned operations (includes a test-only kind
+/// to prove kind isolation without polluting public [`HandleKind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum HandleKind {
+pub(crate) enum RecordKind {
     SubOrchestration,
     #[cfg(test)]
     TestOther,
 }
 
-impl HandleKind {
+impl From<HandleKind> for RecordKind {
+    fn from(kind: HandleKind) -> Self {
+        match kind {
+            HandleKind::SubOrchestration => RecordKind::SubOrchestration,
+        }
+    }
+}
+
+impl RecordKind {
     /// Short tag embedded between `::` delimiters in the handle id.
     pub(crate) const fn tag(self) -> &'static str {
         match self {
-            HandleKind::SubOrchestration => "sub",
+            RecordKind::SubOrchestration => "sub",
             #[cfg(test)]
-            HandleKind::TestOther => "oth",
+            RecordKind::TestOther => "oth",
         }
     }
 
     /// Parse a tag embedded in a handle id.
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         match tag {
-            "sub" => Some(HandleKind::SubOrchestration),
+            "sub" => Some(RecordKind::SubOrchestration),
             #[cfg(test)]
-            "oth" => Some(HandleKind::TestOther),
+            "oth" => Some(RecordKind::TestOther),
             _ => None,
+        }
+    }
+
+    /// Convert to the public [`HandleKind`] when representable.
+    pub(crate) fn to_public(self) -> Option<HandleKind> {
+        match self {
+            RecordKind::SubOrchestration => Some(HandleKind::SubOrchestration),
+            #[cfg(test)]
+            RecordKind::TestOther => None,
         }
     }
 }
@@ -64,7 +84,7 @@ impl HandleKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHandleId {
     pub(crate) owner: String,
-    pub(crate) kind: HandleKind,
+    pub(crate) kind: RecordKind,
     pub(crate) seed: u64,
     pub(crate) execution: u64,
     pub(crate) position: u64,
@@ -84,7 +104,7 @@ pub(crate) struct DecodedChildWire {
 /// interacts with each operation kind solely through this trait.
 pub(crate) trait HandleKindSpec {
     /// Which operation kind this implementation represents.
-    fn kind(&self) -> HandleKind;
+    fn kind(&self) -> RecordKind;
 
     /// Validate kind-specific detach eligibility for a scheduled future.
     fn check_detach(
@@ -113,8 +133,8 @@ pub(crate) trait HandleKindSpec {
 pub(crate) struct SubOrchestrationKind;
 
 impl HandleKindSpec for SubOrchestrationKind {
-    fn kind(&self) -> HandleKind {
-        HandleKind::SubOrchestration
+    fn kind(&self) -> RecordKind {
+        RecordKind::SubOrchestration
     }
 
     fn check_detach(
@@ -143,7 +163,7 @@ impl HandleKindSpec for SubOrchestrationKind {
         let decoded = decode_child_wire_ids(wire_exec, wire_id)?;
         Some(format_handle_id(
             owner,
-            HandleKind::SubOrchestration,
+            RecordKind::SubOrchestration,
             decoded.seed,
             decoded.execution,
             decoded.position,
@@ -172,18 +192,12 @@ pub(crate) fn draw_handle_seed() -> u64 {
 }
 
 /// Format a handle id: `{owner}::{tag}::h{seed:016x}_{execution}_{position}`.
-pub(crate) fn format_handle_id(owner: &str, kind: HandleKind, seed: u64, execution: u64, position: u64) -> String {
+pub(crate) fn format_handle_id(owner: &str, kind: RecordKind, seed: u64, execution: u64, position: u64) -> String {
     format!("{owner}::{}::h{seed:016x}_{execution}_{position}", kind.tag())
 }
 
-/// Parse a handle id back into its owner, kind, seed, execution, and position.
-pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
-    let (rest, suffix) = id.rsplit_once("::")?;
-    let (owner, tag) = rest.rsplit_once("::")?;
-    if owner.is_empty() {
-        return None;
-    }
-    let kind = HandleKind::from_tag(tag)?;
+/// Parse the trailing handle suffix `h{seed:016x}_{execution}_{position}`.
+pub(crate) fn parse_handle_suffix(suffix: &str) -> Option<(u64, u64, u64)> {
     let rest_suffix = suffix.strip_prefix('h')?;
     let mut parts = rest_suffix.split('_');
     let seed_hex = parts.next()?;
@@ -217,6 +231,19 @@ pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
         return None;
     }
 
+    Some((seed, execution, position))
+}
+
+/// Parse a handle id back into its owner, kind, seed, execution, and position.
+pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
+    let (rest, suffix) = id.rsplit_once("::")?;
+    let (owner, tag) = rest.rsplit_once("::")?;
+    if owner.is_empty() {
+        return None;
+    }
+    let kind = RecordKind::from_tag(tag)?;
+    let (seed, execution, position) = parse_handle_suffix(suffix)?;
+
     Some(ParsedHandleId {
         owner: owner.to_string(),
         kind,
@@ -224,6 +251,23 @@ pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
         execution,
         position,
     })
+}
+
+/// Returns `true` if `instance` has the reserved handle id form after its last `::sub::`
+/// (rule H33, 03-runtime-design.md §3.1).
+pub(crate) fn is_reserved_handle_instance_id(instance: &str) -> bool {
+    let Some((_prefix, suffix)) = instance.rsplit_once("::sub::") else {
+        return false;
+    };
+    parse_handle_suffix(suffix).is_some()
+}
+
+/// Sort key placing handles deterministically in creation / oldest-first order.
+fn handle_sort_key(id: &str) -> (u64, u64, &str) {
+    match parse_handle_id(id) {
+        Some(parsed) => (parsed.execution, parsed.position, id),
+        None => (u64::MAX, u64::MAX, id),
+    }
 }
 
 /// Encode `(seed, execution, position)` into `(parent_execution_id, parent_id)` for child starts.
@@ -279,12 +323,29 @@ impl HandleRecordState {
             HandleRecordState::Released => 3,
         }
     }
+
+    fn from_carried(state: &CarriedState) -> Self {
+        match state {
+            CarriedState::Running => HandleRecordState::Running,
+            CarriedState::CancelRequested => HandleRecordState::CancelRequested,
+            CarriedState::Settled(outcome) => HandleRecordState::Settled(outcome.clone()),
+        }
+    }
+
+    fn to_carried(&self) -> Option<CarriedState> {
+        match self {
+            HandleRecordState::Running => Some(CarriedState::Running),
+            HandleRecordState::CancelRequested => Some(CarriedState::CancelRequested),
+            HandleRecordState::Settled(outcome) => Some(CarriedState::Settled(outcome.clone())),
+            HandleRecordState::Released => None,
+        }
+    }
 }
 
 /// In-memory record of an owned operation, rebuilt by folding history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandleRecord {
-    pub(crate) kind: HandleKind,
+    pub(crate) kind: RecordKind,
     pub(crate) state: HandleRecordState,
 }
 
@@ -324,24 +385,65 @@ impl HandleTable {
         table
     }
 
-    /// Extract the id seed from the first handle start event in `events` (03-runtime-design.md §3.1).
+    /// Fold a carried-handles slice directly into a `HandleTable` (used on poisoned/fallback
+    /// first turns of `E2` when only the carried list is present).
+    pub(crate) fn from_carried(carried: &[CarriedHandle]) -> Self {
+        let mut table = Self::new();
+        table.seed_carried_handles(carried);
+        table
+    }
+
+    /// Extract the id seed from the first handle source in `events` (03-runtime-design.md §3.1):
+    /// `OrchestrationStarted.carried_handles` first, then the first marked schedule event.
     // TLA+: docs/formal/durable-handles/HandleReplay.tla HistorySeed
     pub(crate) fn first_seed_in_history<'a>(events: impl Iterator<Item = &'a Event>) -> Option<u64> {
         for event in events {
-            if let EventKind::SubOrchestrationScheduled {
-                handle: Some(handle_id),
-                ..
-            } = &event.kind
-                && let Some(parsed) = parse_handle_id(handle_id)
-            {
-                return Some(parsed.seed);
+            match &event.kind {
+                EventKind::OrchestrationStarted {
+                    carried_handles: Some(carried),
+                    ..
+                } => {
+                    for entry in carried {
+                        if let Some(parsed) = parse_handle_id(&entry.id) {
+                            return Some(parsed.seed);
+                        }
+                    }
+                }
+                EventKind::SubOrchestrationScheduled {
+                    handle: Some(handle_id),
+                    ..
+                } => {
+                    if let Some(parsed) = parse_handle_id(handle_id) {
+                        return Some(parsed.seed);
+                    }
+                }
+                _ => {}
             }
         }
         None
     }
 
+    /// Monotonically seed carried handle records from `OrchestrationStarted.carried_handles`.
+    pub(crate) fn seed_carried_handles(&mut self, carried: &[CarriedHandle]) {
+        for entry in carried {
+            let incoming = HandleRecordState::from_carried(&entry.state);
+            let kind = RecordKind::from(entry.kind);
+            match self.records.get_mut(&entry.id) {
+                Some(existing) => {
+                    if incoming.rank() > existing.state.rank() {
+                        existing.state = incoming;
+                    }
+                }
+                None => {
+                    self.records
+                        .insert(entry.id.clone(), HandleRecord { kind, state: incoming });
+                }
+            }
+        }
+    }
+
     /// Insert a newly detached record as `Running` if not already present.
-    pub(crate) fn insert_running(&mut self, handle_id: String, kind: HandleKind) {
+    pub(crate) fn insert_running(&mut self, handle_id: String, kind: RecordKind) {
         self.records.entry(handle_id).or_insert(HandleRecord {
             kind,
             state: HandleRecordState::Running,
@@ -378,11 +480,17 @@ impl HandleTable {
     /// Apply one history event to this table using monotonic forward-only transitions.
     pub(crate) fn apply_event(&mut self, event: &Event) {
         match &event.kind {
+            EventKind::OrchestrationStarted {
+                carried_handles: Some(carried),
+                ..
+            } => {
+                self.seed_carried_handles(carried);
+            }
             EventKind::SubOrchestrationScheduled {
                 handle: Some(handle_id),
                 ..
             } => {
-                self.insert_running(handle_id.clone(), HandleKind::SubOrchestration);
+                self.insert_running(handle_id.clone(), RecordKind::SubOrchestration);
             }
             EventKind::HandleCancelRequested { handle, .. } => {
                 self.mark_cancel_requested(handle);
@@ -402,9 +510,30 @@ impl HandleTable {
         self.records.get(handle_id)
     }
 
+    /// Produce the deterministic oldest-first list of unreleased records to carry across
+    /// `continue_as_new` (rules H18, H19; 03-runtime-design.md §7).
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla CarryOf
+    pub(crate) fn to_carried_handles(&self) -> Vec<CarriedHandle> {
+        let mut carried: Vec<CarriedHandle> = self
+            .records
+            .iter()
+            .filter_map(|(id, rec)| {
+                let state = rec.state.to_carried()?;
+                let kind = rec.kind.to_public()?;
+                Some(CarriedHandle {
+                    id: id.clone(),
+                    kind,
+                    state,
+                })
+            })
+            .collect();
+        carried.sort_by(|a, b| handle_sort_key(&a.id).cmp(&handle_sort_key(&b.id)));
+        carried
+    }
+
     /// Classify an incoming reply for `handle_id` and `expected_kind` against the routing view.
     // TLA+: docs/formal/durable-handles/DurableHandles.tla Route, DispAt
-    pub(crate) fn settle_disposition(&self, handle_id: &str, expected_kind: HandleKind) -> SettleDisposition {
+    pub(crate) fn settle_disposition(&self, handle_id: &str, expected_kind: RecordKind) -> SettleDisposition {
         match self.records.get(handle_id) {
             Some(rec) if rec.kind == expected_kind => match rec.state {
                 HandleRecordState::Running | HandleRecordState::CancelRequested => SettleDisposition::Settle,
@@ -422,6 +551,187 @@ impl HandleTable {
     }
 }
 
+/// Build the durable pre-turn `HandleTable` for the current execution.
+///
+/// On a non-first turn (`persisted_history` non-empty), folds `persisted_history`.
+/// On a first turn (`persisted_history` empty, such as E2 started by `ContinueAsNew`),
+/// folds only the `OrchestrationStarted` event at `delta[0]` (carrying `carried_handles`).
+pub(crate) fn pre_turn_handle_table(persisted_history: &[Event], delta: &[Event]) -> HandleTable {
+    if !persisted_history.is_empty() {
+        HandleTable::fold_history(persisted_history.iter())
+    } else if let Some(first) = delta.first()
+        && matches!(first.kind, EventKind::OrchestrationStarted { .. })
+    {
+        HandleTable::fold_history(std::iter::once(first))
+    } else {
+        HandleTable::new()
+    }
+}
+
+/// Collect the set of handle ids that received `EventKind::HandleSettled` in `delta`.
+pub(crate) fn settled_handles_in_delta(delta: &[Event]) -> HashSet<String> {
+    delta
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::HandleSettled { handle, .. } => Some(handle.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Owner-end cancellation and untaken-result plan computed from durable history
+/// (rules H22-H24, H37; 03-runtime-design.md §8 & §15).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OwnerEndPlan {
+    /// Deterministic list of `(handle_id, kind)` that must receive a `CancelInstance`.
+    pub(crate) cancels: Vec<(String, HandleKind)>,
+    /// Counts of untaken `Settled` results dropped at owner end, grouped by kind.
+    pub(crate) untaken_by_kind: Vec<(HandleKind, u64)>,
+    /// Counts of owner-end cancels sent, grouped by kind.
+    pub(crate) cancels_by_kind: Vec<(HandleKind, u64)>,
+}
+
+impl OwnerEndPlan {
+    pub(crate) fn total_untaken(&self) -> u64 {
+        self.untaken_by_kind.iter().map(|(_, c)| *c).sum()
+    }
+
+    pub(crate) fn total_cancels(&self) -> u64 {
+        self.cancels_by_kind.iter().map(|(_, c)| *c).sum()
+    }
+}
+
+/// Compute owner-end cancels and dropped untaken results (03-runtime-design.md §8):
+///
+/// A handle gets a cancel iff:
+/// 1. An earlier commit sent its start (present in `pre_turn`, including carried records).
+/// 2. No `HandleSettled` exists for it in `pre_turn` or `settled_in_delta`.
+/// 3. No earlier commit sent it a cancel (`pre_turn` state is `Running`).
+///
+/// Untaken results are every `Settled` record remaining in `final_table`.
+// TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel, AckPoison
+pub(crate) fn plan_owner_end(
+    pre_turn: &HandleTable,
+    final_table: &HandleTable,
+    settled_in_delta: &HashSet<String>,
+) -> OwnerEndPlan {
+    let mut cancels: Vec<(String, HandleKind)> = pre_turn
+        .records
+        .iter()
+        .filter_map(|(id, rec)| {
+            if rec.state == HandleRecordState::Running && !settled_in_delta.contains(id) {
+                let kind = rec.kind.to_public()?;
+                Some((id.clone(), kind))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cancels.sort_by(|a, b| handle_sort_key(&a.0).cmp(&handle_sort_key(&b.0)));
+
+    let mut cancel_counts: HashMap<HandleKind, u64> = HashMap::new();
+    for (_, kind) in &cancels {
+        *cancel_counts.entry(*kind).or_insert(0) += 1;
+    }
+
+    let mut untaken_counts: HashMap<HandleKind, u64> = HashMap::new();
+    for rec in final_table.records.values() {
+        if matches!(rec.state, HandleRecordState::Settled(_))
+            && let Some(kind) = rec.kind.to_public()
+        {
+            *untaken_counts.entry(kind).or_insert(0) += 1;
+        }
+    }
+
+    let mut cancels_by_kind: Vec<(HandleKind, u64)> = cancel_counts.into_iter().collect();
+    cancels_by_kind.sort_by_key(|(k, _)| k.as_str());
+
+    let mut untaken_by_kind: Vec<(HandleKind, u64)> = untaken_counts.into_iter().collect();
+    untaken_by_kind.sort_by_key(|(k, _)| k.as_str());
+
+    OwnerEndPlan {
+        cancels,
+        untaken_by_kind,
+        cancels_by_kind,
+    }
+}
+
+/// Return up to `max_items` oldest handles from `carried` (which is sorted oldest-first)
+/// as `(handle_id, age_in_executions)` pairs (03-runtime-design.md §15).
+pub(crate) fn oldest_handles(
+    carried: &[CarriedHandle],
+    current_execution: u64,
+    max_items: usize,
+) -> Vec<(String, u64)> {
+    let mut items: Vec<(String, u64)> = carried
+        .iter()
+        .map(|ch| {
+            let age = parse_handle_id(&ch.id)
+                .map(|p| current_execution.saturating_sub(p.execution))
+                .unwrap_or(0);
+            (ch.id.clone(), age)
+        })
+        .collect();
+    // Highest age first, deterministic handle sort key tie-break.
+    items.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| handle_sort_key(&a.0).cmp(&handle_sort_key(&b.0)))
+    });
+    items.truncate(max_items);
+    items
+}
+
+/// Format `(handle_id, age)` pairs for structured carry warning/error logs.
+pub(crate) fn format_oldest_handles(oldest: &[(String, u64)]) -> String {
+    oldest
+        .iter()
+        .map(|(id, age)| format!("{id}(age={age})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Rollover carry telemetry collected during turn execution and emitted after ack succeeds.
+#[derive(Debug, Default, Clone)]
+pub(in crate::runtime) struct CarryTelemetry {
+    pub(in crate::runtime) record_count: usize,
+    pub(in crate::runtime) bytes: usize,
+    pub(in crate::runtime) untaken_count: usize,
+    pub(in crate::runtime) oldest_age: u64,
+    pub(in crate::runtime) oldest_handles: Vec<(String, u64)>,
+    pub(in crate::runtime) cap_exceeded: bool,
+}
+
+/// Post-ack handle telemetry for one committed orchestration turn.
+#[derive(Debug, Default, Clone)]
+pub(in crate::runtime) struct HandleTurnTelemetry {
+    pub(in crate::runtime) unmatched_replies: u64,
+    pub(in crate::runtime) carry: Option<CarryTelemetry>,
+    pub(in crate::runtime) owner_end: Option<OwnerEndPlan>,
+}
+
+/// Build [`CarryTelemetry`] from a non-empty carried list for `current_execution`.
+pub(in crate::runtime) fn build_carry_telemetry(
+    carried: &[CarriedHandle],
+    bytes: usize,
+    current_execution: u64,
+    cap_exceeded: bool,
+) -> CarryTelemetry {
+    let untaken_count = carried
+        .iter()
+        .filter(|ch| matches!(ch.state, CarriedState::Settled(_)))
+        .count();
+    let oldest = oldest_handles(carried, current_execution, 5);
+    let oldest_age = oldest.first().map(|(_, age)| *age).unwrap_or(0);
+    CarryTelemetry {
+        record_count: carried.len(),
+        bytes,
+        untaken_count,
+        oldest_age,
+        oldest_handles: oldest,
+        cap_exceeded,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,8 +739,8 @@ mod tests {
     struct FakeOtherKind;
 
     impl HandleKindSpec for FakeOtherKind {
-        fn kind(&self) -> HandleKind {
-            HandleKind::TestOther
+        fn kind(&self) -> RecordKind {
+            RecordKind::TestOther
         }
 
         fn check_detach(
@@ -450,7 +760,7 @@ mod tests {
             let decoded = decode_child_wire_ids(wire_exec, wire_id)?;
             Some(format_handle_id(
                 owner,
-                HandleKind::TestOther,
+                RecordKind::TestOther,
                 decoded.seed,
                 decoded.execution,
                 decoded.position,
@@ -468,12 +778,12 @@ mod tests {
     #[test]
     fn handle_id_and_wire_round_trip() {
         let seed = 0x5f3a_61c2_d4e5_b7a8;
-        let id = format_handle_id("wf-run-42", HandleKind::SubOrchestration, seed, 1, 1);
+        let id = format_handle_id("wf-run-42", RecordKind::SubOrchestration, seed, 1, 1);
         assert_eq!(id, "wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1");
 
         let parsed = parse_handle_id(&id).expect("valid handle id");
         assert_eq!(parsed.owner, "wf-run-42");
-        assert_eq!(parsed.kind, HandleKind::SubOrchestration);
+        assert_eq!(parsed.kind, RecordKind::SubOrchestration);
         assert_eq!(parsed.seed, seed);
         assert_eq!(parsed.execution, 1);
         assert_eq!(parsed.position, 1);
@@ -487,7 +797,7 @@ mod tests {
         assert_eq!(decoded.position, 1);
 
         // Grandchild owner containing `::sub::` parses cleanly from the right.
-        let grand = format_handle_id("root::sub::2", HandleKind::SubOrchestration, seed, 3, 7);
+        let grand = format_handle_id("root::sub::2", RecordKind::SubOrchestration, seed, 3, 7);
         let parsed_grand = parse_handle_id(&grand).expect("valid grandchild handle id");
         assert_eq!(parsed_grand.owner, "root::sub::2");
         assert_eq!(parsed_grand.execution, 3);
@@ -547,7 +857,7 @@ mod tests {
         assert_ne!(sub_id, other_id);
 
         let mut table = HandleTable::new();
-        table.insert_running(sub_id.clone(), HandleKind::SubOrchestration);
+        table.insert_running(sub_id.clone(), RecordKind::SubOrchestration);
 
         // Same owner, seed, execution, and position, but decoded as another kind: must not settle.
         let (wire_exec, wire_id) = encode_child_wire_ids(seed, 1, 1);
@@ -555,13 +865,13 @@ mod tests {
             .decode_reply_wire(owner, wire_exec, wire_id)
             .expect("decodes other kind");
         assert_eq!(
-            table.settle_disposition(&other_reply_id, HandleKind::TestOther),
+            table.settle_disposition(&other_reply_id, RecordKind::TestOther),
             SettleDisposition::UnmatchedMissing
         );
 
         // Even if the exact sub handle id string is probed with the wrong kind, it must not settle.
         assert_eq!(
-            table.settle_disposition(&sub_id, HandleKind::TestOther),
+            table.settle_disposition(&sub_id, RecordKind::TestOther),
             SettleDisposition::UnmatchedMissing
         );
 
@@ -570,7 +880,7 @@ mod tests {
             .decode_reply_wire(owner, seed ^ 1, wire_id)
             .expect("decodes stale seed");
         assert_eq!(
-            table.settle_disposition(&stale_reply_id, HandleKind::SubOrchestration),
+            table.settle_disposition(&stale_reply_id, RecordKind::SubOrchestration),
             SettleDisposition::UnmatchedMissing
         );
 
@@ -580,8 +890,88 @@ mod tests {
             .expect("decodes matching");
         assert_eq!(matching_reply_id, sub_id);
         assert_eq!(
-            table.settle_disposition(&matching_reply_id, HandleKind::SubOrchestration),
+            table.settle_disposition(&matching_reply_id, RecordKind::SubOrchestration),
             SettleDisposition::Settle
         );
+    }
+
+    #[test]
+    fn reserved_handle_instance_id_detection() {
+        assert!(is_reserved_handle_instance_id("wf::sub::h5f3a61c2d4e5b7a8_1_1"));
+        assert!(is_reserved_handle_instance_id(
+            "root::sub::2::sub::h4000000000000000_3_9"
+        ));
+        assert!(is_reserved_handle_instance_id("::sub::h7fffffffffffffff_1_1"));
+        // Ordinary generated ids and non-handle ids are allowed.
+        assert!(!is_reserved_handle_instance_id("wf::sub::2"));
+        assert!(!is_reserved_handle_instance_id("wf::sub::1_2"));
+        assert!(!is_reserved_handle_instance_id("plain-child-id"));
+        // Out-of-range seed (< 2^62), uppercase hex, leading zeros, or zero execution/position.
+        assert!(!is_reserved_handle_instance_id("wf::sub::h0000000000000001_1_1"));
+        assert!(!is_reserved_handle_instance_id("wf::sub::h5F3A61C2D4E5B7A8_1_1"));
+        assert!(!is_reserved_handle_instance_id("wf::sub::h5f3a61c2d4e5b7a8_01_1"));
+        assert!(!is_reserved_handle_instance_id("wf::sub::h5f3a61c2d4e5b7a8_0_1"));
+        assert!(!is_reserved_handle_instance_id("wf::sub::h5f3a61c2d4e5b7a8_1_0"));
+    }
+
+    #[test]
+    fn carried_handles_order_seed_and_owner_end_plan() {
+        let seed = 0x5f3a_61c2_d4e5_b7a8;
+        let h1 = format_handle_id("o", RecordKind::SubOrchestration, seed, 1, 1);
+        let h2 = format_handle_id("o", RecordKind::SubOrchestration, seed, 1, 2);
+        let h3 = format_handle_id("o", RecordKind::SubOrchestration, seed, 2, 1);
+        let h4 = format_handle_id("o", RecordKind::SubOrchestration, seed, 2, 2);
+
+        let mut pre = HandleTable::new();
+        pre.insert_running(h1.clone(), RecordKind::SubOrchestration);
+        pre.insert_running(h2.clone(), RecordKind::SubOrchestration);
+        pre.mark_cancel_requested(&h2);
+        pre.insert_running(h3.clone(), RecordKind::SubOrchestration);
+        pre.mark_settled(&h3, HandleOutcome::Completed { result: "r3".into() });
+        pre.insert_running(h4.clone(), RecordKind::SubOrchestration);
+
+        let carried = pre.to_carried_handles();
+        assert_eq!(carried.len(), 4);
+        assert_eq!(carried[0].id, h1);
+        assert_eq!(carried[1].id, h2);
+        assert_eq!(carried[2].id, h3);
+        assert_eq!(carried[3].id, h4);
+
+        // Seed recovery reads from carried_handles on OrchestrationStarted.
+        let started = Event::with_event_id(
+            1,
+            "o",
+            3,
+            None,
+            EventKind::OrchestrationStarted {
+                name: "Owner".into(),
+                version: "1.0.0".into(),
+                input: String::new(),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                carry_forward_events: None,
+                initial_custom_status: None,
+                carried_handles: Some(carried.clone()),
+            },
+        );
+        assert_eq!(
+            HandleTable::first_seed_in_history(std::iter::once(&started)),
+            Some(seed)
+        );
+
+        // Suppose h4 settles in delta, and final_table keeps h3 & h4 as Settled.
+        let mut final_table = pre.clone();
+        final_table.mark_settled(&h4, HandleOutcome::Completed { result: "r4".into() });
+        let settled_delta: HashSet<String> = [h4.clone()].into_iter().collect();
+
+        let plan = plan_owner_end(&pre, &final_table, &settled_delta);
+        // Only h1 was pre-turn Running and not settled in delta (h2 was CancelRequested, h3/h4 Settled).
+        assert_eq!(plan.cancels, vec![(h1.clone(), HandleKind::SubOrchestration)]);
+        assert_eq!(plan.total_cancels(), 1);
+        assert_eq!(plan.total_untaken(), 2);
+
+        let oldest = oldest_handles(&carried, 4, 2);
+        assert_eq!(oldest, vec![(h1, 3), (h2, 3)]);
     }
 }

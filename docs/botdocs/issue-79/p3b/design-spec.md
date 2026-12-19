@@ -206,7 +206,7 @@ pub enum CarriedState {
 - Older `OrchestrationStarted` and `WorkItem::ContinueAsNew` JSON without `carried_handles` decode cleanly via `#[serde(default)]`.
 - Pre-`0.4.0` executions keep their existing rule for explicit child instance ids (`H33` applies only when `handles_enabled` is true).
 - Handle metrics and carry warnings execute only after `ack_orchestration_with_changes` returns `Ok(())`, preventing replay duplication or uncommitted counts.
-- Risk: `old_worker_child_size_limit_failure_settles_record` pins the `old-p1` fixture crate to git commit `b0764f7a3d36232b20fb199acb88a0a43f88180b` until the `0.3.x` fix release is published on crates.io; this is noted under Before Merge.
+- Risk: `old-030` pins GitHub tag `v0.3.0` (`6be9da82`) and `old-p1` pins commit `b0764f7a3d36232b20fb199acb88a0a43f88180b`. Both move to published crates.io releases once `0.3.0` or `0.3.x` ships.
 
 ---
 
@@ -214,9 +214,35 @@ pub enum CarriedState {
 
 | Relaxed rule | Why needed | Exact edits made | Approval |
 |---|---|---|---|
-| `existing-test-edit` (struct literals) | Adding `carried_handles: Option<Vec<CarriedHandle>>` to `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` causes compile errors at existing struct literals. | Added `carried_handles: None` only (zero behavior changes) at 131 `OrchestrationStarted` sites (38 files) and 20 `ContinueAsNew` sites (10 files). Registered the new `handles` validation tests in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (struct literals) | Adding `carried_handles: Option<Vec<CarriedHandle>>` to `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` causes compile errors at existing struct literals. | Added `carried_handles: None` only (zero behavior changes) across 40 existing files (146 sites total; listed in the file-count table below). Registered 5 new validation tests in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (`WorkItemCall` lint) | Adding `carried_handles` grows `WorkItem` from 200 to 224 bytes (`WorkItemCall::Ack` becomes 248 bytes vs `Abandon` 24 bytes, above clippy's 200-byte threshold). Boxing the new field does not help: `Option<Box<_>>` still makes 208 bytes, above 200. | Added `#[allow(clippy::large_enum_variant)]` with a one-line comment on `pub enum WorkItemCall` in `tests/common/fault_injection.rs` (line 702). Zero other changes to that helper. | Lead session `cd4f6fa0` under the owner's standing compile-completion approval, 2026-12-18 21:27 PST. |
 | `existing-test-edit` (`p3a` gap test) | `tests/handle_tests.rs` `detach_then_rollover_in_one_turn_starts_child_once` returned immediately in `E2` because `p3a` lacked carry and owner-end cancellation; with `p3b`, returning before the child finishes cancels the child. | Updated `Parent` in `E2` to deserialize `DurableHandle`, wait on it, and take the result. Kept both original assertions (`child_status == "from-rollover"` and `child_starts == 1`) and verified `E2` receives `"from-rollover"`. | Extended approval by `@affandar`, 2026-12-18 20:51 PST ("Allow it and extend the approval"). |
 | `documented-limit` | `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` gain `carried_handles: Option<Vec<CarriedHandle>>` (`0.4.0` minor break for literal builders). | Listed both changed variants and new types under What This Adds and under `0.4.0` in `docs/migration-guide.md`. JSON stays byte-identical when `None`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+
+### File counts for `carried_handles: None` completions (40 files, 146 sites)
+
+| File | Sites | File | Sites |
+|---|---:|---|---:|
+| `src/provider_validation/atomicity.rs` | 6 | `tests/can_abandon_failure.rs` | 5 |
+| `src/provider_validation/bulk_deletion.rs` | 1 | `tests/common/mod.rs` | 2 |
+| `src/provider_validation/cancellation.rs` | 11 | `tests/continue_as_new_parent_link_serde_tests.rs` | 1 |
+| `src/provider_validation/capability_filtering.rs` | 2 | `tests/handle_serde_tests.rs` | 1 |
+| `src/provider_validation/deletion.rs` | 9 | `tests/handle_tests.rs` | 1 |
+| `src/provider_validation/error_handling.rs` | 2 | `tests/invocation_cleanup_tests.rs` | 1 |
+| `src/provider_validation/instance_creation.rs` | 5 | `tests/parent_execution_id_serde_tests.rs` | 1 |
+| `src/provider_validation/kv_store.rs` | 3 | `tests/poison_disposition_tests.rs` | 1 |
+| `src/provider_validation/lock_expiration.rs` | 2 | `tests/provider_atomic_tests.rs` | 2 |
+| `src/provider_validation/management.rs` | 6 | `tests/races_tests.rs` | 1 |
+| `src/provider_validation/mod.rs` | 1 | `tests/replay_engine/handles.rs` | 1 |
+| `src/provider_validation/multi_execution.rs` | 7 | `tests/replay_engine/helpers.rs` | 1 |
+| `src/provider_validation/poison_message.rs` | 2 | `tests/replay_poll_rule_tests.rs` | 1 |
+| `src/provider_validation/prune.rs` | 4 | `tests/runtime_version_warnings.rs` | 1 |
+| `src/provider_validation/queue_semantics.rs` | 2 | `tests/scenarios/replay_versioning.rs` | 1 |
+| `src/provider_validation/race_replay.rs` | 13 | `tests/scenarios/suborch_id_collision.rs` | 3 |
+| `src/provider_validation/tag_filtering.rs` | 1 | `tests/scenarios/version_replay_bug.rs` | 6 |
+| `src/providers/sqlite.rs` | 4 | `tests/sqlite_tests.rs` | 7 |
+| `src/runtime/invocation_scope.rs` | 1 | `src/runtime/replay_engine.rs` | 1 |
+| `src/runtime/replay_engine_tests.rs` | 6 | `src/runtime/state_helpers.rs` | 20 |
 
 ### Exact update to `detach_then_rollover_in_one_turn_starts_child_once`
 
@@ -286,4 +312,5 @@ New `Parent` in `tests/handle_tests.rs`:
 | Pre-poll initialization and `prep_completions` reply routing | `src/runtime/replay_engine.rs:164-285, 735-805` |
 | Explicit child id validation | `src/lib.rs:4595-4630` |
 | Existing `p3a` rollover test | `tests/handle_tests.rs:726-781` |
+| `WorkItemCall` test helper enum | `tests/common/fault_injection.rs:702` |
 | Formal protocol model (`CarryOf`, `EndCancel`, `AckPoison`, `Route`) | `docs/formal/durable-handles/DurableHandles.tla:475-520, 625-660, 1075-1115` |

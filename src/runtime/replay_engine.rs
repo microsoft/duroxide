@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use tracing::{debug, warn};
 
 use super::handles::{
-    HANDLE_WIRE_BASE, HandleKind, HandleKindSpec, HandleTable, SettleDisposition, SubOrchestrationKind,
+    HANDLE_WIRE_BASE, HandleKindSpec, HandleTable, RecordKind, SettleDisposition, SubOrchestrationKind,
 };
 use super::task_safety::{UserOperation, dispose_user_payload};
 
@@ -198,7 +198,7 @@ impl ReplayEngine {
                             self.unmatched_handle_replies += 1;
                         }
                         Some(handle_id) => {
-                            match routing_view.settle_disposition(&handle_id, HandleKind::SubOrchestration) {
+                            match routing_view.settle_disposition(&handle_id, RecordKind::SubOrchestration) {
                                 SettleDisposition::Settle => {
                                     // Rule H11: owned child failures (including system errors) are data,
                                     // never aborting the owner turn.
@@ -790,18 +790,26 @@ impl ReplayEngine {
                 ctx.set_is_replaying(false);
             }
 
-            // Pre-initialize accumulated_custom_status from OrchestrationStarted before any polling.
-            // This is needed because the first poll may happen before apply_history_event processes
-            // the OrchestrationStarted event (the loop polls before applying at each iteration).
+            // Pre-initialize accumulated_custom_status and carried_handles from OrchestrationStarted
+            // before any polling. The loop polls before applying at each iteration, so both must exist
+            // in the code view before poll 1 (03-runtime-design.md §6 & §7).
             if let Some(EventKind::OrchestrationStarted {
-                initial_custom_status: Some(status),
+                initial_custom_status,
+                carried_handles,
                 ..
             }) = working_history.first().map(|e| &e.kind)
             {
-                ctx.inner
-                    .lock()
-                    .expect("Mutex should not be poisoned")
-                    .accumulated_custom_status = Some(status.clone());
+                if let Some(status) = initial_custom_status {
+                    ctx.inner
+                        .lock()
+                        .expect("Mutex should not be poisoned")
+                        .accumulated_custom_status = Some(status.clone());
+                }
+                if let Some(carried) = carried_handles
+                    && !carried.is_empty()
+                {
+                    ctx.seed_carried_handles(carried);
+                }
             }
 
             // TLA+: docs/formal/durable-handles/HandleReplay.tla Iter
@@ -2138,11 +2146,6 @@ impl ReplayEngine {
             .map(|(_, wire)| *wire)
     }
 
-    /// Whether `handle_id` was detached in this turn (used to suppress cancels on terminal turns, rule H16).
-    pub(crate) fn was_handle_detached_this_turn(&self, handle_id: &str) -> bool {
-        self.owned_start_handles.values().any(|(h, _)| h == handle_id)
-    }
-
     /// Handle cancellations `(handle_id, reason)` emitted in this turn.
     pub(crate) fn handle_cancels(&self) -> &[(String, String)] {
         &self.handle_cancels
@@ -2527,6 +2530,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
         );

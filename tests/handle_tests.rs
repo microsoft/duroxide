@@ -748,10 +748,12 @@ async fn detach_then_rollover_in_one_turn_starts_child_once() {
                     .schedule_sub_orchestration("Child", "from-rollover")
                     .detach_handle()?;
                 // Roll over in the SAME turn as detach (rule H3).
-                return ctx.continue_as_new(h.id().to_string()).await;
+                return ctx.continue_as_new_typed(&h).await;
             }
-            // Execution 2 receives the handle id string (carry comes in p3b).
-            Ok(input)
+            // Execution 2 receives the carried handle, waits on it, and takes the result.
+            let h: DurableHandle = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+            let result = ctx.wait_on(&h).await?.take()?;
+            Ok(format!("{}|{}", h.id(), result))
         })
         .build();
 
@@ -762,16 +764,20 @@ async fn detach_then_rollover_in_one_turn_starts_child_once() {
         .start_orchestration("detach-rollover", "Parent", "first")
         .await
         .expect("start");
-    let child_id = completed_output(
+    let parent_output = completed_output(
         client
             .wait_for_orchestration("detach-rollover", Duration::from_secs(5))
             .await
             .expect("wait"),
     );
+    let (child_id, taken_result) = parent_output
+        .split_once('|')
+        .expect("expected child_id|result output from Parent E2");
+    assert_eq!(taken_result, "from-rollover");
 
     // The child detached in the rollover turn MUST start and complete once!
     let child_status = client
-        .wait_for_orchestration(&child_id, Duration::from_secs(5))
+        .wait_for_orchestration(child_id, Duration::from_secs(5))
         .await
         .expect("wait child");
     assert_eq!(completed_output(child_status), "from-rollover");
@@ -1392,6 +1398,7 @@ async fn cancel_after_unseen_reply_keeps_result() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     started.duroxide_version = "0.4.0".into();

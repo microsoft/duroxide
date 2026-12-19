@@ -37,6 +37,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
             },
         )];
 
@@ -124,6 +125,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -221,6 +223,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
             },
         )];
 
@@ -266,6 +269,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
             },
         )];
 
@@ -318,6 +322,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
             },
         )];
 
@@ -387,6 +392,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
             },
         )];
 
