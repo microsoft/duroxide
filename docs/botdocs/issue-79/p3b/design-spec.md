@@ -1,0 +1,289 @@
+# Issue 79 Part 3b: Rollover Carry, Owner End, Mixed Fleets, and Observability
+
+**Status:** Design specification (`p3b`, stacked on `waldemort/issue-79-p3a` at `75db3075`, PR #94)  
+**Issue:** `microsoft/duroxide#79` · **Branch:** `waldemort/issue-79-p3b` · **Owner:** `@affandar`
+
+---
+
+## (a) Summary
+
+Part `p3a` added single-execution durable handles, leaving two gaps: handles are lost across `continue_as_new`, and ending an owner leaves its running owned children alive.
+Part `p3b` carries every unreleased handle record across rollover with hard count and byte caps, and cancels every running owned child on every owner-ending path.
+It also blocks forged handle-shaped explicit child ids, proves mixed-fleet interoperability against older workers, exports handle metrics and warnings, and adds provider validation tests.
+
+---
+
+## (b) Background
+
+A Duroxide orchestration runs in discrete executions, each with its own event history.
+When an orchestration calls `continue_as_new`, the runtime ends the current execution and starts the next execution with a fresh history.
+
+| Term | Meaning |
+|---|---|
+| Execution (`E1`, `E2`) | One event history of an orchestration instance; `continue_as_new` starts the next execution. |
+| Record | The runtime's durable state for one detached handle, folded from history (`Running`, `CancelRequested`, `Settled`, or `Released`). |
+| Carried list (`carried_handles`) | Unreleased records serialized onto `WorkItem::ContinueAsNew` and copied into the next execution's `OrchestrationStarted` event. |
+| Owner end | Any terminal commit of an owner: completion, failure, cancellation, limit failure, fallback commit, or poison termination. |
+| Reserved handle form | An explicit child id whose suffix after the last `::sub::` matches `h{16 lowercase hex}_{execution}_{position}`. |
+
+---
+
+## (c) Repro (Today on `waldemort/issue-79-p3a`)
+
+### Scenario 1: The eight-minute export across rollover
+
+An `Export` child takes eight minutes.
+At five minutes the supervisor reports progress, passes the detached handle to `continue_as_new`, and waits in `E2`.
+
+| Step | Time | What happens today on `p3a` | Durable state after step |
+|---:|---|---|---|
+| 1 | 0 min | `E1` detaches `Export` (`h = sup::sub::h5f3a61c2d4e5b7a8_1_1`) and starts a 5-minute timer. | `E1` history holds `SubOrchestrationScheduled { handle: Some(h) }`; one child start leaves. |
+| 2 | 5 min | Timer wins. `E1` updates status and calls `continue_as_new(h)`. | `WorkItem::ContinueAsNew` carries no handle list. `E1` ends as `ContinuedAsNew`. |
+| 3 | 5 min | `E2` starts with `OrchestrationStarted` and calls `ctx.wait_on(&h).await`. | `E2` has an empty handle table. `wait_on` returns `Err(Unknown)` immediately (wrong). |
+| 4 | 8 min | `Export` finishes and sends `SubOrchCompleted` naming `h`. | No record exists in `E2`. The reply is dropped as unmatched, and the export result is lost (wrong). |
+
+The caller observes `Err(DurableHandleError::Unknown)` in `E2` instead of collecting the original export result at eight minutes.
+
+### Scenario 2: Owner ends while a carried child runs
+
+Suppose `E2` fails on a deadline or a size limit while `Export` is still running.
+
+| Step | What happens today on `p3a` | Durable state after step |
+|---:|---|---|
+| 1 | `E1` detached `Export` and committed its start. | `Export` runs as an independent child instance. |
+| 2 | `E2` fails (application error, cancel, limit failure, fallback commit, or poison). | Terminal paths skip owned children because `get_outstanding_schedule_ids` excludes `handle: Some(_)`. |
+| 3 | Owner reaches `Failed`. | No `CancelInstance` is sent to `Export`. The child runs to completion as an orphan (wrong). |
+
+---
+
+## (d) Why It Happens
+
+First, `WorkItem::ContinueAsNew` and `EventKind::OrchestrationStarted` have no `carried_handles` field, so `E1` drops every handle record at rollover.
+Second, `ReplayEngine` does not seed `OrchestrationContext` or the id seed from carried records before the first poll of `E2`.
+Third, terminal paths in `execution.rs` and `orchestration.rs` cancel only ordinary sub-orchestrations (`handle: None`) or explicit same-turn cancels.
+They ignore previously started and carried owned children.
+Fourth, `fail_orchestration_as_poison` writes `OrchestrationStarted` on poisoned first turns with `pinned_duroxide_version: None`, leaving that execution unfiltered to older workers.
+Fifth, `schedule_sub_orchestration_with_id` rejects only a leading `sub::`, allowing forged ids of the handle form in `0.4.0` executions.
+
+Evidence locations are listed in the Source References table at the bottom.
+
+---
+
+## (e) The Fix on the Same Scenarios
+
+### Rule for rollover carry
+
+At `ContinueAsNew`, the runtime folds `E1`'s full history into `carried_handles`, keeping every unreleased record.
+This fold includes replies admitted in the rollover batch.
+If the list exceeds 256 records or 1 MiB encoded JSON, the runtime fails the owner before publishing the rollover and runs owner-end cleanup.
+Otherwise it attaches `carried_handles` to `WorkItem::ContinueAsNew`, copies it into `E2`'s `OrchestrationStarted`, and seeds `E2`'s code view and id seed before poll 1.
+
+| Step | Time | What happens with `p3b` | Durable state after step |
+|---:|---|---|---|
+| 1 | 0 min | `E1` detaches `Export` (`h`) and starts a 5-minute timer. | `E1` commits marked schedule and one child start. |
+| 2 | 5 min | **Differs:** Timer wins; `E1` calls `continue_as_new(h)`. | Fold produces `[CarriedHandle { id: h, kind: SubOrchestration, state: Running }]` on `ContinueAsNew`. No second child start is sent. |
+| 3 | 5 min | **Differs:** `E2` writes `OrchestrationStarted { carried_handles: Some([h]) }` and pre-seeds `HandleTable` and seed before poll 1. | `ctx.wait_on(&h)` finds `Running` and stays pending. |
+| 4 | 8 min | **Differs:** `Export` replies with `(seed, wire_id)`. | `E2` matches `h`, appends `HandleSettled`, returns `Ok(claim)`, and `claim.take()` returns the result and writes `HandleReleased { reason: read }` (right). |
+
+### Second path: rollover exceeds a carry cap
+
+| Step | What happens with `p3b` | Durable state after step |
+|---:|---|---|
+| 1 | `E1` already started 256 running children; turn 2 detaches child 257 and calls `continue_as_new`. | Fold yields 257 carried records (`> 256`). |
+| 2 | **Differs:** Rollover aborts before `OrchestrationContinuedAsNew` or `WorkItem::ContinueAsNew` is created. | Child 257 gets no start and no cancel. All 256 earlier running children receive `CancelInstance`. `E1` commits `OrchestrationFailed`, notifies its parent if any, and logs an error with the 5 oldest handles. |
+
+### Rule for owner end
+
+This rule covers every terminal ending that can read history: complete, fail, cancel, nondeterminism, size-limit failure, carry-cap failure, fallback commit, and poison.
+Each commit cancels every owned child that satisfies three conditions:
+1. An earlier commit sent its start (including a carried record).
+2. No `HandleSettled` exists for it in the committed history of that turn.
+3. No earlier commit already sent it a cancel (its pre-turn state is `Running`).
+
+On a poisoned first turn of `E2`, cancels come from `ContinueAsNew.carried_handles` when that message is in the batch.
+If the rollover message is missing, cancels come from `E1`'s folded history while `E2`'s `OrchestrationStarted` sets `carried_handles: None`.
+On any poisoned first turn that appends `OrchestrationStarted`, metadata carries `pinned_duroxide_version`.
+
+| Step | What happens with `p3b` on Scenario 2 | Durable state after step |
+|---:|---|---|
+| 1 | `E2` starts with `Export` carried as `Running`. | Pre-turn state for `Export` is `Running`. |
+| 2 | **Differs:** `E2` fails on a deadline, size limit, fallback commit, or poison. | Owner-end sweep finds `Export` is `Running` with no `HandleSettled` and appends `CancelInstance` for `Export` plus `SubOrchFailed` to `E2`'s parent if any. |
+| 3 | Ack commits. | `Export` is cancelled; untaken settled results are dropped and logged once with both counts (right). |
+
+### Exact wire contracts
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CarriedHandle {
+    pub id: String,
+    pub kind: HandleKind,
+    pub state: CarriedState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandleKind {
+    SubOrchestration,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CarriedState {
+    Running,
+    CancelRequested,
+    Settled(HandleOutcome),
+}
+```
+
+### Rollover and owner-end state flow
+
+<svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg">
+  <rect width="760" height="220" rx="8" fill="#0d1117"/>
+  <rect x="20" y="24" width="165" height="58" rx="6" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="102" y="48" fill="#79c0ff" font-family="sans-serif" font-size="13" text-anchor="middle">E1 History + Delta</text>
+  <text x="102" y="67" fill="#e6edf3" font-family="sans-serif" font-size="11" text-anchor="middle">Fold HandleTable</text>
+
+  <line x1="185" y1="53" x2="235" y2="53" stroke="#56d364" stroke-width="1.5"/>
+  <polygon points="235,53 227,48 227,58" fill="#56d364"/>
+
+  <rect x="235" y="24" width="185" height="58" rx="6" fill="#161b22" stroke="#56d364" stroke-width="1.5"/>
+  <text x="327" y="48" fill="#56d364" font-family="sans-serif" font-size="13" text-anchor="middle">Rollover Cap Check</text>
+  <text x="327" y="67" fill="#e6edf3" font-family="sans-serif" font-size="11" text-anchor="middle">&lt;= 256 recs &amp; &lt;= 1 MiB</text>
+
+  <line x1="420" y1="53" x2="475" y2="53" stroke="#56d364" stroke-width="1.5"/>
+  <polygon points="475,53 467,48 467,58" fill="#56d364"/>
+  <text x="447" y="44" fill="#56d364" font-family="sans-serif" font-size="10" text-anchor="middle">pass</text>
+
+  <rect x="475" y="24" width="265" height="58" rx="6" fill="#161b22" stroke="#79c0ff" stroke-width="1.5"/>
+  <text x="607" y="48" fill="#79c0ff" font-family="sans-serif" font-size="13" text-anchor="middle">ContinueAsNew -&gt; E2 Started</text>
+  <text x="607" y="67" fill="#e6edf3" font-family="sans-serif" font-size="11" text-anchor="middle">carried_handles + pre-seed before poll 1</text>
+
+  <line x1="327" y1="82" x2="327" y2="132" stroke="#ffa657" stroke-width="1.5"/>
+  <polygon points="327,132 322,124 332,124" fill="#ffa657"/>
+  <text x="360" y="112" fill="#ffa657" font-family="sans-serif" font-size="10">exceeds cap</text>
+
+  <rect x="20" y="132" width="165" height="62" rx="6" fill="#161b22" stroke="#ffa657" stroke-width="1.5"/>
+  <text x="102" y="156" fill="#ffa657" font-family="sans-serif" font-size="13" text-anchor="middle">Any Owner End</text>
+  <text x="102" y="175" fill="#e6edf3" font-family="sans-serif" font-size="11" text-anchor="middle">Complete / Fail / Poison</text>
+
+  <line x1="185" y1="163" x2="235" y2="163" stroke="#ffa657" stroke-width="1.5"/>
+  <polygon points="235,163 227,158 227,168" fill="#ffa657"/>
+
+  <rect x="235" y="132" width="505" height="62" rx="6" fill="#161b22" stroke="#ffa657" stroke-width="1.5"/>
+  <text x="487" y="156" fill="#ffa657" font-family="sans-serif" font-size="13" text-anchor="middle">Owner-End Sweep (Durable Pre-Turn Running &amp; Unsettled)</text>
+  <text x="487" y="176" fill="#e6edf3" font-family="sans-serif" font-size="11" text-anchor="middle">Send CancelInstance + SubOrchFailed to parent + log/count H37 after ack</text>
+</svg>
+
+---
+
+## (f) What This Part Does Not Cover
+
+| Out of scope | Example | Where handled |
+|---|---|---|
+| Owned activities and activity cancellation transaction | `schedule_activity("Export", "42").detach_handle()` | Part `p3c` |
+| Multi-handle list wait | `ctx.wait_on_any(&handles).await` | Part `p3c` |
+| PostgreSQL provider validation and mixed-fleet run | Running handle validations on `duroxide-pg` | Step 4 (`duroxide-pg`) |
+| Node.js and Python handle bindings | `ctx.waitOn(h)` in JS/Python | Step 5 (`duroxide-node`, `duroxide-python`) |
+| Unreadable history poison cancels | Corrupted history JSON prevents reading `item.history` | Known limit (`01-spec.md` §8) |
+
+---
+
+## (g) Rejected Alternatives
+
+| Alternative | Why rejected |
+|---|---|
+| Reconstruct carried records from user rollover input | User code may roll over before seeing a reply in the same batch; reading input loses unseen settled results (`H19`). |
+| Sweep owner-end cancels from `history_delta` instead of pre-turn durable state | A child detached in a terminal turn gets no start, so sweeping `delta` would send cancels without starts (`Inv_NoCancelWithoutStart`). |
+| Add handle counters to `MetricsSnapshot` struct | Adding fields breaks callers building `MetricsSnapshot` struct literals, as guarded by existing tests. |
+| Put a second `duroxide` crate version into main `Cargo.toml` | Pollutes the main dependency graph; separate fixture crates match `tests/fixtures/sqlx-upgrade`. |
+
+---
+
+## (h) Compatibility and Risks
+
+- Orchestrations that never detach a handle write `carried_handles: None`, which `#[serde(skip_serializing_if = "Option::is_none")]` omits from JSON (`H34`).
+- Older `OrchestrationStarted` and `WorkItem::ContinueAsNew` JSON without `carried_handles` decode cleanly via `#[serde(default)]`.
+- Pre-`0.4.0` executions keep their existing rule for explicit child instance ids (`H33` applies only when `handles_enabled` is true).
+- Handle metrics and carry warnings execute only after `ack_orchestration_with_changes` returns `Ok(())`, preventing replay duplication or uncommitted counts.
+- Risk: `old_worker_child_size_limit_failure_settles_record` pins the `old-p1` fixture crate to git commit `b0764f7a3d36232b20fb199acb88a0a43f88180b` until the `0.3.x` fix release is published on crates.io; this is noted under Before Merge.
+
+---
+
+## (i) Rules Relaxed for This Change
+
+| Relaxed rule | Why needed | Exact edits made | Approval |
+|---|---|---|---|
+| `existing-test-edit` (struct literals) | Adding `carried_handles: Option<Vec<CarriedHandle>>` to `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` causes compile errors at existing struct literals. | Added `carried_handles: None` only (zero behavior changes) at 131 `OrchestrationStarted` sites (38 files) and 20 `ContinueAsNew` sites (10 files). Registered the new `handles` validation tests in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (`p3a` gap test) | `tests/handle_tests.rs` `detach_then_rollover_in_one_turn_starts_child_once` returned immediately in `E2` because `p3a` lacked carry and owner-end cancellation; with `p3b`, returning before the child finishes cancels the child. | Updated `Parent` in `E2` to deserialize `DurableHandle`, wait on it, and take the result. Kept both original assertions (`child_status == "from-rollover"` and `child_starts == 1`) and verified `E2` receives `"from-rollover"`. | Extended approval by `@affandar`, 2026-12-18 20:51 PST ("Allow it and extend the approval"). |
+| `documented-limit` | `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` gain `carried_handles: Option<Vec<CarriedHandle>>` (`0.4.0` minor break for literal builders). | Listed both changed variants and new types under What This Adds and under `0.4.0` in `docs/migration-guide.md`. JSON stays byte-identical when `None`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+
+### Exact update to `detach_then_rollover_in_one_turn_starts_child_once`
+
+Old `Parent` in `tests/handle_tests.rs`:
+
+```rust
+        .register("Parent", |ctx: OrchestrationContext, input: String| async move {
+            if input == "first" {
+                let h = ctx
+                    .schedule_sub_orchestration("Child", "from-rollover")
+                    .detach_handle()?;
+                // Roll over in the SAME turn as detach (rule H3).
+                return ctx.continue_as_new(h.id().to_string()).await;
+            }
+            // Execution 2 receives the handle id string (carry comes in p3b).
+            Ok(input)
+        })
+```
+
+New `Parent` in `tests/handle_tests.rs`:
+
+```rust
+        .register("Parent", |ctx: OrchestrationContext, input: String| async move {
+            if input == "first" {
+                let h = ctx
+                    .schedule_sub_orchestration("Child", "from-rollover")
+                    .detach_handle()?;
+                // Roll over in the SAME turn as detach (rule H3).
+                return ctx.continue_as_new_typed(&h).await;
+            }
+            let h: DurableHandle = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+            let result = ctx.wait_on(&h).await?.take()?;
+            Ok(format!("{}|{}", h.id(), result))
+        })
+```
+
+---
+
+## What This Adds
+
+| Category | Addition |
+|---|---|
+| Public types (`src/lib.rs`) | `CarriedHandle`, `HandleKind` (`#[non_exhaustive]`, variant `SubOrchestration`), `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`) |
+| Changed enum variants (`0.4.0` source break) | `EventKind::OrchestrationStarted { .., carried_handles: Option<Vec<CarriedHandle>> }`, `WorkItem::ContinueAsNew { .., carried_handles: Option<Vec<CarriedHandle>> }` |
+| Runtime limits (`src/runtime/limits.rs`) | `MAX_CARRIED_HANDLES` (`256`), `MAX_CARRIED_HANDLES_BYTES` (`1_048_576`), `DEFAULT_HANDLE_CARRY_WARN_RECORDS` (`128`), `DEFAULT_HANDLE_CARRY_WARN_BYTES` (`524_288`) |
+| `RuntimeOptions` fields (`src/runtime/mod.rs`) | `handle_carry_warn_records: usize` (default `128`), `handle_carry_warn_bytes: usize` (default `524_288`) |
+| Explicit child id guard (`src/lib.rs`) | Rejects explicit child ids matching `{anything}::sub::h{seed}_{execution}_{position}` in `>= 0.4.0` executions (`H33`) |
+| Poison version pin (`src/runtime/dispatchers/orchestration.rs`) | Sets `ExecutionMetadata::pinned_duroxide_version` when a poisoned first turn appends `OrchestrationStarted` |
+| Metrics (`src/runtime/observability.rs`) | 4 histograms (`duroxide_handle_carried_records`, `duroxide_handle_carried_bytes`, `duroxide_handle_carried_untaken`, `duroxide_handle_carried_oldest_age`) and 8 counters (`duroxide_handle_detached_total`, `duroxide_handle_settled_total`, `duroxide_handle_released_total`, `duroxide_handle_untaken_dropped_total`, `duroxide_handle_owner_end_cancels_total`, `duroxide_handle_unmatched_replies_total`, `duroxide_handle_carry_warnings_total`, `duroxide_handle_carry_cap_failures_total`), plus `MetricsProvider::record_handle_*` methods |
+| Logs (`target: "duroxide::runtime"`) | Carry warning (`warn`) and cap failure (`error`) naming up to 5 oldest handles and ages. Owner-end summary (`info`) when untaken results or cancels exceed zero. |
+| Provider validation (`src/provider_validation/handles.rs`, `src/provider_validations.rs`) | Module `provider_validations::handles` with 5 tests (`test_new_events_and_fields_round_trip`, `test_handle_result_survives_rollover`, `test_handle_release_cancels_and_drops_late_reply`, `test_handle_owner_end_cancels_carried_children`, `test_handle_unmatched_reply_dropped_without_failing_owner`), registered in `tests/sqlite_provider_validations.rs` |
+| Mixed-fleet fixture (`tests/fixtures/mixed-fleet-handles/`) | Separate crates (`old-030`, `old-p1`, `candidate`) and `run.sh` verifying the three `H32` mixed-fleet tests on SQLite |
+| Documentation (`docs/migration-guide.md`, `docs/formal/durable-handles/SOURCE-MAP.md`) | `0.4.0` rollout order, worker version checks, and `EventKind`/`WorkItem` notes; TLA+ source-map entries for `p3b` actions |
+
+---
+
+## Source References
+
+| Claim | Pinned location (`waldemort/issue-79-p3a` at `75db3075`) |
+|---|---|
+| `EventKind::OrchestrationStarted` definition | `src/lib.rs:1526-1548` |
+| `WorkItem::ContinueAsNew` definition | `src/providers/mod.rs:544-586` |
+| `HandleTable` fold and `first_seed_in_history` | `src/runtime/handles.rs:318-425` |
+| `ContinueAsNew` and terminal turn commit arms | `src/runtime/execution.rs:274-525` |
+| `get_outstanding_schedule_ids` excludes `handle: Some(_)` | `src/runtime/execution.rs:684-691` |
+| `fail_orchestration_for_limit`, fallback commit, start event creation, and poison path | `src/runtime/dispatchers/orchestration.rs:248-350, 1200-1398, 1520-1755` |
+| Pre-poll initialization and `prep_completions` reply routing | `src/runtime/replay_engine.rs:164-285, 735-805` |
+| Explicit child id validation | `src/lib.rs:4595-4630` |
+| Existing `p3a` rollover test | `tests/handle_tests.rs:726-781` |
+| Formal protocol model (`CarryOf`, `EndCancel`, `AckPoison`, `Route`) | `docs/formal/durable-handles/DurableHandles.tla:475-520, 625-660, 1075-1115` |
