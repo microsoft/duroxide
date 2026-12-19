@@ -130,5 +130,5 @@ git diff 75db30756d74d9f3188d211d9a2bdafb55bae140...HEAD -- tests/ src/provider_
 ## 9. Follow-Ups
 
 - Part `p3c`: owned activities (`ActivityExecute.owned`, activity reply `handle`, SQLite atomic cancel/completion transaction) and `ctx.wait_on_any(&handles)`.
-- Step 4 (`duroxide-pg` / `duroxide-pg-opt`): register `duroxide::provider_validations::handles` tests and run the PostgreSQL half of the mixed-fleet gate.
+- Step 4 (`duroxide-pg`): register `duroxide::provider_validations::handles` tests and run the PostgreSQL half of the mixed-fleet gate.
 - Step 5 (`duroxide-node`, `duroxide-python`): expose durable-handle APIs in the Node.js and Python bindings.
