@@ -57,6 +57,19 @@ struct JobResp {
 struct CapabilityToggleProvider {
     inner: Arc<SqliteProvider>,
     supported: Arc<AtomicBool>,
+    abandon_count: Arc<AtomicUsize>,
+    fast_abandon: bool,
+}
+
+impl CapabilityToggleProvider {
+    fn new(inner: Arc<SqliteProvider>, supported: Arc<AtomicBool>, fast_abandon: bool) -> Self {
+        Self {
+            inner,
+            supported,
+            abandon_count: Arc::new(AtomicUsize::new(0)),
+            fast_abandon,
+        }
+    }
 }
 
 #[async_trait]
@@ -136,8 +149,14 @@ impl Provider for CapabilityToggleProvider {
         delay: Option<Duration>,
         ignore_attempt: bool,
     ) -> Result<(), ProviderError> {
+        self.abandon_count.fetch_add(1, Ordering::SeqCst);
+        let effective_delay = if self.fast_abandon {
+            delay.map(|d| d.min(Duration::from_millis(20)))
+        } else {
+            delay
+        };
         self.inner
-            .abandon_orchestration_item(lock_token, delay, ignore_attempt)
+            .abandon_orchestration_item(lock_token, effective_delay, ignore_attempt)
             .await
     }
 
@@ -2018,10 +2037,7 @@ async fn lost_commit_response_preserves_single_activity_outcome() {
 async fn unsupported_activity_provider_rejects_before_start() {
     let inner = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
     let supported = Arc::new(AtomicBool::new(false));
-    let provider = Arc::new(CapabilityToggleProvider {
-        inner: inner.clone(),
-        supported: supported.clone(),
-    });
+    let provider = Arc::new(CapabilityToggleProvider::new(inner.clone(), supported.clone(), true));
     let activity_runs = Arc::new(AtomicUsize::new(0));
     let activity_runs_c = activity_runs.clone();
 
@@ -2055,8 +2071,14 @@ async fn unsupported_activity_provider_rejects_before_start() {
         .register("RollbackOwner", |ctx: OrchestrationContext, _| async move {
             let h = ctx.schedule_activity("Slow", "1").detach_handle()?;
             let _ = ctx.schedule_wait("poke").await;
-            let _ = ctx.wait_on(&h).await?.take();
-            Ok("done".to_string())
+            ctx.cancel_handle(&h, "after-restore")?;
+            match ctx.wait_on(&h).await?.take() {
+                Err(DurableHandleError::Failed(ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { reason },
+                    ..
+                })) => Ok(format!("restored:{reason}")),
+                other => panic!("expected Cancelled after restore, got {other:?}"),
+            }
         })
         .build();
 
@@ -2140,10 +2162,13 @@ async fn unsupported_activity_provider_rejects_before_start() {
             .any(|e| matches!(e.kind, EventKind::ActivityScheduled { .. }))
     );
 
-    // 3. Rollback with marked activity outstanding: execution started with capability, then provider
-    // loses capability -> dispatcher refuses to run it (does not corrupt or silently cancel).
+    // 3. Rollback with marked activity outstanding (fetch-loop refusal site):
+    // Execution started with capability, then provider loses capability -> dispatcher refuses
+    // to run it with ignore_attempt=true so holding the refusal past max_attempts NEVER
+    // poisons the instance. Once capability is restored, the instance completes cleanly!
     let mut orch_only = fast_options();
     orch_only.worker_concurrency = 0;
+    orch_only.max_attempts = 2;
     let rt2 = runtime::Runtime::start_with_options(
         provider.clone(),
         activities.clone(),
@@ -2172,20 +2197,40 @@ async fn unsupported_activity_provider_rejects_before_start() {
     rt2.shutdown(None).await;
 
     // Flip provider capability off and enqueue an event for the execution.
+    provider.abandon_count.store(0, Ordering::SeqCst);
     supported.store(false, Ordering::SeqCst);
     client.raise_event("h42-rollback", "poke", "1").await.unwrap();
 
     let rt3 = runtime::Runtime::start_with_options(provider.clone(), activities, orchestrations, orch_only).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // The execution must NOT have progressed or completed on the incapable provider.
+    // Wait until the fetch-loop capability refusal has abandoned >= 4 times (> max_attempts = 2).
+    let dl_rb = tokio::time::Instant::now() + Duration::from_secs(5);
+    while provider.abandon_count.load(Ordering::SeqCst) < 4 {
+        assert!(
+            tokio::time::Instant::now() < dl_rb,
+            "expected >= 4 capability refusals, got {}",
+            provider.abandon_count.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    // The execution must NOT have progressed or been poisoned while capability was missing.
     let hist_rb = inner.read("h42-rollback").await.unwrap();
     assert!(
-        !hist_rb
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::ExternalEvent { ref name, .. } if name == "poke")),
-        "incapable provider must refuse to run execution with owned activity history: {hist_rb:?}"
+        !hist_rb.iter().any(|e| matches!(
+            e.kind,
+            EventKind::ExternalEvent { ref name, .. } if name == "poke"
+        ) || matches!(e.kind, EventKind::OrchestrationFailed { .. })),
+        "incapable provider must refuse without consuming poison budget: {hist_rb:?}"
     );
+    assert_eq!(inner.get_queue_depths().await.unwrap().worker_queue, 1);
+
+    // Restore capability after crossing max_attempts -> instance completes cleanly (not poisoned!).
+    supported.store(true, Ordering::SeqCst);
+    let st_rb = client
+        .wait_for_orchestration("h42-rollback", Duration::from_secs(10))
+        .await
+        .unwrap();
     rt3.shutdown(None).await;
+    assert_eq!(completed_output(st_rb), "restored:after-restore");
 
     // 4. Mid-execution capability upgrade (05-plan.md H42, "capability changes on replay"):
     // Start a 0.4.0 execution on an incapable provider -> detach_handle returns Unsupported ->
@@ -2196,10 +2241,7 @@ async fn unsupported_activity_provider_rejects_before_start() {
     // activity detach_handle() succeeds in E2!
     let inner_upg = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
     let sup_upg = Arc::new(AtomicBool::new(false));
-    let prov_upg = Arc::new(CapabilityToggleProvider {
-        inner: inner_upg.clone(),
-        supported: sup_upg.clone(),
-    });
+    let prov_upg = Arc::new(CapabilityToggleProvider::new(inner_upg.clone(), sup_upg.clone(), false));
     let upg_acts = ActivityRegistry::builder()
         .register("Work", |_ctx: ActivityContext, inp: String| async move {
             Ok(format!("work:{inp}"))
@@ -2290,17 +2332,18 @@ async fn unsupported_activity_provider_rejects_before_start() {
         h_e2[0].kind
     );
 
-    // 5. Lost capability BEFORE first owned activity detach:
+    // 5. Lost capability BEFORE first owned activity detach (UnsupportedCapability refusal site):
     // E1 starts on a capable provider (owned_activities_unsupported: None) and parks BEFORE
     // detaching any activity. Provider then loses capability. Turn 2 attempts to detach an
-    // activity -> runtime refuses and abandons the turn (no ActivityScheduled written, instance
-    // stays Running). When capability is restored, the instance completes cleanly!
+    // activity -> runtime refuses and abandons with ignore_attempt=true so holding the refusal
+    // past max_attempts NEVER poisons the instance. Once capability is restored, it completes!
     let inner_lost = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
     let sup_lost = Arc::new(AtomicBool::new(true));
-    let prov_lost = Arc::new(CapabilityToggleProvider {
-        inner: inner_lost.clone(),
-        supported: sup_lost.clone(),
-    });
+    let prov_lost = Arc::new(CapabilityToggleProvider::new(
+        inner_lost.clone(),
+        sup_lost.clone(),
+        true,
+    ));
     let lost_acts = ActivityRegistry::builder()
         .register("LaterWork", |_ctx: ActivityContext, inp: String| async move {
             Ok(format!("later:{inp}"))
@@ -2315,9 +2358,15 @@ async fn unsupported_activity_provider_rejects_before_start() {
         })
         .build();
 
-    let rt_l1 =
-        runtime::Runtime::start_with_options(prov_lost.clone(), lost_acts.clone(), lost_orchs.clone(), fast_options())
-            .await;
+    let mut lost_opts = fast_options();
+    lost_opts.max_attempts = 2;
+    let rt_l1 = runtime::Runtime::start_with_options(
+        prov_lost.clone(),
+        lost_acts.clone(),
+        lost_orchs.clone(),
+        lost_opts.clone(),
+    )
+    .await;
     let client_l = Client::new(prov_lost.clone());
     client_l
         .start_orchestration("h42-lost-before-detach", "LostCapOwner", "")
@@ -2344,6 +2393,7 @@ async fn unsupported_activity_provider_rejects_before_start() {
     rt_l1.shutdown(None).await;
 
     // Provider loses capability, then "begin" arrives so Turn 2 tries to detach an owned activity.
+    prov_lost.abandon_count.store(0, Ordering::SeqCst);
     sup_lost.store(false, Ordering::SeqCst);
     client_l
         .raise_event("h42-lost-before-detach", "begin", "1")
@@ -2351,20 +2401,28 @@ async fn unsupported_activity_provider_rejects_before_start() {
         .unwrap();
 
     let rt_l2 =
-        runtime::Runtime::start_with_options(prov_lost.clone(), lost_acts.clone(), lost_orchs.clone(), fast_options())
-            .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+        runtime::Runtime::start_with_options(prov_lost.clone(), lost_acts.clone(), lost_orchs.clone(), lost_opts).await;
+    // Wait until UnsupportedCapability has abandoned >= 4 times (> max_attempts = 2).
+    let dl_l2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while prov_lost.abandon_count.load(Ordering::SeqCst) < 4 {
+        assert!(
+            tokio::time::Instant::now() < dl_l2,
+            "expected >= 4 UnsupportedCapability refusals, got {}",
+            prov_lost.abandon_count.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     let hist_lost = inner_lost.read("h42-lost-before-detach").await.unwrap();
     assert!(
         !hist_lost.iter().any(|e| matches!(
             e.kind,
             EventKind::ActivityScheduled { .. } | EventKind::OrchestrationFailed { .. }
         )),
-        "lost-capability provider must refuse and abandon without writing ActivityScheduled or failing: {hist_lost:?}"
+        "lost-capability provider must refuse without writing ActivityScheduled or poisoning: {hist_lost:?}"
     );
     assert_eq!(inner_lost.get_queue_depths().await.unwrap().worker_queue, 0);
 
-    // Restore capability -> the abandoned turn retries and succeeds!
+    // Restore capability after crossing max_attempts -> the abandoned turn retries and completes cleanly!
     sup_lost.store(true, Ordering::SeqCst);
     let st_l = client_l
         .wait_for_orchestration("h42-lost-before-detach", Duration::from_secs(10))

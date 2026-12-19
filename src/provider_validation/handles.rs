@@ -1193,8 +1193,35 @@ pub async fn test_owned_activity_cancel_vs_completion_race<F: ProviderFactory>(f
         "expired lock token must fail and roll back owned activity cancel transaction"
     );
 
-    // After rollback: worker_queue still holds the row (not deleted), and orchestrator_queue holds
-    // ONLY the original ExternalRaised message (no cancel reply was committed).
+    // After rollback: worker_queue MUST still hold the exact row (not deleted), and
+    // orchestrator_queue holds ONLY the original ExternalRaised message (no cancel reply).
+    if let Some(admin) = provider.as_management_capability() {
+        let depths = admin.get_queue_depths().await.unwrap();
+        assert_eq!(
+            depths.worker_queue, 1,
+            "rolled-back cancel must leave worker_queue row intact"
+        );
+    }
+    let (survived_work, survived_wtok, _) = provider
+        .fetch_work_item(Duration::from_secs(5), Duration::ZERO, None, &TagFilter::Any)
+        .await
+        .unwrap()
+        .expect("rolled-back cancel must leave matching ActivityExecute row in worker_queue");
+    assert!(
+        matches!(
+            &survived_work,
+            WorkItem::ActivityExecute {
+                instance,
+                execution_id: 1,
+                id: 7,
+                owned: Some(meta),
+                ..
+            } if instance == inst3 && meta.handle == h3
+        ),
+        "unexpected surviving work item after rollback: {survived_work:?}"
+    );
+    provider.abandon_work_item(&survived_wtok, None, true).await.unwrap();
+
     let (item_after_rb, tok_s3, _) = provider
         .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
         .await

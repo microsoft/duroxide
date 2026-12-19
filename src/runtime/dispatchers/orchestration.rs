@@ -591,7 +591,9 @@ impl Runtime {
 
                             // Rule H42 (03-runtime-design.md §10.1): refuse to run an execution
                             // with owned activity history, carry, or marked replies if the
-                            // provider no longer reports owned-activity support.
+                            // provider no longer reports owned-activity support. Use
+                            // ignore_attempt = true so a temporary capability loss never
+                            // consumes the poison budget.
                             if !rt.history_store.supports_owned_activities()
                                 && crate::runtime::handles::execution_requires_owned_activities(&item)
                             {
@@ -600,11 +602,11 @@ impl Runtime {
                                     instance = %item.instance,
                                     execution_id = item.execution_id,
                                     attempt_count = attempt_count,
-                                    "Execution requires owned activity support, which the provider does not report; abandoning"
+                                    "Execution requires owned activity support, which the provider does not report; abandoning without consuming attempt"
                                 );
                                 let _ = rt
                                     .history_store
-                                    .abandon_orchestration_item(&lock_token, Some(Duration::from_secs(1)), false)
+                                    .abandon_orchestration_item(&lock_token, Some(Duration::from_secs(1)), true)
                                     .await;
                                 continue;
                             }
@@ -1008,11 +1010,11 @@ impl Runtime {
                         instance = %instance,
                         execution_id = execution_id_to_use,
                         attempt_count = attempt_count,
-                        "Execution requires owned activity support, which the provider does not report; abandoning"
+                        "Execution requires owned activity support, which the provider does not report; abandoning without consuming attempt"
                     );
                     let _ = self
                         .history_store
-                        .abandon_orchestration_item(lock_token, Some(Duration::from_secs(1)), false)
+                        .abandon_orchestration_item(lock_token, Some(Duration::from_secs(1)), true)
                         .await;
                     return;
                 }
