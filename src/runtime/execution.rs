@@ -11,7 +11,7 @@ use tracing::debug;
 
 use super::handles::{
     HandleKindSpec, HandleTable, HandleTurnTelemetry, SubOrchestrationKind, build_carry_telemetry, plan_owner_end,
-    pre_turn_handle_table, settled_handles_in_delta,
+    pre_turn_handle_table_from_mgr, settled_handles_in_delta,
 };
 use super::replay_engine::{ReplayEngine, TurnResult};
 use crate::{
@@ -181,11 +181,6 @@ impl Runtime {
             })
             .collect();
 
-        // Snapshot pre-turn durable handle records before extending history_mgr with turn delta
-        // (persisted history on later turns, or OrchestrationStarted.carried_handles on first turn of E2).
-        let persisted_before_turn: Vec<Event> = history_mgr.full_history_iter().take(persisted_len).cloned().collect();
-        let started_before_turn = history_mgr.delta().to_vec();
-
         // Collect history delta from turn
         history_mgr.extend(turn.history_delta().to_vec());
 
@@ -305,7 +300,7 @@ impl Runtime {
                 // in this turn's delta (never sending starts/cancels for same-turn detaches or
                 // settled handles), and count untaken results dropped at owner end.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
-                let pre_turn = pre_turn_handle_table(&persisted_before_turn, &started_before_turn);
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
@@ -356,7 +351,7 @@ impl Runtime {
 
                 // Rules H4, H16, H22, H24: full owner-end sweep from durable pre-turn state.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
-                let pre_turn = pre_turn_handle_table(&persisted_before_turn, &started_before_turn);
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
@@ -455,7 +450,7 @@ impl Runtime {
                     // not settled in this turn's delta (rule H20, H22, H23).
                     // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
                     enqueue_detached_from_pending(turn.pending_actions());
-                    let pre_turn = pre_turn_handle_table(&persisted_before_turn, &started_before_turn);
+                    let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                     let settled_delta = settled_handles_in_delta(history_mgr.delta());
                     let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
                     for (handle_id, _kind) in &owner_end.cancels {
@@ -626,7 +621,7 @@ impl Runtime {
                 // Rules H4, H16, H22, H24: cancel every pre-turn Running owned child not settled
                 // in this turn's delta, and count untaken results dropped at owner end.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
-                let pre_turn = pre_turn_handle_table(&persisted_before_turn, &started_before_turn);
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
