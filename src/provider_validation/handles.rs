@@ -64,11 +64,13 @@ pub async fn test_new_events_and_fields_round_trip<F: ProviderFactory>(factory: 
             id: handle_running.clone(),
             kind: HandleKind::SubOrchestration,
             state: CarriedState::Running,
+            schedule_id: None,
         },
         CarriedHandle {
             id: handle_cancel.clone(),
             kind: HandleKind::SubOrchestration,
             state: CarriedState::CancelRequested,
+            schedule_id: None,
         },
         CarriedHandle {
             id: handle_settled.clone(),
@@ -76,6 +78,7 @@ pub async fn test_new_events_and_fields_round_trip<F: ProviderFactory>(factory: 
             state: CarriedState::Settled(HandleOutcome::Completed {
                 result: "carried-ok".to_string(),
             }),
+            schedule_id: None,
         },
     ];
 
@@ -487,4 +490,578 @@ pub async fn test_handle_unmatched_reply_dropped_without_failing_owner<F: Provid
         OrchestrationStatus::Completed { output, .. } => assert_eq!(output, "survived"),
         other => panic!("expected Completed, got {other:?}"),
     }
+}
+
+/// Verify owned-activity wire fields (`ActivityScheduled.handle`, `ActivityExecute.owned`,
+/// marked `ActivityCompleted`/`ActivityFailed`, and `CarriedHandle.schedule_id`) persist
+/// across rollover and survive `prune_executions` of `E1` (rules H38, H39).
+pub async fn test_owned_activity_round_trip_and_prune<F: ProviderFactory>(factory: &F) {
+    use crate::providers::{OwnedActivityMetadata, PruneOptions, TagFilter};
+
+    let provider = factory.create_provider().await;
+    assert!(
+        provider.supports_owned_activities(),
+        "provider registered for owned-activity validation must report supports_owned_activities() == true"
+    );
+
+    let instance = "pv-owned-act-prune";
+    let handle_id = format!("{instance}::act::h5f3a61c2d4e5b7a8_1_1");
+
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: instance.to_string(),
+                orchestration: "ActOwner".to_string(),
+                input: "e1".to_string(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: INITIAL_EXECUTION_ID,
+            },
+            None,
+        )
+        .await
+        .expect("enqueue start");
+
+    let (_item, tok1, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .expect("fetch e1")
+        .expect("e1 item");
+
+    let carried = vec![CarriedHandle {
+        id: handle_id.clone(),
+        kind: HandleKind::Activity,
+        schedule_id: Some(2),
+        state: CarriedState::Running,
+    }];
+
+    // Commit E1: schedule owned activity + continue as new carrying schedule_id=2.
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok1,
+            1,
+            vec![
+                Event::with_event_id(
+                    1,
+                    instance,
+                    1,
+                    None,
+                    EventKind::OrchestrationStarted {
+                        name: "ActOwner".to_string(),
+                        version: "1.0.0".to_string(),
+                        input: "e1".to_string(),
+                        parent_instance: None,
+                        parent_id: None,
+                        parent_execution_id: None,
+                        carry_forward_events: None,
+                        initial_custom_status: None,
+                        carried_handles: None,
+                    },
+                ),
+                Event::with_event_id(
+                    2,
+                    instance,
+                    1,
+                    None,
+                    EventKind::ActivityScheduled {
+                        name: "Export".to_string(),
+                        input: "job-1".to_string(),
+                        session_id: Some("s9".to_string()),
+                        tag: Some("gpu".to_string()),
+                        handle: Some(handle_id.clone()),
+                    },
+                ),
+                Event::with_event_id(
+                    3,
+                    instance,
+                    1,
+                    None,
+                    EventKind::OrchestrationContinuedAsNew {
+                        input: "e2".to_string(),
+                    },
+                ),
+            ],
+            vec![WorkItem::ActivityExecute {
+                instance: instance.to_string(),
+                execution_id: 1,
+                id: 2,
+                name: "Export".to_string(),
+                input: "job-1".to_string(),
+                session_id: Some("s9".to_string()),
+                tag: Some("gpu".to_string()),
+                owned: Some(OwnedActivityMetadata {
+                    handle: handle_id.clone(),
+                    orchestration_name: "ActOwner".to_string(),
+                    orchestration_version: "1.0.0".to_string(),
+                }),
+            }],
+            vec![WorkItem::ContinueAsNew {
+                instance: instance.to_string(),
+                orchestration: "ActOwner".to_string(),
+                input: "e2".to_string(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                carry_forward_events: vec![],
+                initial_custom_status: None,
+                carried_handles: Some(carried.clone()),
+            }],
+            ExecutionMetadata {
+                status: Some("ContinuedAsNew".to_string()),
+                orchestration_name: Some("ActOwner".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+        )
+        .await
+        .expect("ack e1");
+
+    // Start E2 carrying the activity record.
+    let (item2, tok2, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .expect("fetch e2")
+        .expect("e2 item");
+    assert!(item2.messages.iter().any(|m| matches!(
+        m,
+        WorkItem::ContinueAsNew { carried_handles: Some(ch), .. } if ch == &carried
+    )));
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok2,
+            2,
+            vec![Event::with_event_id(
+                1,
+                instance,
+                2,
+                None,
+                EventKind::OrchestrationStarted {
+                    name: "ActOwner".to_string(),
+                    version: "1.0.0".to_string(),
+                    input: "e2".to_string(),
+                    parent_instance: None,
+                    parent_id: None,
+                    parent_execution_id: None,
+                    carry_forward_events: None,
+                    initial_custom_status: None,
+                    carried_handles: Some(carried.clone()),
+                },
+            )],
+            vec![],
+            vec![],
+            ExecutionMetadata {
+                status: Some("Running".to_string()),
+                orchestration_name: Some("ActOwner".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+        )
+        .await
+        .expect("ack e2");
+
+    // Prune E1 while the owned activity still sits in worker_queue.
+    if let Some(admin) = provider.as_management_capability() {
+        let pruned = admin
+            .prune_executions(
+                instance,
+                PruneOptions {
+                    keep_last: Some(1),
+                    completed_before: None,
+                },
+            )
+            .await
+            .expect("prune e1");
+        assert_eq!(pruned.executions_deleted, 1);
+    }
+
+    // Worker fetches owned activity after E1 is pruned and gets intact metadata + tag + session.
+    let (work, wtok, _) = provider
+        .fetch_work_item(
+            Duration::from_secs(5),
+            Duration::ZERO,
+            Some(&crate::providers::SessionFetchConfig {
+                owner_id: "w1".to_string(),
+                lock_timeout: Duration::from_secs(5),
+            }),
+            &TagFilter::tags(["gpu"]),
+        )
+        .await
+        .expect("fetch work")
+        .expect("owned work item");
+    assert!(matches!(
+        &work,
+        WorkItem::ActivityExecute {
+            instance: i,
+            execution_id: 1,
+            id: 2,
+            session_id: Some(s),
+            tag: Some(t),
+            owned: Some(meta),
+            ..
+        } if i == instance && s == "s9" && t == "gpu" && meta.handle == handle_id && meta.orchestration_name == "ActOwner"
+    ));
+
+    // Worker acks with marked completion; E2 receives it intact.
+    provider
+        .ack_work_item(
+            &wtok,
+            Some(WorkItem::ActivityCompleted {
+                instance: instance.to_string(),
+                execution_id: 1,
+                id: 2,
+                result: "after-prune-ok".to_string(),
+                handle: Some(handle_id.clone()),
+            }),
+        )
+        .await
+        .expect("ack work");
+
+    let (item3, tok3, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .expect("fetch e2 reply")
+        .expect("e2 reply item");
+    assert!(item3.messages.iter().any(|m| matches!(
+        m,
+        WorkItem::ActivityCompleted {
+            execution_id: 1,
+            id: 2,
+            result,
+            handle: Some(h),
+            ..
+        } if result == "after-prune-ok" && h == &handle_id
+    )));
+    provider
+        .abandon_orchestration_item(&tok3, None, true)
+        .await
+        .expect("abandon");
+}
+
+/// Verify atomic cancel-versus-completion race on the worker queue in both winning orders,
+/// handle-id matching guard, silent delete (`cancel_reply: None`), and lock-token rollback
+/// (rule H40; 03-runtime-design.md §11.1).
+pub async fn test_owned_activity_cancel_vs_completion_race<F: ProviderFactory>(factory: &F) {
+    use crate::providers::{OwnedActivityCancel, OwnedActivityMetadata, TagFilter};
+
+    let provider = factory.create_provider().await;
+    assert!(provider.supports_owned_activities());
+
+    // --- Order 1: Cancel wins before worker ack ---
+    let inst1 = "pv-race-cancel-wins";
+    let h1 = format!("{inst1}::act::h5f3a61c2d4e5b7a8_1_1");
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: inst1.to_string(),
+                orchestration: "Race".to_string(),
+                input: String::new(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: INITIAL_EXECUTION_ID,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (_i, tok1, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok1,
+            1,
+            vec![Event::with_event_id(
+                1,
+                inst1,
+                1,
+                None,
+                EventKind::OrchestrationStarted {
+                    name: "Race".to_string(),
+                    version: "1.0.0".to_string(),
+                    input: String::new(),
+                    parent_instance: None,
+                    parent_id: None,
+                    parent_execution_id: None,
+                    carry_forward_events: None,
+                    initial_custom_status: None,
+                    carried_handles: None,
+                },
+            )],
+            vec![WorkItem::ActivityExecute {
+                instance: inst1.to_string(),
+                execution_id: 1,
+                id: 7,
+                name: "Work".to_string(),
+                input: "x".to_string(),
+                session_id: None,
+                tag: None,
+                owned: Some(OwnedActivityMetadata {
+                    handle: h1.clone(),
+                    orchestration_name: "Race".to_string(),
+                    orchestration_version: "1.0.0".to_string(),
+                }),
+            }],
+            vec![WorkItem::ExternalRaised {
+                instance: inst1.to_string(),
+                name: "trigger-cancel".to_string(),
+                data: String::new(),
+            }],
+            ExecutionMetadata {
+                status: Some("Running".to_string()),
+                orchestration_name: Some("Race".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Worker claims the work item, then owner cancels BEFORE worker acks.
+    let (_w, wtok1, _) = provider
+        .fetch_work_item(Duration::from_secs(5), Duration::ZERO, None, &TagFilter::Any)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_i2, tok2, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Wrong handle id must NOT delete the row or enqueue a reply!
+    let wrong_handle = format!("{inst1}::act::h5f3a61c2d4e5b7a9_1_1");
+    let cancel_reply_h1 = WorkItem::ActivityFailed {
+        instance: inst1.to_string(),
+        execution_id: 1,
+        id: 7,
+        details: ErrorDetails::Application {
+            kind: AppErrorKind::Cancelled {
+                reason: "cancelled-by-owner".to_string(),
+            },
+            message: String::new(),
+            retryable: false,
+        },
+        handle: Some(h1.clone()),
+    };
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok2,
+            1,
+            vec![],
+            vec![],
+            vec![],
+            ExecutionMetadata::default(),
+            vec![],
+            vec![
+                OwnedActivityCancel {
+                    instance: inst1.to_string(),
+                    execution_id: 1,
+                    activity_id: 7,
+                    handle: wrong_handle.clone(),
+                    cancel_reply: Some(WorkItem::ActivityFailed {
+                        instance: inst1.to_string(),
+                        execution_id: 1,
+                        id: 7,
+                        details: ErrorDetails::Application {
+                            kind: AppErrorKind::Cancelled {
+                                reason: "wrong".to_string(),
+                            },
+                            message: String::new(),
+                            retryable: false,
+                        },
+                        handle: Some(wrong_handle),
+                    }),
+                },
+                OwnedActivityCancel {
+                    instance: inst1.to_string(),
+                    execution_id: 1,
+                    activity_id: 7,
+                    handle: h1.clone(),
+                    cancel_reply: Some(cancel_reply_h1.clone()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Worker tries to ack completion -> MUST FAIL because cancel already deleted the row!
+    assert!(
+        provider
+            .ack_work_item(
+                &wtok1,
+                Some(WorkItem::ActivityCompleted {
+                    instance: inst1.to_string(),
+                    execution_id: 1,
+                    id: 7,
+                    result: "late-worker".to_string(),
+                    handle: Some(h1.clone()),
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    // Orchestrator queue must hold ONLY the marked cancellation reply for h1.
+    let (item_after_cancel, tok3, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_after_cancel.messages, vec![cancel_reply_h1]);
+    provider
+        .ack_orchestration_item(&tok3, 1, vec![], vec![], vec![], ExecutionMetadata::default(), vec![])
+        .await
+        .unwrap();
+
+    // --- Order 2: Worker completion wins before cancel ---
+    let inst2 = "pv-race-worker-wins";
+    let h2 = format!("{inst2}::act::h5f3a61c2d4e5b7a8_1_1");
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: inst2.to_string(),
+                orchestration: "Race".to_string(),
+                input: String::new(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: INITIAL_EXECUTION_ID,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (_i, tok_a, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok_a,
+            1,
+            vec![Event::with_event_id(
+                1,
+                inst2,
+                1,
+                None,
+                EventKind::OrchestrationStarted {
+                    name: "Race".to_string(),
+                    version: "1.0.0".to_string(),
+                    input: String::new(),
+                    parent_instance: None,
+                    parent_id: None,
+                    parent_execution_id: None,
+                    carry_forward_events: None,
+                    initial_custom_status: None,
+                    carried_handles: None,
+                },
+            )],
+            vec![WorkItem::ActivityExecute {
+                instance: inst2.to_string(),
+                execution_id: 1,
+                id: 7,
+                name: "Work".to_string(),
+                input: "x".to_string(),
+                session_id: None,
+                tag: None,
+                owned: Some(OwnedActivityMetadata {
+                    handle: h2.clone(),
+                    orchestration_name: "Race".to_string(),
+                    orchestration_version: "1.0.0".to_string(),
+                }),
+            }],
+            vec![WorkItem::ExternalRaised {
+                instance: inst2.to_string(),
+                name: "cancel-after-worker".to_string(),
+                data: String::new(),
+            }],
+            ExecutionMetadata {
+                status: Some("Running".to_string()),
+                orchestration_name: Some("Race".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Owner fetches the external trigger BEFORE worker completes; worker then commits completion first!
+    let (_w2, wtok2, _) = provider
+        .fetch_work_item(Duration::from_secs(5), Duration::ZERO, None, &TagFilter::Any)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_i_b, tok_b, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let worker_ok = WorkItem::ActivityCompleted {
+        instance: inst2.to_string(),
+        execution_id: 1,
+        id: 7,
+        result: "worker-won".to_string(),
+        handle: Some(h2.clone()),
+    };
+    provider.ack_work_item(&wtok2, Some(worker_ok.clone())).await.unwrap();
+
+    // Now owner commits cancel_handle -> row is already gone, so NO cancellation reply is enqueued!
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok_b,
+            1,
+            vec![],
+            vec![],
+            vec![],
+            ExecutionMetadata::default(),
+            vec![],
+            vec![OwnedActivityCancel {
+                instance: inst2.to_string(),
+                execution_id: 1,
+                activity_id: 7,
+                handle: h2.clone(),
+                cancel_reply: Some(WorkItem::ActivityFailed {
+                    instance: inst2.to_string(),
+                    execution_id: 1,
+                    id: 7,
+                    details: ErrorDetails::Application {
+                        kind: AppErrorKind::Cancelled {
+                            reason: "should-not-enqueue".to_string(),
+                        },
+                        message: String::new(),
+                        retryable: false,
+                    },
+                    handle: Some(h2),
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Next fetch for inst2 must hold ONLY worker_ok (zero manufactured cancellation reply)!
+    let (item_after_win, tok_c, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_after_win.messages, vec![worker_ok]);
+    provider.abandon_orchestration_item(&tok_c, None, true).await.unwrap();
 }

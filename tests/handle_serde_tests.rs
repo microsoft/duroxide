@@ -372,11 +372,13 @@ fn carried_handles_round_trip_and_omit_when_empty() {
             id: "o::sub::h5f3a61c2d4e5b7a8_1_1".to_string(),
             kind: HandleKind::SubOrchestration,
             state: CarriedState::Running,
+            schedule_id: None,
         },
         CarriedHandle {
             id: "o::sub::h5f3a61c2d4e5b7a8_1_2".to_string(),
             kind: HandleKind::SubOrchestration,
             state: CarriedState::CancelRequested,
+            schedule_id: None,
         },
         CarriedHandle {
             id: "o::sub::h5f3a61c2d4e5b7a8_1_3".to_string(),
@@ -384,6 +386,7 @@ fn carried_handles_round_trip_and_omit_when_empty() {
             state: CarriedState::Settled(HandleOutcome::Completed {
                 result: "done".to_string(),
             }),
+            schedule_id: None,
         },
     ];
     let carried_json = serde_json::to_string(&carried).expect("encode carried");
@@ -419,4 +422,140 @@ fn carried_handles_round_trip_and_omit_when_empty() {
     };
     let rt_can: WorkItem = serde_json::from_str(&serde_json::to_string(&can_with_carried).unwrap()).unwrap();
     assert_eq!(rt_can, can_with_carried);
+}
+
+#[test]
+fn activity_handle_fields_round_trip_and_omit_when_none() {
+    use duroxide::providers::{OwnedActivityMetadata, WorkItem};
+    use duroxide::{AppErrorKind, CarriedHandle, CarriedState, ErrorDetails, HandleKind};
+
+    // 1. Pre-0.4.0 JSON without new fields decodes cleanly to None and re-encodes omitting them (H34).
+    let legacy_sched = r#"{"type":"ActivityScheduled","name":"Export","input":"42"}"#;
+    let decoded_sched: EventKind = serde_json::from_str(legacy_sched).expect("legacy ActivityScheduled");
+    assert!(matches!(
+        decoded_sched,
+        EventKind::ActivityScheduled {
+            handle: None,
+            session_id: None,
+            tag: None,
+            ..
+        }
+    ));
+    let reencoded_sched = serde_json::to_string(&decoded_sched).expect("encode sched");
+    assert!(
+        !reencoded_sched.contains("handle"),
+        "None handle must be omitted from ActivityScheduled JSON: {reencoded_sched}"
+    );
+
+    let legacy_exec = r#"{"ActivityExecute":{"instance":"o","execution_id":1,"id":7,"name":"Export","input":"42"}}"#;
+    let decoded_exec: WorkItem = serde_json::from_str(legacy_exec).expect("legacy ActivityExecute");
+    assert!(matches!(decoded_exec, WorkItem::ActivityExecute { owned: None, .. }));
+    let reencoded_exec = serde_json::to_string(&decoded_exec).expect("encode exec");
+    assert!(
+        !reencoded_exec.contains("owned"),
+        "None owned must be omitted from ActivityExecute JSON: {reencoded_exec}"
+    );
+
+    let legacy_ok = r#"{"ActivityCompleted":{"instance":"o","execution_id":1,"id":7,"result":"ok"}}"#;
+    let decoded_ok: WorkItem = serde_json::from_str(legacy_ok).expect("legacy ActivityCompleted");
+    assert!(matches!(decoded_ok, WorkItem::ActivityCompleted { handle: None, .. }));
+    assert!(
+        !serde_json::to_string(&decoded_ok).unwrap().contains("handle"),
+        "None handle must be omitted from ActivityCompleted JSON"
+    );
+
+    let legacy_fail = r#"{"ActivityFailed":{"instance":"o","execution_id":1,"id":7,"details":{"Application":{"kind":"ActivityFailed","message":"boom","retryable":false}}}}"#;
+    let decoded_fail: WorkItem = serde_json::from_str(legacy_fail).expect("legacy ActivityFailed");
+    assert!(matches!(decoded_fail, WorkItem::ActivityFailed { handle: None, .. }));
+    assert!(
+        !serde_json::to_string(&decoded_fail).unwrap().contains("handle"),
+        "None handle must be omitted from ActivityFailed JSON"
+    );
+
+    // 2. Populated owned-activity fields round-trip cleanly.
+    let handle_id = "wf-run-42::act::h5f3a61c2d4e5b7a8_1_2".to_string();
+    let owned_sched = EventKind::ActivityScheduled {
+        name: "Export".to_string(),
+        input: "job-42".to_string(),
+        session_id: Some("s9".to_string()),
+        tag: Some("gpu".to_string()),
+        handle: Some(handle_id.clone()),
+    };
+    let rt_sched: EventKind = serde_json::from_str(&serde_json::to_string(&owned_sched).unwrap()).unwrap();
+    assert_eq!(rt_sched, owned_sched);
+
+    let owned_exec = WorkItem::ActivityExecute {
+        instance: "wf-run-42".to_string(),
+        execution_id: 1,
+        id: 7,
+        name: "Export".to_string(),
+        input: "job-42".to_string(),
+        session_id: Some("s9".to_string()),
+        tag: Some("gpu".to_string()),
+        owned: Some(OwnedActivityMetadata {
+            handle: handle_id.clone(),
+            orchestration_name: "Report".to_string(),
+            orchestration_version: "1.0.0".to_string(),
+        }),
+    };
+    let exec_json = serde_json::to_string(&owned_exec).unwrap();
+    assert!(exec_json.contains(r#""orchestration_name":"Report""#), "{exec_json}");
+    let rt_exec: WorkItem = serde_json::from_str(&exec_json).unwrap();
+    assert_eq!(rt_exec, owned_exec);
+
+    let marked_ok = WorkItem::ActivityCompleted {
+        instance: "wf-run-42".to_string(),
+        execution_id: 1,
+        id: 7,
+        result: "csv".to_string(),
+        handle: Some(handle_id.clone()),
+    };
+    assert_eq!(
+        serde_json::from_str::<WorkItem>(&serde_json::to_string(&marked_ok).unwrap()).unwrap(),
+        marked_ok
+    );
+
+    let marked_cancel = WorkItem::ActivityFailed {
+        instance: "wf-run-42".to_string(),
+        execution_id: 1,
+        id: 7,
+        details: ErrorDetails::Application {
+            kind: AppErrorKind::Cancelled {
+                reason: "timeout".to_string(),
+            },
+            message: String::new(),
+            retryable: false,
+        },
+        handle: Some(handle_id.clone()),
+    };
+    assert_eq!(
+        serde_json::from_str::<WorkItem>(&serde_json::to_string(&marked_cancel).unwrap()).unwrap(),
+        marked_cancel
+    );
+
+    let carried_act = CarriedHandle {
+        id: handle_id,
+        kind: HandleKind::Activity,
+        schedule_id: Some(7),
+        state: CarriedState::Running,
+    };
+    let carried_json = serde_json::to_string(&carried_act).unwrap();
+    assert!(carried_json.contains(r#""kind":"activity""#), "{carried_json}");
+    assert!(carried_json.contains(r#""schedule_id":7"#), "{carried_json}");
+    assert_eq!(
+        serde_json::from_str::<CarriedHandle>(&carried_json).unwrap(),
+        carried_act
+    );
+
+    // Child CarriedHandle omits schedule_id when None.
+    let carried_sub = CarriedHandle {
+        id: "wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1".to_string(),
+        kind: HandleKind::SubOrchestration,
+        schedule_id: None,
+        state: CarriedState::Running,
+    };
+    assert!(
+        !serde_json::to_string(&carried_sub).unwrap().contains("schedule_id"),
+        "None schedule_id must be omitted from child CarriedHandle JSON"
+    );
 }

@@ -1,0 +1,19 @@
+ActivitySafety	ActivityDetach	comparison	PASS	Explore detach, rollover, pruning, completion and cancellation
+ActivityProgress	ActivityDetach	comparison	PASS	Each active wait eventually settles or loses ownership with fair delivery
+ActivityPrune	ActivityDetach	diagnostic	CanaryPrune	Recover after crash, prune, redelivery, stale attempt and two rollovers
+ActivityWins	ActivityDetach	diagnostic	CanaryWorker	Cancel after completion commit but before delivery preserves success
+ActivityCancel	ActivityDetach	diagnostic	CanaryCancel	Cancellation result taken after worker fetch and execution pruning
+ActivityImmediate	ActivityDetach	diagnostic	CanarySameTurn	Cancel and continue as new before a worker can fetch
+ActivityLate	ActivityDetach	diagnostic	CanaryLate	Detach after draining the ordinary start
+ActivityUpgrade	ActivityDetach	deliberate	OnlyPending	Allow late conversion of ordinary work
+ActivityMissing	ActivityDetach	deliberate	HasOutcomePath	Omit the worker row for detach followed by immediate rollover
+ActivityLookup	ActivityDetach	deliberate	ContextIntact	Depend on pruned history during dispatch
+ActivitySweep	ActivityDetach	deliberate	HasOutcomePath	Cancel owned work on rollover
+ActivityBadAck	ActivityDetach	deliberate	HasOutcomePath	Delete live work on a failed renewal
+ActivityNoReply	ActivityDetach	deliberate	HasOutcomePath	Cancel a worker without an outcome
+ActivityOverride	ActivityDetach	deliberate	WinnerKept	Invent a cancellation after a successful worker commit
+ActivityOldLease	ActivityDetach	deliberate	NoStaleWrite	Accept acknowledgement under an expired lease
+ActivityWrongId	ActivityDetach	deliberate	NoCrossRun	Match a foreign reply by schedule number alone
+ActivityReissue	ActivityDetach	deliberate	OneSchedule	Start the activity again on rollover
+ActivityLostKey	ActivityDetach	deliberate	PruneSafe	Discard the original cancellation key at rollover
+ActivityLostWait	ActivityDetach	deliberate	HasOutcomePath	Cancel work on dropped wait

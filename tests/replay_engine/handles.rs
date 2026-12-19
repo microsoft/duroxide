@@ -1151,3 +1151,189 @@ fn owned_child_system_failure_does_not_end_parked_owner() {
     );
     assert_completed(&r2, &format!("handled:{}", sys_err.display_message()));
 }
+
+/// Kind isolation + unmatched activity reply rules (H25-H27, H39):
+/// - Marked activity reply never settles a child record.
+/// - Unmarked activity reply targeting an owned ActivityScheduled is dropped (never settles or fails).
+/// - Stale lifetime / wrong schedule_id / wrong owner activity replies are dropped and counted under activity.
+#[test]
+fn activity_and_child_replies_never_cross() {
+    let h_sub = format!("{TEST_INSTANCE}::sub::h{TEST_SEED:016x}_1_1");
+    let h_act = format!("{TEST_INSTANCE}::act::h{TEST_SEED:016x}_1_2");
+    let h_act_stale_seed = format!("{TEST_INSTANCE}::act::h{:016x}_1_2", TEST_SEED ^ 1);
+
+    let history = vec![
+        started_event_040(1, 1),
+        owned_sub_orch_scheduled(2, 1, "Child", "c", &h_sub),
+        Event::with_event_id(
+            3,
+            TEST_INSTANCE,
+            1,
+            None,
+            EventKind::ActivityScheduled {
+                name: "Export".to_string(),
+                input: "a".to_string(),
+                session_id: None,
+                tag: None,
+                handle: Some(h_act.clone()),
+            },
+        ),
+    ];
+
+    let mut engine = create_engine(history);
+    engine.prep_completions(vec![
+        // 1. Marked activity reply carrying the child's handle id -> unmatched activity reply.
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 2,
+            result: "wrong-kind".to_string(),
+            handle: Some(h_sub.clone()),
+        },
+        // 2. Unmarked ordinary activity reply targeting owned ActivityScheduled event 3 -> dropped.
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 3,
+            result: "unmarked".to_string(),
+            handle: None,
+        },
+        // 3. Stale lifetime seed with same (execution_id=1, id=3) -> dropped & counted.
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 3,
+            result: "stale-seed".to_string(),
+            handle: Some(h_act_stale_seed),
+        },
+        // 4. Right handle id but wrong schedule_id (id=99 instead of 3) -> dropped & counted.
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 99,
+            result: "wrong-sched".to_string(),
+            handle: Some(h_act.clone()),
+        },
+        // 5. Exact matching activity reply -> settles h_act once.
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 3,
+            result: "real-act".to_string(),
+            handle: Some(h_act.clone()),
+        },
+        // 6. Duplicate marked reply with different payload -> ignored (first reply wins, H27).
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 3,
+            result: "duplicate-overwrite".to_string(),
+            handle: Some(h_act.clone()),
+        },
+    ]);
+
+    assert_eq!(engine.unmatched_activity_replies(), 3);
+    assert_eq!(engine.unmatched_handle_replies(), 0);
+    let settled: Vec<_> = engine
+        .history_delta()
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::HandleSettled { .. }))
+        .collect();
+    assert_eq!(settled.len(), 1);
+    assert!(matches!(
+        &settled[0].kind,
+        EventKind::HandleSettled {
+            handle,
+            outcome: HandleOutcome::Completed { result }
+        } if handle == &h_act && result == "real-act"
+    ));
+}
+
+/// Rule H45 & WaitAnyReplay.tla (AnyWitness / AnyLookahead):
+/// Two replies arrive in ONE batch (`S:A` before `S:C`) for input `[C, A, A]`.
+/// Because replay delivers one event at a time to the code view without batch lookahead,
+/// poll after `S:A` sees only `A` settled and selects index 1 (first occurrence of `A`),
+/// NOT index 0 (`C`, which settles later in the same batch). Replaying the full history
+/// picks index 1 identically.
+#[test]
+fn wait_on_any_replays_same_first_poll_winner_with_two_replies_in_one_batch() {
+    let h_c = format!("{TEST_INSTANCE}::sub::h{TEST_SEED:016x}_1_1");
+    let h_a = format!("{TEST_INSTANCE}::act::h{TEST_SEED:016x}_1_2");
+
+    let mut started = Event::with_event_id(
+        1,
+        TEST_INSTANCE,
+        2,
+        None,
+        EventKind::OrchestrationStarted {
+            name: "TestOrch".to_string(),
+            version: "1.0.0".to_string(),
+            input: String::new(),
+            parent_instance: None,
+            parent_id: None,
+            parent_execution_id: None,
+            carry_forward_events: None,
+            initial_custom_status: None,
+            carried_handles: Some(vec![
+                duroxide::CarriedHandle {
+                    id: h_c.clone(),
+                    kind: duroxide::HandleKind::SubOrchestration,
+                    schedule_id: None,
+                    state: duroxide::CarriedState::Running,
+                },
+                duroxide::CarriedHandle {
+                    id: h_a.clone(),
+                    kind: duroxide::HandleKind::Activity,
+                    schedule_id: Some(7),
+                    state: duroxide::CarriedState::Running,
+                },
+            ]),
+        },
+    );
+    started.duroxide_version = "0.4.0".to_string();
+
+    let make_handler = || {
+        let hc: duroxide::DurableHandle = serde_json::from_str(&format!(r#"{{"id":"{h_c}"}}"#)).unwrap();
+        let ha: duroxide::DurableHandle = serde_json::from_str(&format!(r#"{{"id":"{h_a}"}}"#)).unwrap();
+        fn_handler(move |ctx, _| {
+            let hc = hc.clone();
+            let ha = ha.clone();
+            async move {
+                let (idx, claim) = ctx.wait_on_any(&[hc.clone(), ha.clone(), ha.clone()]).await?;
+                let taken = claim.take()?;
+                Ok(format!("idx={idx}:{taken}"))
+            }
+        })
+    };
+
+    // Turn 1: deliver activity reply FIRST, then child reply SECOND in the SAME batch!
+    let mut engine1 =
+        duroxide::runtime::replay_engine::ReplayEngine::new(TEST_INSTANCE.to_string(), 2, vec![started.clone()]);
+    let (pe, pid) = encode_wire(TEST_SEED, 1, 1);
+    engine1.prep_completions(vec![
+        WorkItem::ActivityCompleted {
+            instance: TEST_INSTANCE.to_string(),
+            execution_id: 1,
+            id: 7,
+            result: "act-first".to_string(),
+            handle: Some(h_a.clone()),
+        },
+        WorkItem::SubOrchCompleted {
+            parent_instance: TEST_INSTANCE.to_string(),
+            parent_execution_id: pe,
+            parent_id: pid,
+            result: "child-second".to_string(),
+        },
+    ]);
+    let r1 = execute(&mut engine1, make_handler());
+    assert_completed(&r1, "idx=1:act-first");
+
+    // Turn 2: full replay from persisted history must select the exact same winner (index 1)
+    // and match `HandleReleased { handle: h_a, reason: Read }` without nondeterminism!
+    let mut full_hist = engine1.final_history();
+    // Strip terminal event if any (none appended by ReplayEngine directly) and replay from scratch.
+    full_hist.retain(|e| !matches!(e.kind, EventKind::OrchestrationCompleted { .. }));
+    let mut engine2 = duroxide::runtime::replay_engine::ReplayEngine::new(TEST_INSTANCE.to_string(), 2, full_hist);
+    let r2 = execute(&mut engine2, make_handler());
+    assert_completed(&r2, "idx=1:act-first");
+}

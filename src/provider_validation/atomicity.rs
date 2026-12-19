@@ -165,6 +165,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
                 input: "input1".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
         Event::with_event_id(
@@ -177,6 +178,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
                 input: "input2".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
         Event::with_event_id(
@@ -189,6 +191,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
                 input: "input3".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
         Event::with_event_id(
@@ -209,6 +212,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
             input: "input1".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
         WorkItem::ActivityExecute {
             instance: "instance-A".to_string(),
@@ -218,6 +222,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
             input: "input2".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
         WorkItem::ActivityExecute {
             instance: "instance-A".to_string(),
@@ -227,6 +232,7 @@ pub async fn test_multi_operation_atomic_ack<F: ProviderFactory>(factory: &F) {
             input: "input3".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
     ];
 
@@ -486,6 +492,7 @@ pub async fn test_ack_work_item_duplicate_rejected<F: ProviderFactory>(factory: 
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -499,6 +506,7 @@ pub async fn test_ack_work_item_duplicate_rejected<F: ProviderFactory>(factory: 
         execution_id: 1,
         id: 2,
         result: "done".to_string(),
+        handle: None,
     };
     provider.ack_work_item(&token, Some(completion.clone())).await.unwrap();
     let error = provider

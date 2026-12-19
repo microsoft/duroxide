@@ -4,37 +4,56 @@ This guide helps you migrate between Duroxide versions and handle orchestration 
 
 ## Durable handles (`0.4.0`)
 
-Version `0.4.0` adds durable handles for sub-orchestrations (`DurableHandle`, `DurableHandleWait`,
-`DurableHandleClaim`, `DurableHandleError`, `NotDetachable`, `HandleOutcome`, and
-`HandleReleaseReason`). Handle calls are gated to executions whose `OrchestrationStarted`
-event carries `duroxide_version >= 0.4.0`; older executions return
-`Err(DurableHandleError::Unsupported)` and write no handle events.
+Version `0.4.0` adds durable handles for sub-orchestrations and activities (`DurableHandle`,
+`DurableHandleWait`, `DurableHandleAnyWait`, `DurableHandleClaim`, `DurableHandleError`,
+`NotDetachable`, `HandleOutcome`, and `HandleReleaseReason`). Handle calls are gated to
+executions whose `OrchestrationStarted` event carries `duroxide_version >= 0.4.0`; older
+executions return `Err(DurableHandleError::Unsupported)` and write no handle events. Owned
+activities additionally require a provider reporting `Provider::supports_owned_activities() == true`
+(`SqliteProvider` supports them; external providers default to `false` until they implement
+`Provider::ack_orchestration_item_with_owned_cancels`).
 
-### Source break on `EventKind` and `WorkItem`
+### Source break on `EventKind`, `WorkItem`, and `CarriedHandle`
 
 `0.4.0` is a breaking minor release under Cargo's `0.x` rules for code that constructs
 changed enum variants literally or matches `EventKind` exhaustively:
 
 - **`EventKind::SubOrchestrationScheduled`** gains `handle: Option<String>`.
   Existing struct literals must add `handle: None`.
+- **`EventKind::ActivityScheduled`** gains `handle: Option<String>`.
+  Existing struct literals must add `handle: None`.
 - **`EventKind::OrchestrationStarted`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
   Existing struct literals must add `carried_handles: None`.
 - **`WorkItem::ContinueAsNew`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
   Existing struct literals must add `carried_handles: None`.
+- **`WorkItem::ActivityExecute`** gains `owned: Option<OwnedActivityMetadata>`.
+  Existing struct literals must add `owned: None`.
+- **`WorkItem::ActivityCompleted`** and **`WorkItem::ActivityFailed`** each gain
+  `handle: Option<String>`. Existing struct literals must add `handle: None`.
 - **`EventKind`** gains three new variants:
   - `EventKind::HandleSettled { handle: String, outcome: HandleOutcome }`
   - `EventKind::HandleCancelRequested { handle: String, reason: String }`
   - `EventKind::HandleReleased { handle: String, reason: HandleReleaseReason }`
-- New public types exported at the crate root: `CarriedHandle`, `HandleKind` (`#[non_exhaustive]`,
-  variant `SubOrchestration`), and `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`).
+- New public types exported at the crate root and `duroxide::providers`:
+  - `DurableHandleAnyWait` (`Future<Output = Result<(usize, DurableHandleClaim), DurableHandleError>>`)
+  - `DurableHandleError::Empty` (`#[non_exhaustive]`)
+  - `CarriedHandle` (with `schedule_id: Option<u64>`, omitted when `None`)
+  - `HandleKind` (`#[non_exhaustive]`, variants `SubOrchestration` and `Activity`)
+  - `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`)
+  - `OwnedActivityMetadata` and `OwnedActivityCancel`
+- Additive `Provider` trait methods with defaults (external providers compile unchanged):
+  - `Provider::supports_owned_activities(&self) -> bool` (defaults to `false`)
+  - `Provider::ack_orchestration_item_with_owned_cancels(...)` (defaults to calling `ack_orchestration_item` when `owned_activity_cancels` is empty, returning a permanent error otherwise)
 
 ### Wire and storage compatibility
 
-- Serialized JSON for `EventKind::SubOrchestrationScheduled` omits `"handle"` when `None`, and
-  `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` omit `"carried_handles"` when
-  `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), staying byte-identical
-  for orchestrations that never detach a handle.
-- Pre-`0.4.0` JSON without `"handle"` or `"carried_handles"` decodes cleanly to `None`.
+- Serialized JSON for `EventKind::SubOrchestrationScheduled`, `EventKind::ActivityScheduled`,
+  `WorkItem::ActivityCompleted`, and `WorkItem::ActivityFailed` omits `"handle"` when `None`;
+  `WorkItem::ActivityExecute` omits `"owned"` when `None`; `EventKind::OrchestrationStarted` and
+  `WorkItem::ContinueAsNew` omit `"carried_handles"` when `None`; and `CarriedHandle` omits
+  `"schedule_id"` when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`),
+  staying byte-identical for orchestrations that never detach a handle.
+- Pre-`0.4.0` JSON without `"handle"`, `"owned"`, `"carried_handles"`, or `"schedule_id"` decodes cleanly to `None`.
 - Orchestrations that never call `detach_handle()` write no new events or fields.
 - In `>= 0.4.0` executions, explicit sub-orchestration instance IDs matching the reserved handle
   form (`{owner}::sub::h{16 lowercase hex}_{execution}_{position}`) are rejected immediately;
@@ -71,6 +90,28 @@ What to expect during a rolling upgrade for owned sub-orchestrations:
   `parent_execution_id` carries the 62-bit handle seed rather than execution `1`.
 - **Startup check:** Confirm every worker logs `Orchestration dispatcher capability filter configured`
   at startup with the expected `supported_range` before enabling the first `detach_handle()` call.
+
+### Owned-activity rollout (`0.4.0`, rule `H42`)
+
+Unlike owned sub-orchestrations, an execution version pin does not control which worker fetches
+`WorkItem::ActivityExecute`. Older activity workers can ignore `ActivityExecute.owned` and emit
+unmarked replies, and older orchestration workers can misread marked activity replies after
+instance reuse. Follow this rollout order before calling `detach_handle()` on any activity:
+
+- **Execution and provider capability:** Owned activity detaches require both a `>= 0.4.0`
+  execution and a provider where `Provider::supports_owned_activities()` returns `true`. Otherwise
+  `detach_handle()` returns `Err(DurableHandleError::Unsupported)` before marking or starting work.
+- **Storage first:** Install any provider conditional-cancellation procedure migration (for
+  PostgreSQL providers in step 4) and verify startup support. Never silently substitute ordinary
+  cancellation.
+- **Workers before callers:** Upgrade or drain every eligible activity worker and every
+  orchestration worker (including packaged Node.js and Python native binaries) before enabling
+  application calls that detach activities.
+- **Provider downgrade / rollback:** Stop new activity detaches and drain all owned activity work
+  rows, carried activity records, and marked activity replies before allowing an older worker or
+  incapable provider back. A runtime whose provider reports `supports_owned_activities() == false`
+  refuses to run any execution carrying owned-activity history, carried activity records, or marked
+  activity replies.
 
 ## Race cancellation semantics (reserved 0.1.31)
 

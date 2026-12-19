@@ -23,6 +23,7 @@ pub async fn test_worker_queue_fifo_ordering<F: ProviderFactory>(factory: &F) {
                 input: format!("input{i}"),
                 session_id: None,
                 tag: None,
+                owned: None,
             })
             .await
             .unwrap();
@@ -71,6 +72,7 @@ pub async fn test_worker_peek_lock_semantics<F: ProviderFactory>(factory: &F) {
             input: "input1".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -101,6 +103,7 @@ pub async fn test_worker_peek_lock_semantics<F: ProviderFactory>(factory: &F) {
                 execution_id: 1,
                 id: 1,
                 result: "result1".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -137,6 +140,7 @@ pub async fn test_worker_deferred_item_does_not_starve_ready_work<F: ProviderFac
                     input: String::new(),
                     session_id: session.as_ref().map(|_| "progress-session".to_string()),
                     tag: None,
+                    owned: None,
                 })
                 .await
                 .unwrap();
@@ -245,6 +249,7 @@ pub async fn test_worker_ack_atomicity<F: ProviderFactory>(factory: &F) {
             input: "input1".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -265,6 +270,7 @@ pub async fn test_worker_ack_atomicity<F: ProviderFactory>(factory: &F) {
                 execution_id: 1,
                 id: 1,
                 result: "result1".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -397,6 +403,7 @@ pub async fn test_lost_lock_token_handling<F: ProviderFactory>(factory: &F) {
             input: "input1".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -450,6 +457,7 @@ pub async fn test_worker_item_immediate_visibility<F: ProviderFactory>(factory: 
             input: "test".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -477,6 +485,7 @@ pub async fn test_worker_item_immediate_visibility<F: ProviderFactory>(factory: 
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -502,6 +511,7 @@ pub async fn test_worker_delayed_visibility_skips_future_items<F: ProviderFactor
             input: "first".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -515,6 +525,7 @@ pub async fn test_worker_delayed_visibility_skips_future_items<F: ProviderFactor
             input: "second".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -575,6 +586,7 @@ pub async fn test_worker_delayed_visibility_skips_future_items<F: ProviderFactor
                 execution_id: 1,
                 id: 2,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -588,6 +600,7 @@ pub async fn test_worker_delayed_visibility_skips_future_items<F: ProviderFactor
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await

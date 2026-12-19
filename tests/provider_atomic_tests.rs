@@ -180,6 +180,7 @@ async fn test_fetch_orchestration_item_existing_instance() {
                     input: "activity-input".to_string(),
                     session_id: None,
                     tag: None,
+                    handle: None,
                 },
             )],
         )
@@ -194,6 +195,7 @@ async fn test_fetch_orchestration_item_existing_instance() {
                 execution_id: 1,
                 id: 1,
                 result: "activity-result".to_string(),
+                handle: None,
             },
             None,
         )
@@ -297,6 +299,7 @@ async fn test_ack_orchestration_item_atomic() {
                 input: "activity-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -309,6 +312,7 @@ async fn test_ack_orchestration_item_atomic() {
         input: "activity-input".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     }];
 
     // Ack with updates
@@ -574,6 +578,7 @@ async fn test_in_memory_provider_atomic_operations() {
                 execution_id: 1,
                 id: 1,
                 result: "result".to_string(),
+                handle: None,
             },
             None,
         )

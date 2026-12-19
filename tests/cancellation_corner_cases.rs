@@ -1821,6 +1821,7 @@ fn legacy_fingerprint_retains_history_and_live_decision_changes() {
             input: "".into(),
             session_id: None,
             tag: None,
+            handle: None,
         },
     ));
     let before = legacy_case_fingerprint(std::slice::from_ref(&boundary));

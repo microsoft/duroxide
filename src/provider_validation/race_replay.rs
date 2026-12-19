@@ -57,6 +57,7 @@ pub async fn test_duplicate_start_preserves_pinned_handler<F: ProviderFactory>(f
                             input: "v1".into(),
                             session_id: None,
                             tag: None,
+                            handle: None,
                         },
                     ),
                 ],
@@ -77,6 +78,7 @@ pub async fn test_duplicate_start_preserves_pinned_handler<F: ProviderFactory>(f
                         execution_id: 1,
                         id: 2,
                         result: "ok".into(),
+                        handle: None,
                     },
                 ],
                 ExecutionMetadata {
@@ -673,6 +675,7 @@ pub async fn test_continue_as_new_transition_delivery<F: ProviderFactory>(factor
                     execution_id: 1,
                     id: 99,
                     result: "stale".into(),
+                    handle: None,
                 },
                 WorkItem::TimerFired {
                     instance: instance.clone(),
@@ -694,6 +697,7 @@ pub async fn test_continue_as_new_transition_delivery<F: ProviderFactory>(factor
                 execution_id: if shape == "future-completion" { 2 } else { 1 },
                 id: 99,
                 result: "unmatched".into(),
+                handle: None,
             }];
         }
         if shape == "signal" {
@@ -1111,6 +1115,7 @@ pub async fn test_queue_race_cancellation_replay<F: ProviderFactory>(factory: &F
                 input: expected.into(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ));
         provider
@@ -1133,6 +1138,7 @@ pub async fn test_queue_race_cancellation_replay<F: ProviderFactory>(factory: &F
                     execution_id: 1,
                     id: checkpoint_id,
                     result: "ok".into(),
+                    handle: None,
                 }],
                 ExecutionMetadata {
                     orchestration_name: Some("QueueRace".into()),
@@ -1670,6 +1676,7 @@ pub async fn test_legacy_queue_race_decision_preserved<F: ProviderFactory>(facto
                     execution_id: 1,
                     id: checkpoint,
                     result: "ok".into(),
+                    handle: None,
                 }],
                 ExecutionMetadata::default(),
                 vec![],

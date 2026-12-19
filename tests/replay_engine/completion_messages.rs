@@ -180,6 +180,7 @@ fn wrong_execution_filtered() {
         execution_id: 999, // Wrong execution_id
         id: 2,
         result: "result".to_string(),
+        handle: None,
     };
 
     engine.prep_completions(vec![wrong_exec_msg]);

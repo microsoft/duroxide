@@ -40,6 +40,7 @@ pub async fn test_fetch_returns_running_state_for_active_orchestration<F: Provid
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -120,6 +121,7 @@ pub async fn test_fetch_returns_terminal_state_when_orchestration_completed<F: P
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -210,6 +212,7 @@ pub async fn test_fetch_returns_terminal_state_when_orchestration_failed<F: Prov
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -305,6 +308,7 @@ pub async fn test_fetch_returns_terminal_state_when_orchestration_continued_as_n
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -379,6 +383,7 @@ pub async fn test_fetch_returns_missing_state_when_instance_deleted<F: ProviderF
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider.enqueue_for_worker(activity_item).await.unwrap();
@@ -430,6 +435,7 @@ pub async fn test_renew_returns_running_when_orchestration_active<F: ProviderFac
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -508,6 +514,7 @@ pub async fn test_renew_returns_terminal_when_orchestration_completed<F: Provide
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -623,6 +630,7 @@ pub async fn test_renew_returns_missing_when_instance_deleted<F: ProviderFactory
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     provider.enqueue_for_worker(activity_item).await.unwrap();
 
@@ -658,6 +666,7 @@ pub async fn test_ack_work_item_none_deletes_without_enqueue<F: ProviderFactory>
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     provider.enqueue_for_worker(activity_item).await.unwrap();
 
@@ -735,6 +744,7 @@ pub async fn test_cancelled_activities_deleted_from_worker_queue<F: ProviderFact
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     let activity2 = WorkItem::ActivityExecute {
         instance: "inst-cancel-delete".to_string(),
@@ -744,6 +754,7 @@ pub async fn test_cancelled_activities_deleted_from_worker_queue<F: ProviderFact
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     let activity3 = WorkItem::ActivityExecute {
         instance: "inst-cancel-delete".to_string(),
@@ -753,6 +764,7 @@ pub async fn test_cancelled_activities_deleted_from_worker_queue<F: ProviderFact
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -882,6 +894,7 @@ pub async fn test_ack_work_item_fails_when_entry_deleted<F: ProviderFactory>(fac
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     provider.enqueue_for_worker(activity_item).await.unwrap();
 
@@ -902,6 +915,7 @@ pub async fn test_ack_work_item_fails_when_entry_deleted<F: ProviderFactory>(fac
         execution_id: 1,
         id: 1,
         result: "done".to_string(),
+        handle: None,
     };
     let result = provider.ack_work_item(&lock_token, Some(completion)).await;
 
@@ -930,6 +944,7 @@ pub async fn test_renew_fails_when_entry_deleted<F: ProviderFactory>(factory: &F
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     provider.enqueue_for_worker(activity_item).await.unwrap();
 
@@ -1054,6 +1069,7 @@ pub async fn test_batch_cancellation_deletes_multiple_activities<F: ProviderFact
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .collect();
 
@@ -1181,6 +1197,7 @@ pub async fn test_same_activity_in_worker_items_and_cancelled_is_noop<F: Provide
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     let cancelled_activity = ScheduledActivityIdentifier {
@@ -1198,6 +1215,7 @@ pub async fn test_same_activity_in_worker_items_and_cancelled_is_noop<F: Provide
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     // 4. Ack with the activity in BOTH worker_items and cancelled_activities
@@ -1299,6 +1317,7 @@ pub async fn test_orphan_activity_after_instance_force_deletion<F: ProviderFacto
         input: "test-input".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider
@@ -1368,6 +1387,7 @@ pub async fn test_orphan_activity_after_instance_force_deletion<F: ProviderFacto
             execution_id: 1,
             id: 1,
             result: "orphan-result".to_string(),
+            handle: None,
         };
         provider.ack_work_item(&worker_token, Some(completion)).await.unwrap();
 
