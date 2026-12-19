@@ -435,6 +435,7 @@ async fn any_loses_race_then_takes_once() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     old_start.duroxide_version = "0.3.0".to_string();

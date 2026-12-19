@@ -1688,6 +1688,12 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[serde(default)]
         carried_handles: Option<Vec<CarriedHandle>>,
+        /// Pinned to `Some(true)` only when a `0.4.0+` execution starts on a provider that does
+        /// not support owned activity handles (rule H42; 03-runtime-design.md §10.1).
+        /// Always `None` (omitted from serialized JSON) on capable providers (rule H34).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        owned_activities_unsupported: Option<bool>,
     },
 
     /// Orchestration completed with a final result.

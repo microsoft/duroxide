@@ -1225,6 +1225,7 @@ async fn poisoned_successor_without_rollover_item_has_no_carry() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1662,6 +1663,7 @@ async fn rollover_of_old_pinned_execution_is_pinned_by_its_starter() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     started_e1.duroxide_version = "0.3.0".to_string();
@@ -1838,6 +1840,7 @@ async fn explicit_child_id_of_handle_form_is_refused() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     s1.duroxide_version = "0.3.0".to_string();

@@ -843,21 +843,14 @@ pub(crate) fn settled_handles_in_delta(delta: &[Event]) -> HashSet<String> {
         .collect()
 }
 
-/// One handle selected for cancellation when the owner ends.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwnerEndCancel {
-    pub(crate) handle: String,
-    pub(crate) kind: PublicHandleKind,
-    /// Original `ActivityScheduled` event_id for owned activities (`None` for children).
-    pub(crate) schedule_id: Option<u64>,
-}
-
 /// Owner-end cancellation and untaken-result plan computed from durable history
 /// (rules H22-H24, H37; 03-runtime-design.md §8 & §15).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct OwnerEndPlan {
-    /// Deterministic list of handles that must be cancelled when the owner ends.
-    pub(crate) cancels: Vec<OwnerEndCancel>,
+    /// Deterministic list of `(handle_id, kind)` that must be cancelled when the owner ends.
+    pub(crate) cancels: Vec<(String, PublicHandleKind)>,
+    /// Original `ActivityScheduled` event_id per owned activity in `cancels`.
+    pub(crate) cancel_schedule_ids: HashMap<String, u64>,
     /// Counts of untaken `Settled` results dropped at owner end, grouped by kind.
     pub(crate) untaken_by_kind: Vec<(PublicHandleKind, u64)>,
     /// Counts of owner-end cancels sent, grouped by kind.
@@ -889,27 +882,27 @@ pub(crate) fn plan_owner_end(
     final_table: &HandleTable,
     settled_in_delta: &HashSet<String>,
 ) -> OwnerEndPlan {
-    let mut cancels: Vec<OwnerEndCancel> = pre_turn
+    let mut cancel_schedule_ids: HashMap<String, u64> = HashMap::new();
+    let mut cancels: Vec<(String, PublicHandleKind)> = pre_turn
         .records
         .iter()
         .filter_map(|(id, rec)| {
             if rec.state == HandleRecordState::Running && !settled_in_delta.contains(id) {
                 let kind = rec.kind.to_public()?;
-                Some(OwnerEndCancel {
-                    handle: id.clone(),
-                    kind,
-                    schedule_id: rec.schedule_id,
-                })
+                if let Some(schedule_id) = rec.schedule_id {
+                    cancel_schedule_ids.insert(id.clone(), schedule_id);
+                }
+                Some((id.clone(), kind))
             } else {
                 None
             }
         })
         .collect();
-    cancels.sort_by(|a, b| handle_sort_key(&a.handle).cmp(&handle_sort_key(&b.handle)));
+    cancels.sort_by(|a, b| handle_sort_key(&a.0).cmp(&handle_sort_key(&b.0)));
 
     let mut cancel_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
-    for c in &cancels {
-        *cancel_counts.entry(c.kind).or_insert(0) += 1;
+    for (_, kind) in &cancels {
+        *cancel_counts.entry(*kind).or_insert(0) += 1;
     }
 
     let mut untaken_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
@@ -929,6 +922,7 @@ pub(crate) fn plan_owner_end(
 
     OwnerEndPlan {
         cancels,
+        cancel_schedule_ids,
         untaken_by_kind,
         cancels_by_kind,
     }
@@ -1000,22 +994,34 @@ pub(in crate::runtime) fn emit_owner_end_cancels(
     orchestrator_items: &mut Vec<WorkItem>,
     owned_activity_cancels: &mut Vec<OwnedActivityCancel>,
 ) {
-    for c in &plan.cancels {
-        match c.kind {
+    for (handle_id, kind) in &plan.cancels {
+        match kind {
             PublicHandleKind::SubOrchestration => {
                 let reason = explicit_reasons
-                    .and_then(|m| m.get(c.handle.as_str()).copied())
+                    .and_then(|m| m.get(handle_id.as_str()).copied())
                     .unwrap_or(default_reason)
                     .to_string();
-                orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(&c.handle, reason));
+                orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
             }
-            PublicHandleKind::Activity => {
-                if let Some(schedule_id) = c.schedule_id
-                    && let Some(cancel) = build_owned_activity_cancel(owner, &c.handle, schedule_id, None)
-                {
-                    owned_activity_cancels.push(cancel);
+            PublicHandleKind::Activity => match plan.cancel_schedule_ids.get(handle_id).copied() {
+                Some(schedule_id) => {
+                    if let Some(cancel) = build_owned_activity_cancel(owner, handle_id, schedule_id, None) {
+                        owned_activity_cancels.push(cancel);
+                    }
                 }
-            }
+                None => {
+                    tracing::warn!(
+                        target: "duroxide::runtime",
+                        instance = %owner,
+                        handle = %handle_id,
+                        "Owner-end activity handle record is missing schedule_id; cannot cancel work row"
+                    );
+                    debug_assert!(
+                        false,
+                        "owned activity handle record {handle_id} missing schedule_id at owner end"
+                    );
+                }
+            },
         }
     }
 }
@@ -1264,6 +1270,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: Some(carried.clone()),
+                owned_activities_unsupported: None,
             },
         );
         assert_eq!(
@@ -1278,14 +1285,7 @@ mod tests {
 
         let plan = plan_owner_end(&pre, &final_table, &settled_delta);
         // Only h1 was pre-turn Running and not settled in delta (h2 was CancelRequested, h3/h4 Settled).
-        assert_eq!(
-            plan.cancels,
-            vec![OwnerEndCancel {
-                handle: h1.clone(),
-                kind: PublicHandleKind::SubOrchestration,
-                schedule_id: None,
-            }]
-        );
+        assert_eq!(plan.cancels, vec![(h1.clone(), PublicHandleKind::SubOrchestration)]);
         assert_eq!(plan.total_cancels(), 1);
         assert_eq!(plan.total_untaken(), 2);
 

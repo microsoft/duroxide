@@ -388,6 +388,9 @@ pub(crate) enum OrchestrationProcessingError {
     /// This typically occurs during rolling deployments when old instances
     /// are processing work before the new handler is registered.
     UnregisteredOrchestration,
+    /// The execution requires a provider capability (such as owned activity cancellation)
+    /// that the current provider no longer reports (rule H42).
+    UnsupportedCapability,
 }
 
 /// Calculate the renewal interval based on lock timeout and buffer settings.
@@ -999,6 +1002,20 @@ impl Runtime {
                         .await;
                     return;
                 }
+                Err(OrchestrationProcessingError::UnsupportedCapability) => {
+                    tracing::warn!(
+                        target: "duroxide::runtime",
+                        instance = %instance,
+                        execution_id = execution_id_to_use,
+                        attempt_count = attempt_count,
+                        "Execution requires owned activity support, which the provider does not report; abandoning"
+                    );
+                    let _ = self
+                        .history_store
+                        .abandon_orchestration_item(lock_token, Some(Duration::from_secs(1)), false)
+                        .await;
+                    return;
+                }
             }
         } else {
             // Empty effective batch
@@ -1513,6 +1530,15 @@ impl Runtime {
                 _ => (None, None, None),
             };
 
+            // Rule H42 (03-runtime-design.md §10.1): record owned-activity capability at the
+            // start of each 0.4.0+ execution. Only written as `Some(true)` when the provider
+            // lacks owned-activity support so capable providers stay byte-identical (rule H34).
+            // TLA+: docs/formal/activity-handles/ActivityDetach.tla StartIncapable
+            let owned_activities_unsupported = (crate::providers::current_build_version()
+                >= crate::runtime::replay_engine::DURABLE_HANDLES_SINCE
+                && !self.history_store.supports_owned_activities())
+            .then_some(true);
+
             history_mgr.append(Event::with_event_id(
                 1, // First event always has event_id=1
                 instance,
@@ -1528,8 +1554,18 @@ impl Runtime {
                     carry_forward_events,
                     initial_custom_status,
                     carried_handles,
+                    owned_activities_unsupported,
                 },
             ));
+        }
+
+        // Re-check owned-activity capability right before executing in case capability changed
+        // between fetch and handler execution (rule H42): refuse and abandon instead of failing.
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla ProviderDowngrade
+        if !self.history_store.supports_owned_activities()
+            && crate::runtime::handles::history_requires_owned_activities(&history_mgr.full_history())
+        {
+            return Err(OrchestrationProcessingError::UnsupportedCapability);
         }
 
         // Run the atomic execution to get all changes, passing the resolved handler and version
@@ -1555,6 +1591,25 @@ impl Runtime {
                 invocation.attachment(),
             )
             .await;
+
+        // Rule H42 (03-runtime-design.md §10.1): if the execution started on a capable provider
+        // (field absent) and the live provider later lost owned-activity capability, refuse any
+        // turn that would start owned activity work, apply an owned activity reply, or issue an
+        // owned activity cancel. Abandon the turn; never silently fall back to ordinary cancellation.
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla ProviderDowngrade
+        let turn_uses_owned_activities = !exec_owned_activity_cancels.is_empty()
+            || exec_worker_items
+                .iter()
+                .any(|w| matches!(w, WorkItem::ActivityExecute { owned: Some(_), .. }))
+            || history_mgr.delta().iter().any(|e| match &e.kind {
+                EventKind::ActivityScheduled { handle: Some(_), .. } => true,
+                EventKind::HandleSettled { handle, .. } => crate::runtime::handles::parse_handle_id(handle)
+                    .is_some_and(|p| p.kind == crate::runtime::handles::HandleKind::Activity),
+                _ => false,
+            });
+        if !self.history_store.supports_owned_activities() && turn_uses_owned_activities {
+            return Err(OrchestrationProcessingError::UnsupportedCapability);
+        }
 
         // Combine all changes (history already in history_mgr via mutation)
         worker_items.extend(exec_worker_items);
@@ -1853,6 +1908,11 @@ impl Runtime {
                 parent_link = Some((pi.clone(), parent_execution_id, pid));
             }
 
+            let owned_activities_unsupported = (crate::providers::current_build_version()
+                >= crate::runtime::replay_engine::DURABLE_HANDLES_SINCE
+                && !self.history_store.supports_owned_activities())
+            .then_some(true);
+
             let started_event = Event::with_event_id(
                 crate::INITIAL_EVENT_ID,
                 &item.instance,
@@ -1868,6 +1928,7 @@ impl Runtime {
                     carry_forward_events,
                     initial_custom_status: None,
                     carried_handles,
+                    owned_activities_unsupported,
                 },
             );
             // Task 9 note (05-plan.md §5): pass the version pin whenever a poisoned first turn

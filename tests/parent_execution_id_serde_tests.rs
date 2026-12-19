@@ -72,6 +72,7 @@ fn started(parent_execution_id: Option<u64>) -> EventKind {
         carry_forward_events: None,
         initial_custom_status: None,
         carried_handles: None,
+        owned_activities_unsupported: None,
     }
 }
 

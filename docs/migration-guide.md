@@ -22,8 +22,9 @@ changed enum variants literally or matches `EventKind` exhaustively:
   Existing struct literals must add `handle: None`.
 - **`EventKind::ActivityScheduled`** gains `handle: Option<String>`.
   Existing struct literals must add `handle: None`.
-- **`EventKind::OrchestrationStarted`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
-  Existing struct literals must add `carried_handles: None`.
+- **`EventKind::OrchestrationStarted`** gains `carried_handles: Option<Vec<CarriedHandle>>`
+  and `owned_activities_unsupported: Option<bool>`.
+  Existing struct literals must add `carried_handles: None` and `owned_activities_unsupported: None`.
 - **`WorkItem::ContinueAsNew`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
   Existing struct literals must add `carried_handles: None`.
 - **`WorkItem::ActivityExecute`** gains `owned: Option<OwnedActivityMetadata>`.
@@ -34,13 +35,14 @@ changed enum variants literally or matches `EventKind` exhaustively:
   - `EventKind::HandleSettled { handle: String, outcome: HandleOutcome }`
   - `EventKind::HandleCancelRequested { handle: String, reason: String }`
   - `EventKind::HandleReleased { handle: String, reason: HandleReleaseReason }`
-- New public types exported at the crate root and `duroxide::providers`:
+- New public types and methods exported at the crate root, `duroxide::providers`, and `duroxide::runtime::replay_engine`:
   - `DurableHandleAnyWait` (`Future<Output = Result<(usize, DurableHandleClaim), DurableHandleError>>`)
   - `DurableHandleError::Empty` (`#[non_exhaustive]`)
   - `CarriedHandle` (with `schedule_id: Option<u64>`, omitted when `None`)
   - `HandleKind` (`#[non_exhaustive]`, variants `SubOrchestration` and `Activity`)
   - `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`)
-  - `OwnedActivityMetadata` and `OwnedActivityCancel`
+  - `OwnedActivityMetadata` and `OwnedActivityCancel` (exported from `duroxide::providers` and re-exported at crate root `duroxide`)
+  - `ReplayEngine::unmatched_activity_replies(&self) -> u64`
 - Additive `Provider` trait methods with defaults (external providers compile unchanged):
   - `Provider::supports_owned_activities(&self) -> bool` (defaults to `false`)
   - `Provider::ack_orchestration_item_with_owned_cancels(...)` (defaults to calling `ack_orchestration_item` when `owned_activity_cancels` is empty, returning a permanent error otherwise)
@@ -50,10 +52,18 @@ changed enum variants literally or matches `EventKind` exhaustively:
 - Serialized JSON for `EventKind::SubOrchestrationScheduled`, `EventKind::ActivityScheduled`,
   `WorkItem::ActivityCompleted`, and `WorkItem::ActivityFailed` omits `"handle"` when `None`;
   `WorkItem::ActivityExecute` omits `"owned"` when `None`; `EventKind::OrchestrationStarted` and
-  `WorkItem::ContinueAsNew` omit `"carried_handles"` when `None`; and `CarriedHandle` omits
-  `"schedule_id"` when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`),
-  staying byte-identical for orchestrations that never detach a handle.
-- Pre-`0.4.0` JSON without `"handle"`, `"owned"`, `"carried_handles"`, or `"schedule_id"` decodes cleanly to `None`.
+  `WorkItem::ContinueAsNew` omit `"carried_handles"` when `None`; `EventKind::OrchestrationStarted`
+  omits `"owned_activities_unsupported"` when `None`; and `CarriedHandle` omits `"schedule_id"`
+  when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), staying byte-identical
+  on capable providers for orchestrations that never detach a handle.
+- **`H34` exception on incapable `0.4.0+` providers:** When a `0.4.0+` execution starts on a
+  provider reporting `supports_owned_activities() == false`, its `OrchestrationStarted` event
+  records `"owned_activities_unsupported": true` so replay never infers support after a
+  mid-execution provider upgrade (`H42`). Older readers ignore the unknown field, and the `0.4.0`
+  version pin keeps older workers away from those executions. Each new execution (including a
+  `continue_as_new` successor) records its own capability at start.
+- Pre-`0.4.0` JSON without `"handle"`, `"owned"`, `"carried_handles"`, `"owned_activities_unsupported"`,
+  or `"schedule_id"` decodes cleanly to `None`.
 - Orchestrations that never call `detach_handle()` write no new events or fields.
 - In `>= 0.4.0` executions, explicit sub-orchestration instance IDs matching the reserved handle
   form (`{owner}::sub::h{16 lowercase hex}_{execution}_{position}`) are rejected immediately;
@@ -99,8 +109,11 @@ unmarked replies, and older orchestration workers can misread marked activity re
 instance reuse. Follow this rollout order before calling `detach_handle()` on any activity:
 
 - **Execution and provider capability:** Owned activity detaches require both a `>= 0.4.0`
-  execution and a provider where `Provider::supports_owned_activities()` returns `true`. Otherwise
-  `detach_handle()` returns `Err(DurableHandleError::Unsupported)` before marking or starting work.
+  execution and recorded support (`OrchestrationStarted.owned_activities_unsupported` absent).
+  When a `0.4.0+` execution starts on a provider reporting `supports_owned_activities() == false`,
+  `OrchestrationStarted` records `owned_activities_unsupported: Some(true)` and replay reads only
+  that recorded pin (never the live provider), returning `Err(DurableHandleError::Unsupported)`
+  before marking or starting work even if the provider upgrades mid-execution.
 - **Storage first:** Install any provider conditional-cancellation procedure migration (for
   PostgreSQL providers in step 4) and verify startup support. Never silently substitute ordinary
   cancellation.
@@ -109,9 +122,9 @@ instance reuse. Follow this rollout order before calling `detach_handle()` on an
   application calls that detach activities.
 - **Provider downgrade / rollback:** Stop new activity detaches and drain all owned activity work
   rows, carried activity records, and marked activity replies before allowing an older worker or
-  incapable provider back. A runtime whose provider reports `supports_owned_activities() == false`
-  refuses to run any execution carrying owned-activity history, carried activity records, or marked
-  activity replies.
+  incapable provider back. A runtime whose live provider reports `supports_owned_activities() == false`
+  refuses and abandons any turn that carries owned-activity history, carried activity records,
+  marked activity replies, or would start or cancel owned activity work.
 
 ## Race cancellation semantics (reserved 0.1.31)
 

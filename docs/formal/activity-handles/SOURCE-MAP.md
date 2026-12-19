@@ -7,6 +7,9 @@ Every mapped guard carries a matching `// TLA+: docs/formal/activity-handles/<Mo
 
 | TLA+ Action / Operator | File and lines | Symbol / Guard |
 |---|---|---|
+| `StartIncapable` | `src/runtime/dispatchers/orchestration.rs:1536-1556, 1895-1915` | Records `owned_activities_unsupported: Some(true)` on `OrchestrationStarted` when a `0.4.0+` execution starts on an incapable provider (`H42`) |
+| `DetachIncapableFallback`, `ReplayAfterUpgrade` | `src/runtime/replay_engine.rs:844-856` | `ReplayEngine::execute_orchestration_scoped` reads `owned_activities_unsupported` strictly from `OrchestrationStarted`, never the live provider (`H42`) |
+| `ProviderDowngrade` | `src/runtime/dispatchers/orchestration.rs:584-598, 1564-1615` | Dispatcher refuses and abandons fetched items or turns requiring owned-activity support when live provider reports `supports_owned_activities() == false` (`H42`) |
 | `Schedule` | `src/lib.rs:4400-4435` | `OrchestrationContext::schedule_activity_internal` emits pending `Action::CallActivity` |
 | `DetachHandle`, `LateDetach` | `src/lib.rs:653-795` | `DurableFuture::detach_handle` (`ScheduleKind::Activity` eligibility, `owned_activities_enabled`, pending rewrite to `EmittedCommand::OwnedActivity`, late refusal keeping drop rule) |
 | `DrainOrdinary` | `src/lib.rs:2408-2411` | `CtxInner::drain_emitted_commands` drains pending starts after each poll |

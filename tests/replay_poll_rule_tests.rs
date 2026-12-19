@@ -789,6 +789,7 @@ fn stamped_start(version: &str, name: &str, initial_custom_status: Option<String
             carry_forward_events: None,
             initial_custom_status,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     ev.duroxide_version = version.to_string();

@@ -1401,6 +1401,7 @@ async fn cancel_after_unseen_reply_keeps_result() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     started.duroxide_version = "0.4.0".into();

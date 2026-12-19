@@ -29,7 +29,14 @@ Init == x = [phase |-> "new", kind |-> Nil, state |-> Nil, epoch |-> 1,
              taken |-> Nil, handoff |-> FALSE, carried |-> <<>>,
              late |-> FALSE, crash |-> FALSE, rejected |-> FALSE,
              badAck |-> FALSE, wrong |-> FALSE, replied |-> 0,
-             cancelled |-> FALSE, dropped |-> FALSE, retriedPruned |-> FALSE]
+             cancelled |-> FALSE, dropped |-> FALSE, retriedPruned |-> FALSE,
+             capPinned |-> "capable", provCap |-> "capable",
+             fallbackUsed |-> FALSE, capDiverged |-> FALSE, downgraded |-> FALSE]
+
+(* Rule H42: execution starts on an incapable provider and records owned_activities_unsupported. *)
+StartIncapable ==
+    /\ x.phase = "new" /\ x.capPinned = "capable" /\ ~x.crash
+    /\ x' = [x EXCEPT !.capPinned = "incapable", !.provCap = "incapable"]
 
 Schedule ==
     /\ x.phase = "new"
@@ -37,8 +44,26 @@ Schedule ==
 
 (* The normal drop guard is replaced while the action is still pending. *)
 DetachHandle ==
-    /\ x.phase = "scheduled"
+    /\ x.phase = "scheduled" /\ x.capPinned = "capable"
     /\ x' = [x EXCEPT !.phase = "marked", !.kind = "owned"]
+(* Rule H42: detach on an execution pinned incapable returns Unsupported; caller falls back to ordinary work. *)
+DetachIncapableFallback ==
+    /\ x.phase = "scheduled" /\ x.capPinned = "incapable"
+    /\ x' = [x EXCEPT !.phase = "fallback", !.kind = "ordinary", !.fallbackUsed = TRUE]
+ProviderUpgrade ==
+    /\ x.provCap = "incapable"
+    /\ x' = [x EXCEPT !.provCap = "capable"]
+(* Rule H42: replay after a mid-execution provider upgrade reads capPinned, never live provCap. *)
+ReplayAfterUpgrade ==
+    /\ x.phase = "fallback" /\ x.provCap = "capable" /\ ~x.capDiverged
+    /\ LET effectiveCap == IF Fault = "liveCap" THEN x.provCap ELSE x.capPinned
+       IN x' = [x EXCEPT !.phase = "done",
+                         !.capDiverged = (effectiveCap = "capable")]
+(* Rule H42: provider loses capability on an execution pinned capable; owned-activity turns refuse until restored. *)
+ProviderDowngrade ==
+    /\ x.capPinned = "capable" /\ x.provCap = "capable" /\ ~x.downgraded
+    /\ x.phase \in {"marked", "live"}
+    /\ x' = [x EXCEPT !.provCap = "incapable", !.downgraded = TRUE]
 DrainOrdinary ==
     /\ x.phase = "scheduled"
     /\ x' = [x EXCEPT !.phase = "drained", !.kind = "ordinary"]
@@ -56,7 +81,7 @@ EndBeforeCommit ==
 (* Start is in the same transaction as the owner's history. Same-commit
    cancel inserts then deletes the row, without making it visible. *)
 CommitStart ==
-    /\ x.phase = "marked"
+    /\ x.phase = "marked" /\ x.provCap = "capable"
     /\ \E move \in BOOLEAN, op \in {"keep", "cancel", "release"} :
         LET pending == op = "keep"
             stop == op = "cancel"
@@ -88,7 +113,7 @@ Finish ==
          x' = [x EXCEPT !.row = FALSE, !.lease = 0, !.q = outcome,
                    !.replied = @ + 1, !.first = outcome]
 
-OwnerTurn == x.phase = "live" /\ ~x.handoff
+OwnerTurn == x.phase = "live" /\ ~x.handoff /\ x.provCap = "capable"
 CancelHandle ==
     /\ OwnerTurn /\ x.state = "pending"
     /\ LET hit == x.row /\ (x.epoch = 1 \/ x.carried = Key)
@@ -138,15 +163,17 @@ Discard ==
     /\ OwnerTurn /\ ~Live /\ x.q # Nil
     /\ x' = [x EXCEPT !.q = Nil]
 
-Next == Schedule \/ DetachHandle \/ DrainOrdinary \/ LateDetach
+Next == StartIncapable \/ Schedule \/ DetachHandle \/ DetachIncapableFallback
+        \/ ProviderUpgrade \/ ReplayAfterUpgrade \/ ProviderDowngrade
+        \/ DrainOrdinary \/ LateDetach
         \/ CrashBeforeCommit \/ EndBeforeCommit \/ CommitStart
         \/ Fetch \/ LoseLease \/ StaleAck \/ Finish \/ CancelHandle
         \/ Roll \/ Resume \/ Prune \/ Deliver \/ ReceiveOther
         \/ DropWait \/ Take \/ GiveUp \/ Discard
 Spec == Init /\ [][Next]_x
-Fair == Spec /\ WF_x(Fetch) /\ WF_x(Finish) /\ WF_x(Resume) /\ WF_x(Deliver)
+Fair == Spec /\ WF_x(Fetch) /\ WF_x(Finish) /\ WF_x(Resume) /\ WF_x(Deliver) /\ WF_x(ProviderUpgrade)
 Progress == Waiting ~> (~Waiting)
-TypeOK == /\ x.phase \in {"new","scheduled","marked","drained","live","done"}
+TypeOK == /\ x.phase \in {"new","scheduled","marked","fallback","drained","live","done"}
           /\ x.kind \in {Nil,"ordinary","owned"}
           /\ x.state \in {Nil,"pending","cancel","settled","released","taken","ended"}
           /\ x.epoch \in 1..3 /\ x.attempts \in 0..2 /\ x.lease \in 0..2
@@ -155,8 +182,10 @@ TypeOK == /\ x.phase \in {"new","scheduled","marked","drained","live","done"}
           /\ x.q \in Results \cup {Nil} /\ x.first \in Results \cup {Nil}
           /\ x.taken \in Results \cup {Nil} /\ x.accepted \in Results \cup {Nil}
           /\ x.carried \in {<<>>, Key}
+          /\ x.capPinned \in {"capable","incapable"} /\ x.provCap \in {"capable","incapable"}
           /\ {x.pruned,x.stale,x.handoff,x.late,x.crash,x.rejected,x.badAck,
-               x.wrong,x.cancelled,x.dropped,x.row,x.retriedPruned} \subseteq BOOLEAN
+               x.wrong,x.cancelled,x.dropped,x.row,x.retriedPruned,
+               x.fallbackUsed,x.capDiverged,x.downgraded} \subseteq BOOLEAN
 OnlyPending == x.late => x.kind = "ordinary" /\ x.starts = 0
 OneSchedule == IF x.phase = "live" THEN x.starts = 1 ELSE x.starts = 0
 ContextIntact == x.attempts > 0 => x.captured = Origin
@@ -168,10 +197,13 @@ WinnerKept == /\ x.replied <= 1 /\ (x.q # Nil => x.q = x.first)
 NoStaleWrite == ~x.badAck
 NoCrossRun == ~x.wrong
 NoLeak == ~Live => ~x.row
+CapPinStable == ~x.capDiverged
 CanaryPrune == ~(x.retriedPruned /\ x.epoch = 3 /\ x.rejected
                 /\ x.dropped /\ x.taken = "ok" /\ x.crash)
 CanaryWorker == ~(x.cancelled /\ x.first = "ok" /\ x.taken = "ok")
 CanaryCancel == ~(x.attempts > 0 /\ x.taken = "cancelled" /\ x.pruned)
 CanarySameTurn == ~(x.handoff /\ x.epoch = 2 /\ x.attempts = 0 /\ x.q = "cancelled")
 CanaryLate == ~x.late
+CanaryCapPin == ~(x.capPinned = "incapable" /\ x.provCap = "capable"
+                  /\ x.fallbackUsed /\ x.phase = "done" /\ ~x.capDiverged)
 =============================================================================

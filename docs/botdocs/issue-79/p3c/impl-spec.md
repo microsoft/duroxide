@@ -30,6 +30,7 @@ Each task starts with failing tests from `test-spec.md` before changing product 
 | `src/lib.rs` | `HandleKind` | Add `Activity` variant (`as_str()` returns `"activity"`). |
 | `src/lib.rs` | `CarriedHandle` | Add `#[serde(skip_serializing_if = "Option::is_none")] #[serde(default)] pub schedule_id: Option<u64>`. |
 | `src/lib.rs` | `EventKind::ActivityScheduled` | Add `#[serde(skip_serializing_if = "Option::is_none")] #[serde(default)] handle: Option<String>`. |
+| `src/lib.rs` | `EventKind::OrchestrationStarted` | Add `#[serde(skip_serializing_if = "Option::is_none")] #[serde(default)] owned_activities_unsupported: Option<bool>` (written only as `Some(true)` on incapable `0.4.0+` providers). |
 | `src/lib.rs` | `EmittedCommand` | Add `OwnedActivity { action: Action, handle: String }`. |
 | `src/providers/mod.rs` | `OwnedActivityMetadata` | New struct with `handle`, `orchestration_name`, and `orchestration_version`. |
 | `src/providers/mod.rs` | `OwnedActivityCancel` | New struct with `instance`, `execution_id`, `activity_id`, `handle`, and `cancel_reply: Option<WorkItem>`. |
@@ -104,11 +105,11 @@ Each task starts with failing tests from `test-spec.md` before changing product 
 
 ### 4.2 Replay engine (`src/runtime/replay_engine.rs`)
 
-1. Add `owned_activities_supported: bool` (default `true` for direct engine tests, wired from `history_store.supports_owned_activities()` by `Runtime`).
+1. In `src/runtime/replay_engine.rs`, read `owned_activities_unsupported` from `working_history[0]` (`OrchestrationStarted`) instead of querying the live provider (`handles_enabled && owned_activities_unsupported != Some(true)`).
 2. Add `owned_activity_handles: HashMap<u64, String>` and `PendingHandleCancel { handle, reason, retain_reply }`.
 3. In `prep_completions`, match `WorkItem::ActivityCompleted { handle: Some(h), .. }` and `WorkItem::ActivityFailed { handle: Some(h), .. }` **before** execution-id, duplicate, and ordinary schedule checks. Never fall through to ordinary handling on mismatch.
 4. In `prep_completions` ordinary branch, drop unmarked `ActivityCompleted` / `ActivityFailed` targeting an owned `ActivityScheduled { handle: Some(_), .. }` with a warning.
-5. In `execute_orchestration_scoped`, if `!self.owned_activities_supported && history_requires_owned_activities(&working_history)`, return `TurnResult::Failed` (infrastructure capability error). Pass `handles_enabled && self.owned_activities_supported` to `ctx.set_owned_activities_enabled(...)`.
+5. In `reconcile_early_return`, include `EventKind::ActivityScheduled { handle: Some(_), .. }` in `has_handle_command` and in the strict mismatch check (`H29`).
 6. Match `EventKind::ActivityScheduled { handle: Some(h), .. }` against `EmittedCommand::OwnedActivity` (comparing `name`, `input`, `session_id`, `tag`, and `handle`) without inserting into `open_schedules`; call `ctx.set_handle_schedule_id(h, event.event_id())`.
 7. Require `handle: None` in `action_matches_event_kind` for ordinary `ActivityScheduled`, and preserve pre-`0.4.0` formatting in `format_event_kind_for_mismatch` when `handle: None`.
 8. In `convert_emitted_actions`, handle `EmittedCommand::OwnedActivity`, bind `schedule_id`, emit `EventKind::ActivityScheduled { handle: Some(h), .. }`, record `owned_activity_handles`, and push `Action::CallActivity`.
@@ -121,7 +122,7 @@ Each task starts with failing tests from `test-spec.md` before changing product 
 | `src/runtime/execution.rs` | `get_outstanding_schedule_ids` matches `EventKind::ActivityScheduled { handle: None, .. }` only. |
 | `src/runtime/execution.rs` | `TurnResult::Continue` and non-cap-exceeded `TurnResult::ContinueAsNew` emit `WorkItem::ActivityExecute { owned: Some(...) }` for newly detached activities. |
 | `src/runtime/execution.rs` | Build `owned_activity_cancels: Vec<OwnedActivityCancel>` from `turn.handle_cancels()` (suppressing `cancel_reply` if the same turn also released the handle) and from `plan_owner_end` on `Completed`, `Failed`, cap-exceeded `ContinueAsNew`, and `Cancelled`. |
-| `src/runtime/dispatchers/orchestration.rs` | Refuse fetched items with owned-activity history, carry, or marked replies when `!rt.history_store.supports_owned_activities()` (abandon with 1s delay, matching version-filter pattern). |
+| `src/runtime/dispatchers/orchestration.rs` | Record `owned_activities_unsupported: Some(true)` on `OrchestrationStarted` when starting a `0.4.0+` execution on an incapable provider (including `continue_as_new` successors and poisoned first turns). Refuse and abandon fetched items or turns requiring owned-activity support when the live provider reports `supports_owned_activities() == false`. |
 | `src/runtime/dispatchers/orchestration.rs` | Wire `owned_activity_cancels` through `process_orchestration_item`, `fail_orchestration_for_limit`, fallback commit, `fail_orchestration_as_poison`, and `ack_orchestration_with_changes`. |
 | `src/runtime/mod.rs` | In `record_post_ack_handle_telemetry`, count `ActivityScheduled { handle: Some(_), .. }` under `"activity"` and report per-kind unmatched replies. |
 

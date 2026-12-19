@@ -45,6 +45,7 @@ pub fn started_event(event_id: u64) -> Event {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     // This is the reviewed immediate-policy boundary, independent of the

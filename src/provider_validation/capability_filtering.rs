@@ -47,6 +47,7 @@ fn orchestration_started_event(instance: &str, duroxide_version: &str) -> Event 
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     event.duroxide_version = duroxide_version.to_string();

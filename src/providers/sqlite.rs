@@ -3568,6 +3568,7 @@ mod tests {
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],
@@ -3660,6 +3661,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -3732,6 +3734,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -4378,6 +4381,7 @@ mod tests {
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],

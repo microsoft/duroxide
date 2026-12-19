@@ -44,6 +44,7 @@ pub async fn orchestration_ignore_attempt_preserves_hidden_start(factory: &dyn P
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     provider
@@ -152,6 +153,7 @@ pub async fn orchestration_delayed_abandon_preserves_unlocked_rows(factory: &dyn
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     provider

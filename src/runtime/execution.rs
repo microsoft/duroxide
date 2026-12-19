@@ -50,6 +50,17 @@ fn dispatch_explicit_handle_cancels(
                     continue;
                 }
                 let Some(schedule_id) = rec.schedule_id else {
+                    tracing::warn!(
+                        target: "duroxide::runtime",
+                        instance = %owner,
+                        handle = %cancel.handle,
+                        "Explicit activity handle cancel is missing schedule_id; cannot cancel work row"
+                    );
+                    debug_assert!(
+                        false,
+                        "owned activity handle record {} missing schedule_id during explicit cancel",
+                        cancel.handle
+                    );
                     continue;
                 };
                 // Suppress cancellation reply if the handle was released in the same turn.
@@ -190,8 +201,7 @@ impl Runtime {
         let persisted_len = history_mgr.original_len();
         let mut turn = ReplayEngine::new(instance.to_string(), execution_id, current_execution_history)
             .with_persisted_history_len(persisted_len)
-            .with_kv_snapshot(kv_snapshot)
-            .with_owned_activities_supported(self.history_store.supports_owned_activities());
+            .with_kv_snapshot(kv_snapshot);
 
         // Prep completions from incoming messages
         if !messages.is_empty() {
