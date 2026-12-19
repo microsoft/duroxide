@@ -284,6 +284,7 @@ async fn test_ack_orchestration_item_atomic() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ),
         Event::with_event_id(
@@ -543,6 +544,7 @@ async fn test_in_memory_provider_atomic_operations() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     )];
 

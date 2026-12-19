@@ -46,3 +46,20 @@ pub const MAX_KV_KEYS: usize = 150;
 ///
 /// Enforced in `validate_limits()` by scanning `KeyValueSet` events in the history delta.
 pub const MAX_KV_VALUE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of durable handle records carried across a `continue_as_new()` boundary (rule H20).
+///
+/// Carrying more than this many records fails the owner before the rollover is published.
+pub const MAX_CARRIED_HANDLES: usize = 256;
+
+/// Maximum UTF-8 JSON byte size of the carried handle list across a `continue_as_new()` boundary
+/// (1 MiB, rule H20).
+///
+/// Carrying a larger encoded list fails the owner before the rollover is published.
+pub const MAX_CARRIED_HANDLES_BYTES: usize = 1024 * 1024;
+
+/// Default warning threshold for carried handle record count (half of [`MAX_CARRIED_HANDLES`], rule H36).
+pub const DEFAULT_HANDLE_CARRY_WARN_RECORDS: usize = MAX_CARRIED_HANDLES / 2;
+
+/// Default warning threshold for carried handle encoded byte size (half of [`MAX_CARRIED_HANDLES_BYTES`], rule H36).
+pub const DEFAULT_HANDLE_CARRY_WARN_BYTES: usize = MAX_CARRIED_HANDLES_BYTES / 2;

@@ -176,6 +176,7 @@ async fn in_flight_instance_keeps_pre_upgrade_child_id_on_replay() {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -187,6 +188,7 @@ async fn in_flight_instance_keeps_pre_upgrade_child_id_on_replay() {
                     name: "Child".to_string(),
                     instance: recorded_child_suffix.to_string(),
                     input: "x".to_string(),
+                    handle: None,
                 },
             ),
         ],
@@ -721,6 +723,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -773,6 +776,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -784,6 +788,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
                     name: "Child".to_string(),
                     instance: child_id.to_string(),
                     input: "x".to_string(),
+                    handle: None,
                 },
             ),
         ],

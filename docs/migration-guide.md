@@ -2,6 +2,76 @@
 
 This guide helps you migrate between Duroxide versions and handle orchestration versioning.
 
+## Durable handles (`0.4.0`)
+
+Version `0.4.0` adds durable handles for sub-orchestrations (`DurableHandle`, `DurableHandleWait`,
+`DurableHandleClaim`, `DurableHandleError`, `NotDetachable`, `HandleOutcome`, and
+`HandleReleaseReason`). Handle calls are gated to executions whose `OrchestrationStarted`
+event carries `duroxide_version >= 0.4.0`; older executions return
+`Err(DurableHandleError::Unsupported)` and write no handle events.
+
+### Source break on `EventKind` and `WorkItem`
+
+`0.4.0` is a breaking minor release under Cargo's `0.x` rules for code that constructs
+changed enum variants literally or matches `EventKind` exhaustively:
+
+- **`EventKind::SubOrchestrationScheduled`** gains `handle: Option<String>`.
+  Existing struct literals must add `handle: None`.
+- **`EventKind::OrchestrationStarted`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
+  Existing struct literals must add `carried_handles: None`.
+- **`WorkItem::ContinueAsNew`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
+  Existing struct literals must add `carried_handles: None`.
+- **`EventKind`** gains three new variants:
+  - `EventKind::HandleSettled { handle: String, outcome: HandleOutcome }`
+  - `EventKind::HandleCancelRequested { handle: String, reason: String }`
+  - `EventKind::HandleReleased { handle: String, reason: HandleReleaseReason }`
+- New public types exported at the crate root: `CarriedHandle`, `HandleKind` (`#[non_exhaustive]`,
+  variant `SubOrchestration`), and `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`).
+
+### Wire and storage compatibility
+
+- Serialized JSON for `EventKind::SubOrchestrationScheduled` omits `"handle"` when `None`, and
+  `EventKind::OrchestrationStarted` and `WorkItem::ContinueAsNew` omit `"carried_handles"` when
+  `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), staying byte-identical
+  for orchestrations that never detach a handle.
+- Pre-`0.4.0` JSON without `"handle"` or `"carried_handles"` decodes cleanly to `None`.
+- Orchestrations that never call `detach_handle()` write no new events or fields.
+- In `>= 0.4.0` executions, explicit sub-orchestration instance IDs matching the reserved handle
+  form (`{owner}::sub::h{16 lowercase hex}_{execution}_{position}`) are rejected immediately;
+  pre-`0.4.0` executions keep their existing rule.
+
+### Rolling upgrades and mixed fleets (`0.4.0`)
+
+An owned sub-orchestration child can run on any worker that has its orchestration registered,
+including an older worker. Upgrade every worker to a core containing the three prerequisite fixes
+(missing-instance queue handling, size-limit parent failure reply, and fallback-commit parent
+failure reply) before deploying orchestration code that calls `detach_handle()`:
+
+| Fleet | Rollout order |
+|---|---|
+| Rust workers | Deploy the `0.3.x` fix release to every worker first, then roll out `0.4.0`. |
+| Node.js or Python workers | Roll out the new binding release (which bundles the fixed core) to every worker first, then deploy orchestration code calling `detachHandle` / `detach_handle`. |
+
+What to expect during a rolling upgrade for owned sub-orchestrations:
+
+- **Version filter protection:** Executions started on `0.4.0` are pinned to `0.4.0`. Older
+  workers skip them automatically because their default `supported_replay_versions` upper bound
+  is their own core version.
+- **Owned children on older fixed workers:** An owned child has no initial version pin and can
+  run on a `0.3.x` worker with the prerequisite fixes. Its completion or failure echoes
+  `(parent_execution_id, parent_id)` and settles the owner's handle record.
+- **Pre-upgrade executions:** An execution started before `0.4.0` returns
+  `Err(DurableHandleError::Unsupported)` on every handle call until it rolls over onto a `0.4.0`
+  worker.
+- **Unfixed older workers:** A worker without the prerequisite fixes can end an owned child on a
+  size-limit or save failure without sending a reply, leaving the handle running until cancelled or
+  released (`duroxide_handle_carried_oldest_age` surfaces stalled handles).
+- **Delete and recreate during upgrade:** If an owner instance is deleted and recreated on an
+  older worker while an old owned child finishes, the older worker drops the late reply because
+  `parent_execution_id` carries the 62-bit handle seed rather than execution `1`.
+- **Startup check:** Confirm every worker logs `Orchestration dispatcher capability filter configured`
+  at startup with the expected `supported_range` before enabling the first `detach_handle()` call.
+
 ## Race cancellation semantics (reserved 0.1.31)
 
 The queue, positional-signal, and continue-as-new fixes share one execution

@@ -400,6 +400,7 @@ async fn cleanup_before_parent_routing(stamped: bool, fail_driver: bool) -> bool
                     parent_execution_id,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
             if is_child {

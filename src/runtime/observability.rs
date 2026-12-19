@@ -156,6 +156,7 @@ pub struct MetricsProvider {
     orch_configuration_errors_atomic: AtomicU64,
     orch_poison_atomic: AtomicU64,
     orch_poison_failed_atomic: AtomicU64,
+    missing_instance_cancels_dropped_atomic: AtomicU64,
     activity_success_atomic: AtomicU64,
     activity_app_errors_atomic: AtomicU64,
     activity_infra_errors_atomic: AtomicU64,
@@ -197,6 +198,7 @@ impl MetricsProvider {
             orch_configuration_errors_atomic: AtomicU64::new(0),
             orch_poison_atomic: AtomicU64::new(0),
             orch_poison_failed_atomic: AtomicU64::new(0),
+            missing_instance_cancels_dropped_atomic: AtomicU64::new(0),
             activity_success_atomic: AtomicU64::new(0),
             activity_app_errors_atomic: AtomicU64::new(0),
             activity_infra_errors_atomic: AtomicU64::new(0),
@@ -508,6 +510,156 @@ impl MetricsProvider {
     pub fn record_orchestration_poison_failed(&self) {
         self.orch_poison_failed_atomic.fetch_add(1, Ordering::Relaxed);
         counter!("duroxide_orchestration_poison_failed_total").increment(1);
+    }
+
+    /// Record a `CancelInstance` dropped after exhausting retries for an instance with no history.
+    #[inline]
+    pub fn record_missing_instance_cancel_dropped(&self) {
+        self.missing_instance_cancels_dropped_atomic
+            .fetch_add(1, Ordering::Relaxed);
+        counter!("duroxide_missing_instance_cancels_dropped_total").increment(1);
+    }
+
+    // ========================================================================
+    // Durable handle metrics (03-runtime-design.md §15, rules H35-H37)
+    // ========================================================================
+
+    /// Record the four rollover carry histograms for a confirmed rollover carrying >= 1 records.
+    #[inline]
+    pub fn record_handle_carry(
+        &self,
+        orchestration_name: &str,
+        records: usize,
+        bytes: usize,
+        untaken: usize,
+        oldest_age: u64,
+    ) {
+        histogram!(
+            "duroxide_handle_carried_records",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .record(records as f64);
+        histogram!(
+            "duroxide_handle_carried_bytes",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .record(bytes as f64);
+        histogram!(
+            "duroxide_handle_carried_untaken",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .record(untaken as f64);
+        histogram!(
+            "duroxide_handle_carried_oldest_age",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .record(oldest_age as f64);
+    }
+
+    /// Record owned handles detached in a confirmed commit.
+    #[inline]
+    pub fn record_handle_detached(&self, orchestration_name: &str, kind: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_detached_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record owned handle outcomes settled in a confirmed commit.
+    #[inline]
+    pub fn record_handle_settled(&self, orchestration_name: &str, kind: &str, outcome: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_settled_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+                "outcome" => outcome.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record owned handles released (`read` or `explicit`) in a confirmed commit.
+    #[inline]
+    pub fn record_handle_released(&self, orchestration_name: &str, kind: &str, reason: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_released_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+                "reason" => reason.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record untaken settled handle results dropped when the owner ends (rule H37).
+    #[inline]
+    pub fn record_handle_untaken_dropped(&self, orchestration_name: &str, kind: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_untaken_dropped_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record cancellations sent to running owned operations when the owner ends (rule H37).
+    #[inline]
+    pub fn record_handle_owner_end_cancels(&self, orchestration_name: &str, kind: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_owner_end_cancels_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record unmatched handle replies dropped during `prep_completions` (rule H26).
+    #[inline]
+    pub fn record_handle_unmatched_replies(&self, orchestration_name: &str, kind: &str, count: u64) {
+        if count > 0 {
+            counter!(
+                "duroxide_handle_unmatched_replies_total",
+                "orchestration_name" => orchestration_name.to_string(),
+                "kind" => kind.to_string(),
+            )
+            .increment(count);
+        }
+    }
+
+    /// Record a rollover carry warning (above warning limits, rule H36).
+    #[inline]
+    pub fn record_handle_carry_warning(&self, orchestration_name: &str) {
+        counter!(
+            "duroxide_handle_carry_warnings_total",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .increment(1);
+    }
+
+    /// Record a rollover carry cap failure (above hard caps, rule H20).
+    #[inline]
+    pub fn record_handle_carry_cap_failure(&self, orchestration_name: &str) {
+        counter!(
+            "duroxide_handle_carry_cap_failures_total",
+            "orchestration_name" => orchestration_name.to_string(),
+        )
+        .increment(1);
+    }
+
+    /// Number of `CancelInstance` messages dropped for missing instances after exhausting retries.
+    #[inline]
+    pub fn missing_instance_cancels_dropped(&self) -> u64 {
+        self.missing_instance_cancels_dropped_atomic.load(Ordering::Relaxed)
     }
 
     #[inline]

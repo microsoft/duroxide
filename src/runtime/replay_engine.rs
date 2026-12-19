@@ -6,9 +6,11 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::clone_on_ref_ptr)]
 
-use crate::{Action, Event, EventKind, providers::WorkItem, runtime::OrchestrationHandler};
+use crate::{
+    Action, EmittedCommand, Event, EventKind, HandleOutcome, providers::WorkItem, runtime::OrchestrationHandler,
+};
 use crate::{CompletionResult, OrchestrationContext};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -16,10 +18,28 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tracing::{debug, warn};
 
+use super::handles::{
+    HANDLE_WIRE_BASE, HandleKind, HandleKindSpec, HandleTable, SettleDisposition, SubOrchestrationKind,
+};
 use super::task_safety::{UserOperation, dispose_user_payload};
 
 /// This version must not be released without the queue, positional and CAN cutover.
 pub(crate) const RACE_CANCELLATION_FIX_SINCE: semver::Version = semver::Version::new(0, 1, 31);
+
+/// This version must not be released without the replay poll-group cutover (rule H30).
+pub(crate) const REPLAY_POLL_GROUP_SINCE: semver::Version = semver::Version::new(0, 4, 0);
+
+/// This version must not be released without durable handle support (rule H31).
+pub(crate) const DURABLE_HANDLES_SINCE: semver::Version = semver::Version::new(0, 4, 0);
+
+/// Execution-pinned replay poll policy selected from `OrchestrationStarted.duroxide_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayPollPolicy {
+    /// Pre-0.4.0: poll right after each `QueueSubscribed` event, even inside a command group.
+    Legacy,
+    /// 0.4.0+ (rule H30): poll after each fully matched command group, never inside a group.
+    GroupBoundary,
+}
 
 /// Result of executing an orchestration turn
 #[derive(Debug)]
@@ -76,6 +96,20 @@ pub struct ReplayEngine {
     /// KV snapshot loaded from the provider at fetch time.
     /// Seeded into `ctx.inner.kv_state` and `ctx.inner.kv_metadata` before the orchestration turn executes.
     kv_snapshot: std::collections::HashMap<String, crate::providers::KvEntry>,
+
+    /// Scheduling event_id -> (handle_id, (parent_execution_id, parent_id)) for owned sub-orchestrations
+    /// detached in this turn.
+    owned_start_handles: HashMap<u64, (String, (u64, u64))>,
+
+    /// Explicit `(handle_id, reason)` cancellations emitted in this turn (`cancel_handle` / `release_handle`).
+    handle_cancels: Vec<(String, String)>,
+
+    /// Number of unmatched handle replies dropped during `prep_completions` (rule H26).
+    unmatched_handle_replies: u64,
+
+    /// Total number of commands converted during this turn (including handle commands),
+    /// used by `run_quiescence_loop` to detect whether the last poll emitted new work.
+    converted_commands_count: usize,
 }
 
 impl ReplayEngine {
@@ -96,6 +130,10 @@ impl ReplayEngine {
             abort_error: None,
             persisted_history_len: persisted_len,
             kv_snapshot: std::collections::HashMap::new(),
+            owned_start_handles: HashMap::new(),
+            handle_cancels: Vec::new(),
+            unmatched_handle_replies: 0,
+            converted_commands_count: 0,
         }
     }
 
@@ -123,6 +161,7 @@ impl ReplayEngine {
     ///
     /// The conversion from WorkItem to Event generates history_delta
     /// which is then processed by the execution path.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla Route, DispAt, SettleRec
     pub fn prep_completions(&mut self, messages: Vec<WorkItem>) {
         debug!(
             instance = %self.instance,
@@ -130,7 +169,91 @@ impl ReplayEngine {
             "converting messages to events"
         );
 
+        let mut routing_view = HandleTable::fold_history(self.baseline_history.iter().chain(self.history_delta.iter()));
+
         for msg in messages {
+            // Handle replies (parent_id >= 2^52) are tested BEFORE execution-id, duplicate,
+            // and ordinary schedule-kind checks (03-runtime-design.md §5, rules H25-H27).
+            match &msg {
+                WorkItem::SubOrchCompleted {
+                    parent_execution_id,
+                    parent_id,
+                    ..
+                }
+                | WorkItem::SubOrchFailed {
+                    parent_execution_id,
+                    parent_id,
+                    ..
+                } if *parent_id >= HANDLE_WIRE_BASE => {
+                    let parent_execution_id = *parent_execution_id;
+                    let parent_id = *parent_id;
+                    match SubOrchestrationKind.decode_reply_wire(&self.instance, parent_execution_id, parent_id) {
+                        None => {
+                            warn!(
+                                instance = %self.instance,
+                                parent_execution_id,
+                                parent_id,
+                                "dropping handle reply with out-of-range wire numbers"
+                            );
+                            self.unmatched_handle_replies += 1;
+                        }
+                        Some(handle_id) => {
+                            match routing_view.settle_disposition(&handle_id, HandleKind::SubOrchestration) {
+                                SettleDisposition::Settle => {
+                                    // Rule H11: owned child failures (including system errors) are data,
+                                    // never aborting the owner turn.
+                                    let outcome = match msg {
+                                        WorkItem::SubOrchCompleted { result, .. } => {
+                                            HandleOutcome::Completed { result }
+                                        }
+                                        WorkItem::SubOrchFailed { details, .. } => HandleOutcome::Failed { details },
+                                        _ => unreachable!(),
+                                    };
+                                    let event_id = self.next_event_id;
+                                    self.next_event_id += 1;
+                                    self.history_delta.push(Event::with_event_id(
+                                        event_id,
+                                        &self.instance,
+                                        self.execution_id,
+                                        None,
+                                        EventKind::HandleSettled {
+                                            handle: handle_id.clone(),
+                                            outcome: outcome.clone(),
+                                        },
+                                    ));
+                                    routing_view.mark_settled(&handle_id, outcome);
+                                }
+                                SettleDisposition::Duplicate => {
+                                    debug!(
+                                        instance = %self.instance,
+                                        handle = %handle_id,
+                                        "dropping duplicate handle reply"
+                                    );
+                                }
+                                SettleDisposition::UnmatchedReleased => {
+                                    debug!(
+                                        instance = %self.instance,
+                                        handle = %handle_id,
+                                        "dropping unmatched reply for handle released in this execution"
+                                    );
+                                    self.unmatched_handle_replies += 1;
+                                }
+                                SettleDisposition::UnmatchedMissing => {
+                                    warn!(
+                                        instance = %self.instance,
+                                        handle = %handle_id,
+                                        "dropping unmatched handle reply"
+                                    );
+                                    self.unmatched_handle_replies += 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             // Check filtering conditions
             if !self.is_completion_for_current_execution(&msg) {
                 if self.has_continue_as_new_in_history() {
@@ -242,6 +365,20 @@ impl ReplayEngine {
                     }
                 },
                 WorkItem::SubOrchCompleted { parent_id, .. } | WorkItem::SubOrchFailed { parent_id, .. } => {
+                    // An ordinary reply (parent_id < 2^52) pointing at an owned handle's start
+                    // is dropped rather than failing the owner or completing the handle (03-runtime-design.md §5).
+                    let targets_owned_handle = self.baseline_history.iter().chain(self.history_delta.iter()).any(|e| {
+                        e.event_id == *parent_id
+                            && matches!(&e.kind, EventKind::SubOrchestrationScheduled { handle: Some(_), .. })
+                    });
+                    if targets_owned_handle {
+                        warn!(
+                            instance = %self.instance,
+                            parent_id = *parent_id,
+                            "dropping ordinary sub-orchestration reply targeting owned handle schedule"
+                        );
+                        continue;
+                    }
                     match schedule_kind(parent_id) {
                         Some("suborchestration") => {}
                         Some(other) => {
@@ -576,22 +713,33 @@ impl ReplayEngine {
         )
         .with_invocation_cleanup(cleanup.clone());
 
-        // This must be pinned for the whole execution, including its new turns.
-        // Applying the fix to old decisions can change a recorded race winner.
-        let race_cancellation_policy = match semver::Version::parse(&working_history[0].duroxide_version) {
-            Ok(version) if version >= RACE_CANCELLATION_FIX_SINCE => crate::RaceCancellationPolicy::V0131,
-            Ok(_) => crate::RaceCancellationPolicy::Legacy,
+        // Both policies are pinned for the whole execution from its start event.
+        // Changing either mid-execution can alter recorded race winners or poll points.
+        let pinned_version = match semver::Version::parse(&working_history[0].duroxide_version) {
+            Ok(version) => Some(version),
             Err(error) => {
                 warn!(
                     instance = %self.instance,
                     version = %working_history[0].duroxide_version,
                     %error,
-                    "Invalid pinned version; retaining legacy race cancellation semantics"
+                    "Invalid pinned version; retaining legacy race cancellation semantics (and legacy replay poll policy)"
                 );
-                crate::RaceCancellationPolicy::Legacy
+                None
             }
         };
+        let race_cancellation_policy = match &pinned_version {
+            Some(version) if *version >= RACE_CANCELLATION_FIX_SINCE => crate::RaceCancellationPolicy::V0131,
+            _ => crate::RaceCancellationPolicy::Legacy,
+        };
+        let replay_poll_policy = match &pinned_version {
+            Some(version) if *version >= REPLAY_POLL_GROUP_SINCE => ReplayPollPolicy::GroupBoundary,
+            _ => ReplayPollPolicy::Legacy,
+        };
+        let handles_enabled = matches!(&pinned_version, Some(version) if *version >= DURABLE_HANDLES_SINCE);
         ctx.set_race_cancellation_policy(race_cancellation_policy);
+        ctx.set_handles_enabled(handles_enabled);
+        // TLA+: docs/formal/durable-handles/HandleReplay.tla HistorySeed, LoadedSeed
+        ctx.set_handle_seed(HandleTable::first_seed_in_history(working_history.iter()));
 
         // Seed KV state from provider snapshot before orchestration code runs.
         if !self.kv_snapshot.is_empty() {
@@ -632,7 +780,7 @@ impl ReplayEngine {
         let decision = catch_unwind(AssertUnwindSafe(|| {
             let mut open_schedules: HashSet<u64> = HashSet::new();
             let mut schedule_kinds: std::collections::HashMap<u64, ActionKind> = std::collections::HashMap::new();
-            let mut emitted_actions: VecDeque<(u64, Action)> = VecDeque::new();
+            let mut emitted_actions: VecDeque<(u64, EmittedCommand)> = VecDeque::new();
 
             let mut must_poll = true;
             let mut output_opt: Option<Result<String, String>> = None;
@@ -642,20 +790,30 @@ impl ReplayEngine {
                 ctx.set_is_replaying(false);
             }
 
-            // Pre-initialize accumulated_custom_status from OrchestrationStarted before any polling.
-            // This is needed because the first poll may happen before apply_history_event processes
-            // the OrchestrationStarted event (the loop polls before applying at each iteration).
+            // Pre-initialize accumulated_custom_status and carried_handles from OrchestrationStarted
+            // before any polling. The loop polls before applying at each iteration, so both must exist
+            // in the code view before poll 1 (03-runtime-design.md §6 & §7).
             if let Some(EventKind::OrchestrationStarted {
-                initial_custom_status: Some(status),
+                initial_custom_status,
+                carried_handles,
                 ..
             }) = working_history.first().map(|e| &e.kind)
             {
-                ctx.inner
-                    .lock()
-                    .expect("Mutex should not be poisoned")
-                    .accumulated_custom_status = Some(status.clone());
+                if let Some(status) = initial_custom_status {
+                    ctx.inner
+                        .lock()
+                        .expect("Mutex should not be poisoned")
+                        .accumulated_custom_status = Some(status.clone());
+                }
+                // TLA+: docs/formal/durable-handles/HandleReplay.tla FoldFrom, LoadedSeed
+                if let Some(carried) = carried_handles
+                    && !carried.is_empty()
+                {
+                    ctx.seed_carried_handles(carried);
+                }
             }
 
+            // TLA+: docs/formal/durable-handles/HandleReplay.tla Iter
             for (event_index, event) in working_history.iter().enumerate() {
                 if event_index >= replay_boundary {
                     ctx.set_is_replaying(false);
@@ -664,6 +822,15 @@ impl ReplayEngine {
                 if must_poll {
                     match Self::poll_orchestration_future(&mut fut, &ctx, &mut emitted_actions, &identity) {
                         Ok(Some(result)) => {
+                            if handles_enabled
+                                && event_index < replay_boundary
+                                && let Err(err) = Self::reconcile_early_return(
+                                    &working_history[event_index..replay_boundary],
+                                    &mut emitted_actions,
+                                )
+                            {
+                                return Ok(err);
+                            }
                             output_opt = Some(result);
                             break;
                         }
@@ -680,6 +847,7 @@ impl ReplayEngine {
                     &mut open_schedules,
                     &mut schedule_kinds,
                     &mut must_poll,
+                    replay_poll_policy,
                 ) {
                     return Ok(err);
                 }
@@ -687,6 +855,7 @@ impl ReplayEngine {
 
             ctx.set_is_replaying(false);
 
+            // TLA+: docs/formal/durable-handles/HandleReplay.tla EndTurn
             if must_poll && output_opt.is_none() {
                 match Self::poll_orchestration_future(&mut fut, &ctx, &mut emitted_actions, &identity) {
                     Ok(Some(result)) => output_opt = Some(result),
@@ -704,6 +873,7 @@ impl ReplayEngine {
                 }
             }
 
+            // TLA+: docs/formal/durable-handles/HandleReplay.tla Quies, EndTurn
             self.convert_emitted_actions(&ctx, emitted_actions);
 
             if let Err(err) = self.run_quiescence_loop(&ctx, &mut fut, &mut output_opt, &identity) {
@@ -717,7 +887,7 @@ impl ReplayEngine {
                 return Err(());
             }
             if finalized {
-                self.convert_emitted_actions(&ctx, ctx.drain_emitted_actions());
+                self.convert_emitted_actions(&ctx, ctx.drain_emitted_commands());
             }
             Ok(self.finalize_turn(&ctx, output_opt))
         }));
@@ -738,17 +908,17 @@ impl ReplayEngine {
     fn poll_orchestration_future(
         fut: &mut Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>,
         ctx: &OrchestrationContext,
-        emitted_actions: &mut VecDeque<(u64, Action)>,
+        emitted_actions: &mut VecDeque<(u64, EmittedCommand)>,
         identity: &UserOperation,
     ) -> Result<Option<Result<String, String>>, TurnResult> {
         let poll_result = catch_unwind(AssertUnwindSafe(|| poll_once(fut.as_mut())));
         match poll_result {
             Ok(Poll::Ready(result)) => {
-                emitted_actions.extend(ctx.drain_emitted_actions());
+                emitted_actions.extend(ctx.drain_emitted_commands());
                 Ok(Some(result))
             }
             Ok(Poll::Pending) => {
-                emitted_actions.extend(ctx.drain_emitted_actions());
+                emitted_actions.extend(ctx.drain_emitted_commands());
                 Ok(None)
             }
             Err(panic_payload) => {
@@ -762,15 +932,105 @@ impl ReplayEngine {
         }
     }
 
+    /// Reconcile remaining persisted handle commands when user code returns `Poll::Ready`
+    /// before the replay loop reaches `replay_boundary` (rule H29 / 03-runtime-design.md §9.1).
+    ///
+    /// Called only for `handles_enabled` (`>= 0.4.0`) executions and only when `remaining_persisted`
+    /// contains at least one recorded handle command (`SubOrchestrationScheduled { handle: Some(_) }`,
+    /// `HandleCancelRequested`, or `HandleReleased`). Ordinary executions and pre-`0.4.0` executions
+    /// skip this check completely so their early-return behavior is unchanged (rule H34 / G10).
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla EarlyReconcile, Iter
+    fn reconcile_early_return(
+        remaining_persisted: &[Event],
+        emitted_actions: &mut VecDeque<(u64, EmittedCommand)>,
+    ) -> Result<(), TurnResult> {
+        let has_handle_command = remaining_persisted.iter().any(|ev| {
+            matches!(
+                &ev.kind,
+                EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
+                    | EventKind::HandleCancelRequested { .. }
+                    | EventKind::HandleReleased { .. }
+            )
+        });
+        if !has_handle_command {
+            return Ok(());
+        }
+
+        for ev in remaining_persisted {
+            match &ev.kind {
+                EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
+                | EventKind::HandleCancelRequested { .. }
+                | EventKind::HandleReleased { .. } => {
+                    let Some((_, cmd)) = emitted_actions.pop_front() else {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "orchestration returned early with unmatched handle command in history: {:?}",
+                            ev.kind
+                        ))));
+                    };
+                    if !command_matches_event_kind(&cmd, &ev.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "handle command mismatch on early return: command={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&ev.kind)
+                        ))));
+                    }
+                }
+                EventKind::KeyValueCleared { key } => {
+                    if let Some(index) = emitted_actions
+                        .iter()
+                        .take_while(|(_, cmd)| {
+                            matches!(cmd, EmittedCommand::Action(crate::Action::ClearKeyValue { .. }))
+                        })
+                        .position(|(_, cmd)| {
+                            matches!(cmd, EmittedCommand::Action(crate::Action::ClearKeyValue { key: k }) if k == key)
+                        })
+                    {
+                        emitted_actions.remove(index);
+                    }
+                }
+                EventKind::ActivityScheduled { .. }
+                | EventKind::TimerCreated { .. }
+                | EventKind::ExternalSubscribed { .. }
+                | EventKind::QueueSubscribed { .. }
+                | EventKind::SubOrchestrationScheduled { handle: None, .. }
+                | EventKind::OrchestrationChained { .. }
+                | EventKind::CustomStatusUpdated { .. }
+                | EventKind::KeyValueSet { .. }
+                | EventKind::KeyValuesCleared => {
+                    if let Some((_, cmd)) = emitted_actions.front()
+                        && command_matches_event_kind(cmd, &ev.kind)
+                    {
+                        emitted_actions.pop_front();
+                    }
+                }
+                #[cfg(feature = "replay-version-test")]
+                EventKind::ExternalSubscribed2 { .. } => {
+                    if let Some((_, cmd)) = emitted_actions.front()
+                        && command_matches_event_kind(cmd, &ev.kind)
+                    {
+                        emitted_actions.pop_front();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla MatchNext, ComplNext
+    #[allow(clippy::too_many_arguments)]
     fn apply_history_event(
         &mut self,
         ctx: &OrchestrationContext,
         event: &Event,
-        emitted_actions: &mut VecDeque<(u64, Action)>,
+        emitted_actions: &mut VecDeque<(u64, EmittedCommand)>,
         open_schedules: &mut HashSet<u64>,
         schedule_kinds: &mut std::collections::HashMap<u64, ActionKind>,
         must_poll: &mut bool,
+        replay_poll_policy: ReplayPollPolicy,
     ) -> Result<(), TurnResult> {
+        let mut matched_command = false;
+
         match &event.kind {
             EventKind::OrchestrationStarted {
                 initial_custom_status: Some(status),
@@ -787,29 +1047,33 @@ impl ReplayEngine {
                 // During replay the orchestration re-executes set_custom_status/reset_custom_status
                 // which already mutated accumulated_custom_status and emitted an action.
                 // We only need to validate action-event consistency.
-                if let Some((_, action)) = emitted_actions.pop_front()
-                    && !action_matches_event_kind(&action, &event.kind)
-                {
-                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                        "custom status mismatch: action={:?} vs event={:?}",
-                        action, event.kind
-                    ))));
+                if let Some((_, cmd)) = emitted_actions.pop_front() {
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "custom status mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    matched_command = true;
                 }
                 // If no action was emitted (e.g., first execution seeded initial_custom_status),
-                // that is fine — the event came from OrchestrationStarted carry-forward.
+                // that is fine — the event came from OrchestrationStarted carry-forward (`skip` in HandleReplay.tla).
             }
 
             // KV events: consume the matching action emitted by the orchestration's
             // set_kv_value/clear_kv_value/clear_all_kv_values calls. The orchestration already
             // mutated kv_state directly, so we only need to validate action-event consistency.
             EventKind::KeyValueSet { .. } => {
-                if let Some((_, action)) = emitted_actions.pop_front()
-                    && !action_matches_event_kind(&action, &event.kind)
-                {
-                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                        "kv set mismatch: action={:?} vs event={:?}",
-                        action, event.kind
-                    ))));
+                if let Some((_, cmd)) = emitted_actions.pop_front() {
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "kv set mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    matched_command = true;
                 }
             }
             EventKind::KeyValueCleared { key } => {
@@ -817,27 +1081,34 @@ impl ReplayEngine {
                 // different keys commute, so match this one anywhere in the leading run.
                 if let Some(index) = emitted_actions
                     .iter()
-                    .take_while(|(_, action)| matches!(action, crate::Action::ClearKeyValue { .. }))
-                    .position(|(_, action)| matches!(action, crate::Action::ClearKeyValue { key: k } if k == key))
+                    .take_while(|(_, cmd)| matches!(cmd, EmittedCommand::Action(crate::Action::ClearKeyValue { .. })))
+                    .position(|(_, cmd)| {
+                        matches!(cmd, EmittedCommand::Action(crate::Action::ClearKeyValue { key: k }) if k == key)
+                    })
                 {
                     emitted_actions.remove(index);
-                } else if let Some((_, action)) = emitted_actions.pop_front()
-                    && !action_matches_event_kind(&action, &event.kind)
-                {
-                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                        "kv clear mismatch: action={:?} vs event={:?}",
-                        action, event.kind
-                    ))));
+                    matched_command = true;
+                } else if let Some((_, cmd)) = emitted_actions.pop_front() {
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "kv clear mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    matched_command = true;
                 }
             }
             EventKind::KeyValuesCleared => {
-                if let Some((_, action)) = emitted_actions.pop_front()
-                    && !action_matches_event_kind(&action, &event.kind)
-                {
-                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                        "kv clear_all mismatch: action={:?} vs event={:?}",
-                        action, event.kind
-                    ))));
+                if let Some((_, cmd)) = emitted_actions.pop_front() {
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "kv clear_all mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    matched_command = true;
                 }
             }
 
@@ -853,6 +1124,7 @@ impl ReplayEngine {
                         input: inp.clone(),
                     },
                 )?;
+                matched_command = true;
             }
             EventKind::TimerCreated { fire_at_ms } => {
                 self.match_and_bind_schedule(
@@ -865,6 +1137,7 @@ impl ReplayEngine {
                         fire_at_ms: *fire_at_ms,
                     },
                 )?;
+                matched_command = true;
             }
             EventKind::ExternalSubscribed { name } => {
                 self.match_and_bind_schedule(
@@ -879,6 +1152,7 @@ impl ReplayEngine {
                     .lock()
                     .expect("Mutex should not be poisoned")
                     .bind_external_subscription(event.event_id(), name);
+                matched_command = true;
             }
             EventKind::QueueSubscribed { name } => {
                 self.match_and_bind_schedule(
@@ -890,7 +1164,11 @@ impl ReplayEngine {
                     ActionKind::Persistent { name: name.clone() },
                 )?;
                 ctx.bind_queue_subscription(event.event_id(), name);
-                *must_poll = true;
+                matched_command = true;
+                // TLA+: docs/formal/durable-handles/HandleReplay.tla MatchNext
+                if replay_poll_policy == ReplayPollPolicy::Legacy {
+                    *must_poll = true;
+                }
             }
             #[cfg(feature = "replay-version-test")]
             EventKind::ExternalSubscribed2 { name, topic } => {
@@ -909,33 +1187,57 @@ impl ReplayEngine {
                     .lock()
                     .expect("Mutex should not be poisoned")
                     .bind_external_subscription2(event.event_id(), name, topic);
+                matched_command = true;
             }
             EventKind::SubOrchestrationScheduled {
                 name,
                 instance,
                 input: inp,
-                ..
+                handle,
             } => {
-                let token = self.match_and_bind_schedule(
-                    ctx,
-                    emitted_actions,
-                    open_schedules,
-                    schedule_kinds,
-                    event,
-                    ActionKind::SubOrch {
-                        name: name.clone(),
-                        instance: instance.clone(),
-                        input: inp.clone(),
-                    },
-                )?;
-                ctx.bind_sub_orchestration_instance(token, instance.clone());
+                if handle.is_some() {
+                    // Owned sub-orchestration: validate exact mark, handle id, name, input, and
+                    // instance id, without inserting into ordinary `open_schedules`.
+                    let (token, cmd) = match emitted_actions.pop_front() {
+                        Some(a) => a,
+                        None => {
+                            return Err(TurnResult::Failed(nondeterminism_error(
+                                "history schedule but no emitted action",
+                            )));
+                        }
+                    };
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "schedule mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    ctx.bind_token(token, event.event_id());
+                    matched_command = true;
+                } else {
+                    let token = self.match_and_bind_schedule(
+                        ctx,
+                        emitted_actions,
+                        open_schedules,
+                        schedule_kinds,
+                        event,
+                        ActionKind::SubOrch {
+                            name: name.clone(),
+                            instance: instance.clone(),
+                            input: inp.clone(),
+                        },
+                    )?;
+                    ctx.bind_sub_orchestration_instance(token, instance.clone());
+                    matched_command = true;
+                }
             }
             EventKind::OrchestrationChained {
                 name,
                 instance,
                 input: inp,
             } => {
-                let (token, action) = match emitted_actions.pop_front() {
+                let (token, cmd) = match emitted_actions.pop_front() {
                     Some(a) => a,
                     None => {
                         return Err(TurnResult::Failed(nondeterminism_error(
@@ -943,14 +1245,55 @@ impl ReplayEngine {
                         )));
                     }
                 };
-                if !action_matches_event_kind(&action, &event.kind) {
+                if !command_matches_event_kind(&cmd, &event.kind) {
                     return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                        "schedule mismatch: action={:?} vs event={:?}",
-                        action, event.kind
+                        "schedule mismatch: action={} vs event={}",
+                        format_command_for_mismatch(&cmd),
+                        format_event_kind_for_mismatch(&event.kind)
                     ))));
                 }
                 ctx.bind_token(token, event.event_id());
                 let _ = (name, instance, inp);
+                matched_command = true;
+            }
+            EventKind::HandleSettled { handle, outcome } => {
+                // TLA+: docs/formal/durable-handles/HandleReplay.tla ComplNext
+                ctx.apply_handle_settled(handle, outcome.clone());
+                *must_poll = true;
+            }
+            EventKind::HandleCancelRequested { .. } => {
+                let (_, cmd) = match emitted_actions.pop_front() {
+                    Some(a) => a,
+                    None => {
+                        return Err(TurnResult::Failed(nondeterminism_error(
+                            "history HandleCancelRequested but no emitted action",
+                        )));
+                    }
+                };
+                if !command_matches_event_kind(&cmd, &event.kind) {
+                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                        "handle cancel mismatch: action={:?} vs event={:?}",
+                        cmd, event.kind
+                    ))));
+                }
+                matched_command = true;
+            }
+            EventKind::HandleReleased { .. } => {
+                let (_, cmd) = match emitted_actions.pop_front() {
+                    Some(a) => a,
+                    None => {
+                        return Err(TurnResult::Failed(nondeterminism_error(
+                            "history HandleReleased but no emitted action",
+                        )));
+                    }
+                };
+                if !command_matches_event_kind(&cmd, &event.kind) {
+                    return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                        "handle release mismatch: action={:?} vs event={:?}",
+                        cmd, event.kind
+                    ))));
+                }
+                matched_command = true;
             }
             EventKind::ActivityCompleted { result } => {
                 if let Some(source_id) = event.source_event_id {
@@ -1067,9 +1410,16 @@ impl ReplayEngine {
             | EventKind::OrchestrationFailed { .. }
             | EventKind::OrchestrationContinuedAsNew { .. } => {}
         }
+
+        // TLA+: docs/formal/durable-handles/HandleReplay.tla MatchNext
+        if matched_command && replay_poll_policy == ReplayPollPolicy::GroupBoundary && emitted_actions.is_empty() {
+            *must_poll = true;
+        }
+
         Ok(())
     }
 
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla Quies
     fn run_quiescence_loop(
         &mut self,
         ctx: &OrchestrationContext,
@@ -1081,16 +1431,16 @@ impl ReplayEngine {
         let mut quiescence_iter = 0;
         let mut emitted_actions = VecDeque::new();
 
-        while output_opt.is_none() && !self.pending_actions.is_empty() && quiescence_iter < MAX_QUIESCENCE_ITERATIONS {
+        while output_opt.is_none() && self.converted_commands_count > 0 && quiescence_iter < MAX_QUIESCENCE_ITERATIONS {
             quiescence_iter += 1;
-            let actions_before = self.pending_actions.len();
+            let commands_before = self.converted_commands_count;
 
             if let Some(res) = Self::poll_orchestration_future(fut, ctx, &mut emitted_actions, identity)? {
                 *output_opt = Some(res);
             }
             self.convert_emitted_actions(ctx, emitted_actions.drain(..));
 
-            if self.pending_actions.len() == actions_before {
+            if self.converted_commands_count == commands_before {
                 break;
             }
         }
@@ -1166,39 +1516,112 @@ impl ReplayEngine {
     fn convert_emitted_actions(
         &mut self,
         ctx: &OrchestrationContext,
-        actions: impl IntoIterator<Item = (u64, Action)>,
+        actions: impl IntoIterator<Item = (u64, EmittedCommand)>,
     ) -> Vec<Event> {
         let mut synthetic_events = Vec::new();
-        for (token, action) in actions {
+        for (token, cmd) in actions {
+            self.converted_commands_count += 1;
             let event_id = self.next_event_id;
             self.next_event_id += 1;
 
-            ctx.bind_token(token, event_id);
+            match cmd {
+                EmittedCommand::Action(action) => {
+                    ctx.bind_token(token, event_id);
 
-            let updated_action = update_action_event_id(action, self.execution_id, event_id);
+                    let updated_action = update_action_event_id(action, self.execution_id, event_id);
 
-            if let crate::Action::StartSubOrchestration { instance, .. } = &updated_action {
-                ctx.bind_sub_orchestration_instance(token, instance.clone());
-            }
+                    if let crate::Action::StartSubOrchestration { instance, .. } = &updated_action {
+                        ctx.bind_sub_orchestration_instance(token, instance.clone());
+                    }
 
-            // Bind subscriptions so polling can resolve in the same turn
-            // (e.g., persistent event arrived before subscription was created)
-            match &updated_action {
-                crate::Action::WaitExternal { name, .. } => {
-                    ctx.bind_external_subscription(event_id, name);
+                    // Bind subscriptions so polling can resolve in the same turn
+                    // (e.g., persistent event arrived before subscription was created)
+                    match &updated_action {
+                        crate::Action::WaitExternal { name, .. } => {
+                            ctx.bind_external_subscription(event_id, name);
+                        }
+                        crate::Action::DequeueEvent { name, .. } => {
+                            ctx.bind_queue_subscription(event_id, name);
+                        }
+                        _ => {}
+                    }
+
+                    if let Some(event) = action_to_event(&updated_action, &self.instance, self.execution_id, event_id) {
+                        synthetic_events.push(event.clone());
+                        self.history_delta.push(event);
+                    }
+
+                    self.pending_actions.push(updated_action);
                 }
-                crate::Action::DequeueEvent { name, .. } => {
-                    ctx.bind_queue_subscription(event_id, name);
+                EmittedCommand::OwnedSubOrchestration {
+                    action,
+                    handle,
+                    wire_ids,
+                } => {
+                    ctx.bind_token(token, event_id);
+                    let updated_action = update_action_event_id(action, self.execution_id, event_id);
+                    if let crate::Action::StartSubOrchestration {
+                        name,
+                        instance: sub_instance,
+                        input,
+                        ..
+                    } = &updated_action
+                    {
+                        let event = Event::with_event_id(
+                            event_id,
+                            &self.instance,
+                            self.execution_id,
+                            None,
+                            EventKind::SubOrchestrationScheduled {
+                                name: name.clone(),
+                                instance: sub_instance.clone(),
+                                input: input.clone(),
+                                handle: Some(handle.clone()),
+                            },
+                        );
+                        synthetic_events.push(event.clone());
+                        self.history_delta.push(event);
+                    }
+                    self.owned_start_handles.insert(event_id, (handle, wire_ids));
+                    self.pending_actions.push(updated_action);
                 }
-                _ => {}
+                EmittedCommand::CancelHandle { handle, reason } => {
+                    let event = Event::with_event_id(
+                        event_id,
+                        &self.instance,
+                        self.execution_id,
+                        None,
+                        EventKind::HandleCancelRequested {
+                            handle: handle.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
+                    synthetic_events.push(event.clone());
+                    self.history_delta.push(event);
+                    self.handle_cancels.push((handle, reason));
+                }
+                EmittedCommand::ReleaseHandle {
+                    handle,
+                    reason,
+                    send_cancel,
+                } => {
+                    let event = Event::with_event_id(
+                        event_id,
+                        &self.instance,
+                        self.execution_id,
+                        None,
+                        EventKind::HandleReleased {
+                            handle: handle.clone(),
+                            reason,
+                        },
+                    );
+                    synthetic_events.push(event.clone());
+                    self.history_delta.push(event);
+                    if send_cancel {
+                        self.handle_cancels.push((handle, "handle released".to_string()));
+                    }
+                }
             }
-
-            if let Some(event) = action_to_event(&updated_action, &self.instance, self.execution_id, event_id) {
-                synthetic_events.push(event.clone());
-                self.history_delta.push(event);
-            }
-
-            self.pending_actions.push(updated_action);
         }
         synthetic_events
     }
@@ -1436,7 +1859,7 @@ impl ReplayEngine {
                 [..self.persisted_history_len]
                 .iter()
                 .filter_map(|e| match &e.kind {
-                    EventKind::SubOrchestrationScheduled { .. } => Some(e.event_id()),
+                    EventKind::SubOrchestrationScheduled { handle: None, .. } => Some(e.event_id()),
                     _ => None,
                 })
                 .collect();
@@ -1660,13 +2083,13 @@ impl ReplayEngine {
     fn match_and_bind_schedule(
         &self,
         ctx: &OrchestrationContext,
-        emitted_actions: &mut VecDeque<(u64, Action)>,
+        emitted_actions: &mut VecDeque<(u64, EmittedCommand)>,
         open_schedules: &mut HashSet<u64>,
         schedule_kinds: &mut std::collections::HashMap<u64, ActionKind>,
         event: &Event,
         expected_kind: ActionKind,
     ) -> Result<u64, TurnResult> {
-        let (token, action) = match emitted_actions.pop_front() {
+        let (token, cmd) = match emitted_actions.pop_front() {
             Some(a) => a,
             None => {
                 return Err(TurnResult::Failed(nondeterminism_error(
@@ -1676,10 +2099,11 @@ impl ReplayEngine {
         };
 
         // Validate action matches event
-        if !action_matches_event_kind(&action, &event.kind) {
+        if !command_matches_event_kind(&cmd, &event.kind) {
             return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                "schedule mismatch: action={:?} vs event={:?}",
-                action, event.kind
+                "schedule mismatch: action={} vs event={}",
+                format_command_for_mismatch(&cmd),
+                format_event_kind_for_mismatch(&event.kind)
             ))));
         }
 
@@ -1708,6 +2132,24 @@ impl ReplayEngine {
 
     pub fn cancelled_sub_orchestration_ids(&self) -> &[String] {
         &self.cancelled_sub_orchestration_ids
+    }
+
+    /// Number of unmatched handle replies dropped during `prep_completions` (rule H26).
+    pub fn unmatched_handle_replies(&self) -> u64 {
+        self.unmatched_handle_replies
+    }
+
+    /// Wire `(parent_execution_id, parent_id)` if `scheduling_event_id` is an owned sub-orchestration
+    /// detached in this turn.
+    pub(crate) fn owned_start_wire_ids(&self, scheduling_event_id: u64) -> Option<(u64, u64)> {
+        self.owned_start_handles
+            .get(&scheduling_event_id)
+            .map(|(_, wire)| *wire)
+    }
+
+    /// Handle cancellations `(handle_id, reason)` emitted in this turn.
+    pub(crate) fn handle_cancels(&self) -> &[(String, String)] {
+        &self.handle_cancels
     }
 
     /// Check if this run made any progress (added history)
@@ -1819,6 +2261,7 @@ fn action_to_event(action: &Action, instance: &str, execution_id: u64, event_id:
             name: name.clone(),
             instance: sub_instance.clone(),
             input: input.clone(),
+            handle: None,
         },
         Action::StartOrchestrationDetached {
             name, instance, input, ..
@@ -1938,6 +2381,61 @@ fn poll_once<F: Future + ?Sized>(fut: Pin<&mut F>) -> Poll<F::Output> {
     fut.poll(&mut cx)
 }
 
+/// Format an emitted command for nondeterminism diagnostics, preserving exact
+/// pre-0.4.0 `Action` debug formatting for ordinary commands (rule H34).
+fn format_command_for_mismatch(cmd: &EmittedCommand) -> String {
+    match cmd {
+        EmittedCommand::Action(action) => format!("{action:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Format an `EventKind` for nondeterminism diagnostics, preserving exact
+/// pre-0.4.0 debug formatting when `SubOrchestrationScheduled.handle` is `None` (rule H34).
+fn format_event_kind_for_mismatch(kind: &EventKind) -> String {
+    match kind {
+        EventKind::SubOrchestrationScheduled {
+            name,
+            instance,
+            input,
+            handle: None,
+        } => format!("SubOrchestrationScheduled {{ name: {name:?}, instance: {instance:?}, input: {input:?} }}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Check if an emitted command matches a recorded history event kind (rule H29, G11).
+// TLA+: docs/formal/durable-handles/HandleReplay.tla Matches
+fn command_matches_event_kind(cmd: &EmittedCommand, event_kind: &EventKind) -> bool {
+    match (cmd, event_kind) {
+        (EmittedCommand::Action(action), event_kind) => action_matches_event_kind(action, event_kind),
+        (
+            EmittedCommand::OwnedSubOrchestration {
+                action: Action::StartSubOrchestration {
+                    name, instance, input, ..
+                },
+                handle,
+                ..
+            },
+            EventKind::SubOrchestrationScheduled {
+                name: en,
+                instance: e_inst,
+                input: ei,
+                handle: Some(eh),
+            },
+        ) => name == en && input == ei && instance == e_inst && handle == eh,
+        // Reason text is not compared on HandleCancelRequested (03-runtime-design.md §9.1).
+        (EmittedCommand::CancelHandle { handle, .. }, EventKind::HandleCancelRequested { handle: eh, .. }) => {
+            handle == eh
+        }
+        (
+            EmittedCommand::ReleaseHandle { handle, reason, .. },
+            EventKind::HandleReleased { handle: eh, reason: er },
+        ) => handle == eh && reason == er,
+        _ => false,
+    }
+}
+
 /// Check if an action matches an event kind
 fn action_matches_event_kind(action: &Action, event_kind: &EventKind) -> bool {
     match (action, event_kind) {
@@ -1977,7 +2475,10 @@ fn action_matches_event_kind(action: &Action, event_kind: &EventKind) -> bool {
         (
             Action::StartSubOrchestration { name, input, .. },
             EventKind::SubOrchestrationScheduled {
-                name: en, input: ei, ..
+                name: en,
+                input: ei,
+                handle: None,
+                ..
             },
         ) => name == en && input == ei,
 
@@ -2030,6 +2531,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
         );
@@ -2037,5 +2539,15 @@ mod tests {
         assert_eq!(engine.instance, "test-instance");
         assert!(engine.history_delta.is_empty());
         assert!(!engine.made_progress());
+    }
+}
+
+#[cfg(test)]
+mod replay_poll_policy_tests {
+    use super::*;
+
+    #[test]
+    fn current_build_covers_the_replay_poll_group_semantic_threshold() {
+        assert!(crate::providers::current_build_version() >= REPLAY_POLL_GROUP_SINCE);
     }
 }

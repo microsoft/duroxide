@@ -194,6 +194,7 @@ All metrics follow Prometheus naming conventions with `_total` for counters and 
 | `duroxide_orchestration_continue_as_new_total` | Counter | Orchestration | orchestration_name, execution_id | Track CAN operations |
 | `duroxide_orchestration_poison_total` | Counter | Orchestration | _(none)_ | Confirmed poison acknowledgements |
 | `duroxide_orchestration_poison_failed_total` | Counter | Orchestration | _(none)_ | Poison acknowledgements that returned an error after retries |
+| `duroxide_missing_instance_cancels_dropped_total` | Counter | Orchestration | _(none)_ | `CancelInstance` messages dropped after exhausting the missing-instance retry budget |
 | `duroxide_active_orchestrations` | Gauge | Orchestration | _(none)_ | **Current** active count |
 | `duroxide_pending_foreign_retirements` | Gauge | Runtime lifecycle | _(none)_ | Aggregate independently retained foreign completions (since 0.2.1) |
 | **Activity Execution** |
@@ -378,6 +379,11 @@ error. This reporting does not change retry, backoff, or lease behavior.
 For in-process diagnostics, the failed count is available through
 `MetricsProvider::orchestration_poison_failed()` on the runtime's existing
 observability handle. The public `MetricsSnapshot` layout is unchanged.
+
+**`duroxide_missing_instance_cancels_dropped_total`** (Counter)
+- **Description**: `CancelInstance` messages dropped after exhausting `RuntimeOptions::missing_instance_cancel_max_attempts` (clamped to `max_attempts`) for an instance with no history and no start
+- **Labels**: _(none)_
+- **In-process accessor**: `MetricsProvider::missing_instance_cancels_dropped()` (keeps `MetricsSnapshot` layout unchanged)
 
 Activity poison accounting is unchanged: `duroxide_activity_poison_total` counts
 poison detections regardless of the activity acknowledgement result. It can count

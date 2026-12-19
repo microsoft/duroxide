@@ -21,6 +21,8 @@ pub mod deletion;
 #[cfg(feature = "provider-test")]
 pub mod error_handling;
 #[cfg(feature = "provider-test")]
+pub mod handles;
+#[cfg(feature = "provider-test")]
 pub mod instance_creation;
 #[cfg(feature = "provider-test")]
 pub mod instance_locking;
@@ -107,6 +109,7 @@ pub(crate) async fn create_instance(provider: &dyn crate::providers::Provider, i
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
             vec![],
