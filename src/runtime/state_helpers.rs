@@ -599,6 +599,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -629,6 +630,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         };
         for batch in [vec![duplicate.clone(), can.clone()], vec![can, duplicate]] {
             let reader = WorkItemReader::from_messages(&batch, &history, "instance");
@@ -654,6 +656,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )]);
         let reader = WorkItemReader::from_messages(
@@ -693,6 +696,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             );
             start.duroxide_version = stamp.into();
@@ -747,6 +751,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
 
@@ -776,6 +781,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -812,6 +818,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -852,6 +859,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -877,6 +885,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
         ];
@@ -904,6 +913,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
 
@@ -958,6 +968,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
 
         let history_mgr = HistoryManager::from_history(&[]);
@@ -984,6 +995,7 @@ mod tests {
             parent_execution_id: Some(7),
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
 
         let history_mgr = HistoryManager::from_history(&[]);
@@ -1010,6 +1022,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
         let history = vec![Event::with_event_id(
             1,
@@ -1025,6 +1038,7 @@ mod tests {
                 parent_execution_id: Some(7),
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
 
@@ -1068,6 +1082,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
 
@@ -1151,6 +1166,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1192,6 +1208,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1213,6 +1230,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ));
         assert!(!mgr.is_full_history_empty());
@@ -1234,6 +1252,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
         let mut mgr = HistoryManager::from_history(&history);
@@ -1276,6 +1295,7 @@ mod tests {
                     ("Y".to_string(), "old-y".to_string()),
                 ],
                 initial_custom_status: None,
+                carried_handles: None,
             },
             WorkItem::QueueMessage {
                 instance: "inst".to_string(),

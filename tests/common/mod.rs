@@ -161,6 +161,7 @@ pub async fn test_create_execution(
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             )],
             vec![], // no worker items
@@ -265,6 +266,7 @@ pub async fn seed_instance_with_pinned_version(
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     started_event.duroxide_version = version_str;

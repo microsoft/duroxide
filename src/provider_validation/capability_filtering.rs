@@ -46,6 +46,7 @@ fn orchestration_started_event(instance: &str, duroxide_version: &str) -> Event 
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     event.duroxide_version = duroxide_version.to_string();
@@ -443,6 +444,7 @@ pub async fn test_continue_as_new_execution_gets_own_pinned_version<F: ProviderF
                 parent_execution_id: None,
                 carry_forward_events: vec![],
                 initial_custom_status: None,
+                carried_handles: None,
             }],
             ExecutionMetadata {
                 status: Some("ContinuedAsNew".to_string()),

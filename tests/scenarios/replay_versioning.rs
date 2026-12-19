@@ -363,6 +363,7 @@ async fn e2e_upgrade_with_preexisting_v1_history() {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             ev(

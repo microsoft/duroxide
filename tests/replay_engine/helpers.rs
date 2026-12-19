@@ -44,6 +44,7 @@ pub fn started_event(event_id: u64) -> Event {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     // This is the reviewed immediate-policy boundary, independent of the

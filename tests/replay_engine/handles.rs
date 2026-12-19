@@ -35,6 +35,7 @@ fn started_event_040(event_id: u64, execution_id: u64) -> Event {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     e.duroxide_version = "0.4.0".into();

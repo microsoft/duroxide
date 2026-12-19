@@ -308,6 +308,7 @@ async fn create_running_multi_execution_instance(
                 parent_execution_id: None,
                 carry_forward_events: vec![],
                 initial_custom_status: None,
+                carried_handles: None,
             }
         };
 
@@ -337,6 +338,7 @@ async fn create_running_multi_execution_instance(
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 )],
                 vec![],
@@ -377,6 +379,7 @@ async fn create_multi_execution_instance(
                 parent_execution_id: None,
                 carry_forward_events: vec![],
                 initial_custom_status: None,
+                carried_handles: None,
             }
         };
 
@@ -406,6 +409,7 @@ async fn create_multi_execution_instance(
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 )],
                 vec![],
