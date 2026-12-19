@@ -8,7 +8,7 @@ repository = "https://github.com/microsoft/duroxide"
 homepage = "https://github.com/microsoft/duroxide"
 documentation = "https://docs.rs/duroxide"
 readme = "README.md"
-exclude = ["tests/fixtures/**", "tests/queue_race_upgrade.rs"]
+exclude = ["tests/fixtures/**", "tests/queue_race_upgrade.rs", "tests/replay_poll_rule_tests.rs"]
 keywords = ["durable", "workflow", "orchestration", "async", "tasks"]
 categories = ["asynchronous", "concurrency"]
 
