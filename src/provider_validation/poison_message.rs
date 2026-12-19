@@ -357,6 +357,7 @@ pub async fn worker_attempt_count_starts_at_one(factory: &dyn ProviderFactory) {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -380,6 +381,7 @@ pub async fn worker_attempt_count_starts_at_one(factory: &dyn ProviderFactory) {
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -405,6 +407,7 @@ pub async fn worker_attempt_count_increments_on_lock_expiry(factory: &dyn Provid
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -440,6 +443,7 @@ pub async fn worker_attempt_count_increments_on_lock_expiry(factory: &dyn Provid
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -463,6 +467,7 @@ pub async fn attempt_count_is_per_message(factory: &dyn ProviderFactory) {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -476,6 +481,7 @@ pub async fn attempt_count_is_per_message(factory: &dyn ProviderFactory) {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -516,6 +522,7 @@ pub async fn attempt_count_is_per_message(factory: &dyn ProviderFactory) {
                 execution_id: INITIAL_EXECUTION_ID,
                 id: id1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -529,6 +536,7 @@ pub async fn attempt_count_is_per_message(factory: &dyn ProviderFactory) {
                 execution_id: INITIAL_EXECUTION_ID,
                 id: id2,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -552,6 +560,7 @@ pub async fn abandon_work_item_ignore_attempt_decrements(factory: &dyn ProviderF
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -604,6 +613,7 @@ pub async fn abandon_work_item_ignore_attempt_decrements(factory: &dyn ProviderF
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -706,6 +716,7 @@ pub async fn ignore_attempt_never_goes_negative(factory: &dyn ProviderFactory) {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -758,6 +769,7 @@ pub async fn ignore_attempt_never_goes_negative(factory: &dyn ProviderFactory) {
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await
@@ -827,6 +839,7 @@ pub async fn max_attempt_count_across_message_batch(factory: &dyn ProviderFactor
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "activity result".to_string(),
+                handle: None,
             },
             None,
         )

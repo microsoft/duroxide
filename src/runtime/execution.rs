@@ -10,15 +10,63 @@ use std::sync::Arc;
 use tracing::debug;
 
 use super::handles::{
-    HandleKindSpec, HandleTable, HandleTurnTelemetry, SubOrchestrationKind, build_carry_telemetry, plan_owner_end,
+    HandleKind, HandleKindSpec, HandleRecordState, HandleTable, HandleTurnTelemetry, SubOrchestrationKind,
+    build_carry_telemetry, build_owned_activity_cancel, emit_owner_end_cancels, plan_owner_end,
     pre_turn_handle_table_from_mgr, settled_handles_in_delta,
 };
-use super::replay_engine::{ReplayEngine, TurnResult};
+use super::replay_engine::{PendingHandleCancel, ReplayEngine, TurnResult};
 use crate::{
     Event, EventKind,
-    providers::{ScheduledActivityIdentifier, WorkItem},
+    providers::{OwnedActivityCancel, OwnedActivityMetadata, ScheduledActivityIdentifier, WorkItem},
     runtime::{OrchestrationHandler, Runtime},
 };
+
+/// Convert explicit same-turn handle cancellations (`cancel_handle` / `release_handle`) into
+/// outbound child `CancelInstance` items and conditional [`OwnedActivityCancel`] specs.
+///
+/// If a handle was cancelled and then explicitly released in the same turn, `final_table`
+/// records `Released`, so the activity cancellation reply is suppressed (03-runtime-design.md §11.1).
+// TLA+: docs/formal/durable-handles/DurableHandles.tla OpCancel
+// TLA+: docs/formal/activity-handles/ActivityDetach.tla CommitStart, CancelHandle, GiveUp
+fn dispatch_explicit_handle_cancels(
+    owner: &str,
+    cancels: &[PendingHandleCancel],
+    final_table: &HandleTable,
+    orchestrator_items: &mut Vec<WorkItem>,
+    owned_activity_cancels: &mut Vec<OwnedActivityCancel>,
+) {
+    let mut seen_activity_handles: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for cancel in cancels {
+        let Some(rec) = final_table.get(&cancel.handle) else {
+            continue;
+        };
+        match rec.kind {
+            HandleKind::SubOrchestration => {
+                orchestrator_items
+                    .push(SubOrchestrationKind.build_cancel_work_item(&cancel.handle, cancel.reason.clone()));
+            }
+            HandleKind::Activity => {
+                if !seen_activity_handles.insert(cancel.handle.as_str()) {
+                    continue;
+                }
+                let Some(schedule_id) = rec.schedule_id else {
+                    continue;
+                };
+                // Suppress cancellation reply if the handle was released in the same turn.
+                let reply_reason = if cancel.retain_reply && !matches!(rec.state, HandleRecordState::Released) {
+                    Some(cancel.reason.clone())
+                } else {
+                    None
+                };
+                if let Some(spec) = build_owned_activity_cancel(owner, &cancel.handle, schedule_id, reply_reason) {
+                    owned_activity_cancels.push(spec);
+                }
+            }
+            #[cfg(test)]
+            HandleKind::TestOther => {}
+        }
+    }
+}
 
 impl Runtime {
     /// Execute a single orchestration turn atomically
@@ -44,7 +92,7 @@ impl Runtime {
         Vec<ScheduledActivityIdentifier>,
         Result<String, String>,
     ) {
-        let (delta, wi, oi, ca, res, _telemetry) = self
+        let (delta, wi, oi, ca, _owned_ca, res, _telemetry) = self
             .run_single_execution_scoped(
                 instance,
                 history_mgr,
@@ -60,7 +108,7 @@ impl Runtime {
         (delta, wi, oi, ca, res)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) async fn run_single_execution_scoped(
         self: Arc<Self>,
         instance: &str,
@@ -77,6 +125,7 @@ impl Runtime {
         Vec<WorkItem>,
         Vec<WorkItem>,
         Vec<ScheduledActivityIdentifier>,
+        Vec<OwnedActivityCancel>,
         Result<String, String>,
         HandleTurnTelemetry,
     ) {
@@ -87,6 +136,7 @@ impl Runtime {
         let mut worker_items = Vec::new();
         let mut orchestrator_items = Vec::new();
         let mut cancelled_activities: Vec<ScheduledActivityIdentifier> = Vec::new();
+        let mut owned_activity_cancels: Vec<OwnedActivityCancel> = Vec::new();
 
         // Helper: only honor detached starts at terminal; ignore all other pending actions
         let mut enqueue_detached_from_pending = |pending: &[_]| {
@@ -140,7 +190,8 @@ impl Runtime {
         let persisted_len = history_mgr.original_len();
         let mut turn = ReplayEngine::new(instance.to_string(), execution_id, current_execution_history)
             .with_persisted_history_len(persisted_len)
-            .with_kv_snapshot(kv_snapshot);
+            .with_kv_snapshot(kv_snapshot)
+            .with_owned_activities_supported(self.history_store.supports_owned_activities());
 
         // Prep completions from incoming messages
         if !messages.is_empty() {
@@ -185,7 +236,8 @@ impl Runtime {
         history_mgr.extend(turn.history_delta().to_vec());
 
         let mut handle_telemetry = HandleTurnTelemetry {
-            unmatched_replies: turn.unmatched_handle_replies(),
+            unmatched_sub_replies: turn.unmatched_handle_replies(),
+            unmatched_activity_replies: turn.unmatched_activity_replies(),
             carry: None,
             owner_end: None,
         };
@@ -194,7 +246,7 @@ impl Runtime {
         let explicit_cancel_reasons: std::collections::HashMap<&str, &str> = turn
             .handle_cancels()
             .iter()
-            .map(|(h, r)| (h.as_str(), r.as_str()))
+            .map(|c| (c.handle.as_str(), c.reason.as_str()))
             .collect();
 
         // Nondeterminism detection is handled by ReplayEngine::execute_orchestration
@@ -212,6 +264,13 @@ impl Runtime {
                             session_id,
                             tag,
                         } => {
+                            let owned =
+                                turn.owned_activity_handle(*scheduling_event_id)
+                                    .map(|handle| OwnedActivityMetadata {
+                                        handle: handle.to_string(),
+                                        orchestration_name: orchestration_name.to_string(),
+                                        orchestration_version: orchestration_version.clone(),
+                                    });
                             worker_items.push(WorkItem::ActivityExecute {
                                 instance: instance.to_string(),
                                 execution_id,
@@ -220,6 +279,7 @@ impl Runtime {
                                 input: input.clone(),
                                 session_id: session_id.clone(),
                                 tag: tag.clone(),
+                                owned,
                             });
                         }
                         crate::Action::CreateTimer {
@@ -284,10 +344,18 @@ impl Runtime {
                     }
                 }
 
-                // Starts precede cancels in orchestrator_items (03-runtime-design.md §4, rule H16).
+                // Starts precede cancels in orchestrator_items / owned_activity_cancels (03-runtime-design.md §4, rule H16).
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpCancel
-                for (handle_id, reason) in turn.handle_cancels() {
-                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                // TLA+: docs/formal/activity-handles/ActivityDetach.tla CommitStart, CancelHandle, GiveUp
+                if !turn.handle_cancels().is_empty() {
+                    let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+                    dispatch_explicit_handle_cancels(
+                        instance,
+                        turn.handle_cancels(),
+                        &final_table,
+                        &mut orchestrator_items,
+                        &mut owned_activity_cancels,
+                    );
                 }
 
                 Ok(String::new())
@@ -296,22 +364,23 @@ impl Runtime {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
 
-                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned child not settled
+                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned operation not settled
                 // in this turn's delta (never sending starts/cancels for same-turn detaches or
                 // settled handles), and count untaken results dropped at owner end.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                // TLA+: docs/formal/activity-handles/ActivityDetach.tla EndBeforeCommit, GiveUp
                 let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
-                for (handle_id, _kind) in &owner_end.cancels {
-                    let reason = explicit_cancel_reasons
-                        .get(handle_id.as_str())
-                        .copied()
-                        .unwrap_or("parent completed")
-                        .to_string();
-                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
-                }
+                emit_owner_end_cancels(
+                    instance,
+                    &owner_end,
+                    "parent completed",
+                    Some(&explicit_cancel_reasons),
+                    &mut orchestrator_items,
+                    &mut owned_activity_cancels,
+                );
                 handle_telemetry.owner_end = Some(owner_end);
 
                 // Emit cancellation breadcrumbs BEFORE the terminal event.
@@ -351,18 +420,19 @@ impl Runtime {
 
                 // Rules H4, H16, H22, H24: full owner-end sweep from durable pre-turn state.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                // TLA+: docs/formal/activity-handles/ActivityDetach.tla EndBeforeCommit, GiveUp
                 let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
-                for (handle_id, _kind) in &owner_end.cancels {
-                    let reason = explicit_cancel_reasons
-                        .get(handle_id.as_str())
-                        .copied()
-                        .unwrap_or("parent failed")
-                        .to_string();
-                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
-                }
+                emit_owner_end_cancels(
+                    instance,
+                    &owner_end,
+                    "parent failed",
+                    Some(&explicit_cancel_reasons),
+                    &mut orchestrator_items,
+                    &mut owned_activity_cancels,
+                );
                 handle_telemetry.owner_end = Some(owner_end);
 
                 // Record error metric
@@ -446,21 +516,22 @@ impl Runtime {
                     ));
 
                     // Honor detached orchestration starts at terminal state, do NOT send newly
-                    // detached owned child starts, and cancel every pre-turn Running owned child
+                    // detached owned starts, and cancel every pre-turn Running owned operation
                     // not settled in this turn's delta (rule H20, H22, H23).
                     // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+                    // TLA+: docs/formal/activity-handles/ActivityDetach.tla GiveUp
                     enqueue_detached_from_pending(turn.pending_actions());
                     let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                     let settled_delta = settled_handles_in_delta(history_mgr.delta());
                     let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
-                    for (handle_id, _kind) in &owner_end.cancels {
-                        let reason = explicit_cancel_reasons
-                            .get(handle_id.as_str())
-                            .copied()
-                            .unwrap_or("parent failed")
-                            .to_string();
-                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
-                    }
+                    emit_owner_end_cancels(
+                        instance,
+                        &owner_end,
+                        "parent failed",
+                        Some(&explicit_cancel_reasons),
+                        &mut orchestrator_items,
+                        &mut owned_activity_cancels,
+                    );
                     handle_telemetry.owner_end = Some(owner_end);
 
                     self.record_orchestration_application_error();
@@ -546,35 +617,71 @@ impl Runtime {
                         None => (None, None, None),
                     };
 
-                    // Rule H3: send starts of owned operations detached in a rollover turn,
-                    // followed by any explicit handle cancels (rule H16). Ordinary schedules
-                    // remain unsent on ContinueAsNew (rule H34).
+                    // Rule H3 & 03-runtime-design.md §11.2: send starts of owned operations
+                    // (children and activities) detached in a rollover turn, followed by any
+                    // explicit handle cancels (rule H16). Ordinary schedules remain unsent on
+                    // ContinueAsNew (rule H34).
                     // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, OpCancel
+                    // TLA+: docs/formal/activity-handles/ActivityDetach.tla CommitStart
                     for action in turn.pending_actions() {
-                        if let crate::Action::StartSubOrchestration {
-                            scheduling_event_id,
-                            name,
-                            version,
-                            instance: sub_instance,
-                            input: child_input,
-                        } = action
-                            && let Some((parent_execution_id, parent_id)) =
-                                turn.owned_start_wire_ids(*scheduling_event_id)
-                        {
-                            orchestrator_items.push(WorkItem::StartOrchestration {
-                                instance: crate::build_child_instance_id(instance, sub_instance),
-                                orchestration: name.clone(),
-                                input: child_input.clone(),
-                                version: version.clone(),
-                                parent_instance: Some(instance.to_string()),
-                                parent_id: Some(parent_id),
-                                parent_execution_id: Some(parent_execution_id),
-                                execution_id: crate::INITIAL_EXECUTION_ID,
-                            });
+                        match action {
+                            crate::Action::StartSubOrchestration {
+                                scheduling_event_id,
+                                name,
+                                version,
+                                instance: sub_instance,
+                                input: child_input,
+                            } => {
+                                if let Some((parent_execution_id, parent_id)) =
+                                    turn.owned_start_wire_ids(*scheduling_event_id)
+                                {
+                                    orchestrator_items.push(WorkItem::StartOrchestration {
+                                        instance: crate::build_child_instance_id(instance, sub_instance),
+                                        orchestration: name.clone(),
+                                        input: child_input.clone(),
+                                        version: version.clone(),
+                                        parent_instance: Some(instance.to_string()),
+                                        parent_id: Some(parent_id),
+                                        parent_execution_id: Some(parent_execution_id),
+                                        execution_id: crate::INITIAL_EXECUTION_ID,
+                                    });
+                                }
+                            }
+                            crate::Action::CallActivity {
+                                scheduling_event_id,
+                                name,
+                                input: act_input,
+                                session_id,
+                                tag,
+                            } => {
+                                if let Some(handle) = turn.owned_activity_handle(*scheduling_event_id) {
+                                    worker_items.push(WorkItem::ActivityExecute {
+                                        instance: instance.to_string(),
+                                        execution_id,
+                                        id: *scheduling_event_id,
+                                        name: name.clone(),
+                                        input: act_input.clone(),
+                                        session_id: session_id.clone(),
+                                        tag: tag.clone(),
+                                        owned: Some(OwnedActivityMetadata {
+                                            handle: handle.to_string(),
+                                            orchestration_name: orchestration_name.to_string(),
+                                            orchestration_version: orchestration_version.clone(),
+                                        }),
+                                    });
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    for (handle_id, reason) in turn.handle_cancels() {
-                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                    if !turn.handle_cancels().is_empty() {
+                        dispatch_explicit_handle_cancels(
+                            instance,
+                            turn.handle_cancels(),
+                            &final_table,
+                            &mut orchestrator_items,
+                            &mut owned_activity_cancels,
+                        );
                     }
 
                     orchestrator_items.push(WorkItem::ContinueAsNew {
@@ -618,21 +725,22 @@ impl Runtime {
                     });
                 }
 
-                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned child not settled
+                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned operation not settled
                 // in this turn's delta, and count untaken results dropped at owner end.
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                // TLA+: docs/formal/activity-handles/ActivityDetach.tla EndBeforeCommit, GiveUp
                 let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
                 let settled_delta = settled_handles_in_delta(history_mgr.delta());
                 let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
                 let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
-                for (handle_id, _kind) in &owner_end.cancels {
-                    let cancel_reason = explicit_cancel_reasons
-                        .get(handle_id.as_str())
-                        .copied()
-                        .unwrap_or("parent canceled")
-                        .to_string();
-                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, cancel_reason));
-                }
+                emit_owner_end_cancels(
+                    instance,
+                    &owner_end,
+                    "parent canceled",
+                    Some(&explicit_cancel_reasons),
+                    &mut orchestrator_items,
+                    &mut owned_activity_cancels,
+                );
                 handle_telemetry.owner_end = Some(owner_end);
 
                 // Notify parent if this is a sub-orchestration
@@ -667,6 +775,7 @@ impl Runtime {
             worker_items,
             orchestrator_items,
             cancelled_activities,
+            owned_activity_cancels,
             result,
             handle_telemetry,
         )
@@ -793,8 +902,8 @@ impl Runtime {
 
         for e in history {
             match &e.kind {
-                // Activities
-                EventKind::ActivityScheduled { .. } => {
+                // Ordinary activities only; owned handles are excluded from ordinary cleanup (03-runtime-design.md §3.3, §11.2)
+                EventKind::ActivityScheduled { handle: None, .. } => {
                     scheduled_activities.push(e.event_id());
                 }
                 EventKind::ActivityCompleted { .. } | EventKind::ActivityFailed { .. } => {
@@ -1024,6 +1133,7 @@ mod tests {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         )
     }

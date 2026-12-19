@@ -172,6 +172,7 @@ pub async fn test_delete_cleans_queues_and_locks<F: ProviderFactory>(factory: &F
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .unwrap();
@@ -1035,6 +1036,7 @@ pub async fn test_stale_activity_after_delete_recreate<F: ProviderFactory>(facto
                         input: "old-input".to_string(),
                         session_id: None,
                         tag: None,
+                        handle: None,
                     },
                 ),
             ],
@@ -1046,6 +1048,7 @@ pub async fn test_stale_activity_after_delete_recreate<F: ProviderFactory>(facto
                 input: "old-input".to_string(),
                 session_id: None,
                 tag: None,
+                owned: None,
             }],
             vec![],
             ExecutionMetadata {
@@ -1136,6 +1139,7 @@ pub async fn test_stale_activity_after_delete_recreate<F: ProviderFactory>(facto
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 2,
                 result: "stale-result-from-old-instance".to_string(),
+                handle: None,
             }),
         )
         .await;

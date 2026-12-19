@@ -21,6 +21,7 @@ fn tagged_activity(instance: &str, id: u64, tag: Option<&str>) -> WorkItem {
         input: "{}".to_string(),
         session_id: None,
         tag: tag.map(|t| t.to_string()),
+        owned: None,
     }
 }
 
@@ -558,6 +559,7 @@ pub async fn test_tag_preserved_through_ack_orchestration_item(factory: &dyn Pro
         input: r#""model-v3""#.to_string(),
         session_id: None,
         tag: Some("gpu".to_string()),
+        owned: None,
     };
     let cpu_activity = WorkItem::ActivityExecute {
         instance: "tag-ack-inst".to_string(),
@@ -567,6 +569,7 @@ pub async fn test_tag_preserved_through_ack_orchestration_item(factory: &dyn Pro
         input: r#""data""#.to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
 
     provider

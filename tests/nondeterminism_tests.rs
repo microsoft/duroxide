@@ -84,6 +84,7 @@ async fn code_swap_triggers_nondeterminism() {
                 execution_id: 1,
                 id: a1_schedule_id,
                 result: serde_json::to_string(&Ok::<String, String>("poke".to_string())).unwrap(),
+                handle: None,
             },
             Some(Duration::ZERO),
         )
@@ -167,6 +168,7 @@ async fn completion_kind_mismatch_triggers_nondeterminism() {
                 execution_id: 1,
                 id: timer_id, // This is a timer ID, but we're sending ActivityCompleted!
                 result: "wrong_kind_result".to_string(),
+                handle: None,
             },
             None,
         )
@@ -235,6 +237,7 @@ async fn unexpected_completion_id_triggers_nondeterminism() {
                 execution_id: 1,
                 id: 999, // This ID was never scheduled by the orchestration
                 result: "unexpected_result".to_string(),
+                handle: None,
             },
             None,
         )
@@ -393,6 +396,7 @@ async fn continue_as_new_with_unconsumed_completion_triggers_nondeterminism() {
         execution_id: 1,
         id: 1,
         result: serde_json::to_string(&Ok::<String, String>("activity_completed".to_string())).unwrap(),
+        handle: None,
     };
     store.enqueue_for_orchestrator(completion, None).await.unwrap();
 
@@ -485,6 +489,7 @@ async fn execution_id_filtering_without_continue_as_new_triggers_nondeterminism(
                 id: 1,
                 result: "different execution result".to_string(),
                 execution_id: 999, // Different execution ID
+                handle: None,
             },
             None,
         )

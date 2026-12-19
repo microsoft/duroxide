@@ -14,7 +14,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::clone_on_ref_ptr)]
 
-use crate::providers::{ExecutionMetadata, ProviderError, ScheduledActivityIdentifier, WorkItem};
+use crate::providers::{ExecutionMetadata, OwnedActivityCancel, ProviderError, ScheduledActivityIdentifier, WorkItem};
 use crate::{Event, EventKind};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +56,7 @@ impl Runtime {
         metadata: &mut ExecutionMetadata,
         worker_items: &mut Vec<WorkItem>,
         orchestrator_items: &mut Vec<WorkItem>,
+        owned_activity_cancels: &mut Vec<OwnedActivityCancel>,
         handle_telemetry: &mut crate::runtime::handles::HandleTurnTelemetry,
         instance: &str,
         execution_id: u64,
@@ -93,6 +94,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                owned_activity_cancels,
                 handle_telemetry,
                 instance,
                 execution_id,
@@ -142,6 +144,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                owned_activity_cancels,
                 handle_telemetry,
                 instance,
                 execution_id,
@@ -186,6 +189,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                owned_activity_cancels,
                 handle_telemetry,
                 instance,
                 execution_id,
@@ -235,6 +239,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                owned_activity_cancels,
                 handle_telemetry,
                 instance,
                 execution_id,
@@ -257,6 +262,7 @@ impl Runtime {
         metadata: &mut ExecutionMetadata,
         worker_items: &mut Vec<WorkItem>,
         orchestrator_items: &mut Vec<WorkItem>,
+        owned_activity_cancels: &mut Vec<OwnedActivityCancel>,
         handle_telemetry: &mut crate::runtime::handles::HandleTurnTelemetry,
         instance: &str,
         execution_id: u64,
@@ -273,6 +279,7 @@ impl Runtime {
 
         worker_items.clear();
         orchestrator_items.clear();
+        owned_activity_cancels.clear();
 
         // Cancel sub-orchestrations started in earlier committed turns that still have
         // no result in committed history or this turn's delta, recording breadcrumbs
@@ -320,24 +327,28 @@ impl Runtime {
             }
         }
 
-        // Rules H22, H23, H24: cancel every pre-turn Running owned child not settled in
+        // Rules H22, H23, H24: cancel every pre-turn Running owned operation not settled in
         // this turn's delta (even if user code released it in this turn before hitting the
         // limit and clearing turn messages). Clear any rollover carry telemetry.
         // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla GiveUp
         {
             use crate::runtime::handles::{
-                HandleKindSpec, HandleTable, SubOrchestrationKind, plan_owner_end, pre_turn_handle_table,
-                settled_handles_in_delta,
+                HandleTable, emit_owner_end_cancels, plan_owner_end, pre_turn_handle_table, settled_handles_in_delta,
             };
             let effective_persisted: &[Event] = if is_continue_as_new { &[] } else { persisted_history };
             let pre_turn = pre_turn_handle_table(effective_persisted, history_mgr.delta());
             let settled_delta = settled_handles_in_delta(history_mgr.delta());
             let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
             let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
-            for (handle_id, _kind) in &owner_end.cancels {
-                orchestrator_items
-                    .push(SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string()));
-            }
+            emit_owner_end_cancels(
+                instance,
+                &owner_end,
+                "parent failed",
+                None,
+                orchestrator_items,
+                owned_activity_cancels,
+            );
             handle_telemetry.carry = None;
             handle_telemetry.owner_end = Some(owner_end);
         }
@@ -575,6 +586,26 @@ impl Runtime {
                             // pinned_version == None means no history yet (brand new instance)
                             // — always compatible, proceed normally.
 
+                            // Rule H42 (03-runtime-design.md §10.1): refuse to run an execution
+                            // with owned activity history, carry, or marked replies if the
+                            // provider no longer reports owned-activity support.
+                            if !rt.history_store.supports_owned_activities()
+                                && crate::runtime::handles::execution_requires_owned_activities(&item)
+                            {
+                                tracing::warn!(
+                                    target: "duroxide::runtime",
+                                    instance = %item.instance,
+                                    execution_id = item.execution_id,
+                                    attempt_count = attempt_count,
+                                    "Execution requires owned activity support, which the provider does not report; abandoning"
+                                );
+                                let _ = rt
+                                    .history_store
+                                    .abandon_orchestration_item(&lock_token, Some(Duration::from_secs(1)), false)
+                                    .await;
+                                continue;
+                            }
+
                             // Spawn lock renewal task for this orchestration. Held as an
                             // abort-on-drop guard so it cannot outlive this task if the
                             // poller is aborted mid-turn.
@@ -726,6 +757,7 @@ impl Runtime {
                         vec![],
                         ExecutionMetadata::default(),
                         vec![],
+                        vec![],
                     )
                     .await
                     .is_ok()
@@ -749,6 +781,7 @@ impl Runtime {
                     vec![],
                     vec![],
                     ExecutionMetadata::default(),
+                    vec![],
                     vec![],
                 )
                 .await;
@@ -857,6 +890,7 @@ impl Runtime {
                     orchestrator_items,
                     ExecutionMetadata::default(),
                     vec![], // cancelled_activities - none for terminal instances
+                    vec![], // owned_activity_cancels - none for terminal instances
                 )
                 .await;
             return;
@@ -894,6 +928,7 @@ impl Runtime {
             mut worker_items,
             mut orchestrator_items,
             select_cancelled_activities,
+            mut owned_activity_cancels,
             execution_id_for_ack,
             mut handle_telemetry,
         ) = if workitem_reader.has_orchestration_name() {
@@ -910,7 +945,7 @@ impl Runtime {
                 .await;
 
             match result {
-                Ok((wi, oi, cancels, telemetry)) => {
+                Ok((wi, oi, cancels, owned_cancels, telemetry)) => {
                     // Handler resolved successfully - now record metrics
                     tracing::debug!(
                         target: "duroxide::runtime",
@@ -936,7 +971,7 @@ impl Runtime {
                         self.increment_active_orchestrations();
                     }
 
-                    (wi, oi, cancels, execution_id_to_use, telemetry)
+                    (wi, oi, cancels, owned_cancels, execution_id_to_use, telemetry)
                 }
                 Err(OrchestrationProcessingError::UnregisteredOrchestration) => {
                     // Orchestration not registered - abandon with exponential backoff
@@ -971,6 +1006,7 @@ impl Runtime {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
                 execution_id_to_use,
                 crate::runtime::handles::HandleTurnTelemetry::default(),
             )
@@ -994,6 +1030,7 @@ impl Runtime {
                 &mut metadata,
                 &mut worker_items,
                 &mut orchestrator_items,
+                &mut owned_activity_cancels,
                 &mut handle_telemetry,
                 instance,
                 execution_id_for_ack,
@@ -1232,6 +1269,7 @@ impl Runtime {
                 orchestrator_items,
                 metadata,
                 cancelled_activities,
+                owned_activity_cancels,
             )
             .await
         {
@@ -1302,17 +1340,23 @@ impl Runtime {
                     }
                 }
 
-                // Rules H22, H23, H24: cancel every Running owned child from durable pre-turn state
+                // Rules H22, H23, H24: cancel every Running owned operation from durable pre-turn state
                 // (including carried handles preserved on E2's OrchestrationStarted).
                 // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+                // TLA+: docs/formal/activity-handles/ActivityDetach.tla GiveUp
+                let mut fallback_owned_activity_cancels: Vec<OwnedActivityCancel> = Vec::new();
                 let fallback_owner_end = {
-                    use crate::runtime::handles::{HandleKindSpec, HandleTable, SubOrchestrationKind, plan_owner_end};
+                    use crate::runtime::handles::{HandleTable, emit_owner_end_cancels, plan_owner_end};
                     let pre_turn = HandleTable::fold_history(failure_history_mgr.full_history_iter());
                     let plan = plan_owner_end(&pre_turn, &pre_turn, &std::collections::HashSet::new());
-                    for (handle_id, _kind) in &plan.cancels {
-                        fallback_orchestrator_items
-                            .push(SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string()));
-                    }
+                    emit_owner_end_cancels(
+                        instance,
+                        &plan,
+                        "parent failed",
+                        None,
+                        &mut fallback_orchestrator_items,
+                        &mut fallback_owned_activity_cancels,
+                    );
                     plan
                 };
 
@@ -1357,6 +1401,7 @@ impl Runtime {
                         fallback_orchestrator_items,
                         failure_metadata,
                         vec![], // cancelled_activities - none for failure commits
+                        fallback_owned_activity_cancels,
                     )
                     .await
                 {
@@ -1397,6 +1442,7 @@ impl Runtime {
     ///
     /// Returns `Err(UnregisteredOrchestration)` if the handler is not found in the registry,
     /// which the caller should handle by abandoning with backoff for rolling deployment support.
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) async fn resolve_and_execute_orchestration_handler(
         self: &Arc<Self>,
         instance: &str,
@@ -1410,6 +1456,7 @@ impl Runtime {
             Vec<WorkItem>,
             Vec<WorkItem>,
             Vec<ScheduledActivityIdentifier>,
+            Vec<OwnedActivityCancel>,
             crate::runtime::handles::HandleTurnTelemetry,
         ),
         OrchestrationProcessingError,
@@ -1417,6 +1464,7 @@ impl Runtime {
         let mut worker_items = Vec::new();
         let mut orchestrator_items = Vec::new();
         let mut cancelled_activities = Vec::new();
+        let mut owned_activity_cancels = Vec::new();
 
         // Resolve handler once - use provided version or resolve from registry policy
         let resolved_handler = if let Some(v_str) = &workitem_reader.version {
@@ -1491,6 +1539,7 @@ impl Runtime {
             exec_worker_items,
             exec_orchestrator_items,
             exec_cancelled_activities,
+            exec_owned_activity_cancels,
             _result,
             handle_telemetry,
         ) = Arc::clone(self)
@@ -1511,8 +1560,15 @@ impl Runtime {
         worker_items.extend(exec_worker_items);
         orchestrator_items.extend(exec_orchestrator_items);
         cancelled_activities.extend(exec_cancelled_activities);
+        owned_activity_cancels.extend(exec_owned_activity_cancels);
 
-        Ok((worker_items, orchestrator_items, cancelled_activities, handle_telemetry))
+        Ok((
+            worker_items,
+            orchestrator_items,
+            cancelled_activities,
+            owned_activity_cancels,
+            handle_telemetry,
+        ))
     }
 
     /// Acknowledge an orchestration item with changes, using smart retry logic based on ProviderError
@@ -1528,6 +1584,7 @@ impl Runtime {
         orchestrator_items: Vec<WorkItem>,
         metadata: ExecutionMetadata,
         cancelled_activities: Vec<ScheduledActivityIdentifier>,
+        owned_activity_cancels: Vec<OwnedActivityCancel>,
     ) -> Result<(), ProviderError> {
         // Invariant: pinned_duroxide_version may only be set on the first turn of an
         // execution, when OrchestrationStarted is in the history delta. The provider
@@ -1555,7 +1612,7 @@ impl Runtime {
         let ack_result = loop {
             match self
                 .history_store
-                .ack_orchestration_item(
+                .ack_orchestration_item_with_owned_cancels(
                     lock_token,
                     execution_id,
                     history_delta.clone(),
@@ -1563,6 +1620,7 @@ impl Runtime {
                     orchestrator_items.clone(),
                     metadata.clone(),
                     cancelled_activities.clone(),
+                    owned_activity_cancels.clone(),
                 )
                 .await
             {
@@ -1695,6 +1753,7 @@ impl Runtime {
                     vec![],
                     vec![],
                     metadata,
+                    vec![],
                     vec![],
                 )
                 .await;
@@ -1857,14 +1916,16 @@ impl Runtime {
             pinned_duroxide_version,
         };
 
-        let mut orchestrator_items: Vec<WorkItem> = poison_owner_end
-            .cancels
-            .iter()
-            .map(|(handle_id, _kind)| {
-                use crate::runtime::handles::{HandleKindSpec, SubOrchestrationKind};
-                SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string())
-            })
-            .collect();
+        let mut orchestrator_items: Vec<WorkItem> = Vec::new();
+        let mut poison_owned_activity_cancels: Vec<OwnedActivityCancel> = Vec::new();
+        crate::runtime::handles::emit_owner_end_cancels(
+            &item.instance,
+            &poison_owner_end,
+            "parent failed",
+            None,
+            &mut orchestrator_items,
+            &mut poison_owned_activity_cancels,
+        );
 
         // If this is a sub-orchestration, notify parent of failure
         if let Some((parent_instance, parent_execution_id, parent_id)) = parent_link {
@@ -1895,6 +1956,7 @@ impl Runtime {
                 orchestrator_items,
                 metadata,
                 vec![], // cancelled_activities - none for poison message handling
+                poison_owned_activity_cancels,
             )
             .await
             .is_ok()

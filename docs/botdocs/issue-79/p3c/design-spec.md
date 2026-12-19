@@ -135,9 +135,31 @@ Only the transaction that deletes the row enqueues a marked reply; the loser enq
 
 | Relaxed rule | Why needed | Exact edits made | Approval |
 |---|---|---|---|
-| `existing-test-edit` (struct literals) | Adding optional `handle` / `owned` / `schedule_id` fields from `03-runtime-design.md` §2 to `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` causes compile errors at existing struct literals. | Added `<field>: None` only (zero assertion or behavior changes) across existing test, validation, and fixture struct literals. Exact file counts are updated after implementation. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (struct literals) | Adding optional `handle` / `owned` / `schedule_id` fields from `03-runtime-design.md` §2 to `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` causes compile errors at existing struct literals. | Added `<field>: None` only (zero assertion or behavior changes) across 33 existing files (169 sites total; file counts below). Registered 2 new validation tests in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
 | `existing-test-edit` (`p3a` activity gap test) | `tests/handle_tests.rs` `detach_refuses_explicit_id_and_unsupported_kind_and_starts_nothing` explicitly tested `p3a`'s declared activity gap (`schedule_activity(...).detach_handle() == Err(KindNotSupported)`). | Updated that one call to `schedule_activity("SideEffect", "in").map(\|r\| r.map(\|s\| s.len())).detach_handle() == Err(NotDetachable(Mapped))`, keeping all existing assertions (`activity_runs == 0`, zero history events). | Extended approval by `@affandar`, 2026-12-18 20:51 PST ("Allow it and extend the approval"). |
 | `documented-limit` | `0.4.0` minor source break for literal builders of the changed `EventKind`, `WorkItem`, and `CarriedHandle` variants, plus additive `HandleKind::Activity` and `DurableHandleError::Empty`. | Documented every changed and new variant under What This Adds below and in the `0.4.0` section of `docs/migration-guide.md`. JSON stays byte-identical when fields are `None`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+
+Struct-literal `<field>: None` completion counts across existing files (169 sites across 33 files):
+
+| File | Sites | File | Sites |
+|---|---:|---|---:|
+| `src/provider_validation/atomicity.rs` | 8 | `tests/capability_filtering_tests.rs` | 1 |
+| `src/provider_validation/cancellation.rs` | 20 | `tests/continue_as_new_tests.rs` | 2 |
+| `src/provider_validation/deletion.rs` | 4 | `tests/handle_serde_tests.rs` | 4 |
+| `src/provider_validation/error_handling.rs` | 1 | `tests/nondeterminism_tests.rs` | 5 |
+| `src/provider_validation/handles.rs` | 3 | `tests/poison_disposition_tests.rs` | 2 |
+| `src/provider_validation/instance_locking.rs` | 8 | `tests/poison_message_tests.rs` | 2 |
+| `src/provider_validation/lock_expiration.rs` | 11 | `tests/provider_atomic_tests.rs` | 5 |
+| `src/provider_validation/management.rs` | 2 | `tests/reliability_tests.rs` | 1 |
+| `src/provider_validation/multi_execution.rs` | 4 | `tests/replay_engine/action_to_event.rs` | 4 |
+| `src/provider_validation/poison_message.rs` | 13 | `tests/replay_engine/completion_messages.rs` | 1 |
+| `src/provider_validation/queue_semantics.rs` | 13 | `tests/replay_engine/helpers.rs` | 5 |
+| `src/provider_validation/race_replay.rs` | 7 | `tests/replay_engine/history_corruption.rs` | 2 |
+| `src/provider_validation/sessions.rs` | 4 | `tests/replay_poll_rule_tests.rs` | 2 |
+| `src/provider_validation/tag_filtering.rs` | 3 | `tests/scenarios/version_replay_bug.rs` | 9 |
+| `tests/activity_admission_tests.rs` | 1 | `tests/sqlite_tests.rs` | 16 |
+| `tests/can_abandon_failure.rs` | 1 | `tests/tag_serde_tests.rs` | 4 |
+| `tests/cancellation_corner_cases.rs` | 1 | **Total** | **169** |
 
 ---
 

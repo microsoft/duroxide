@@ -210,6 +210,7 @@ async fn stale_only_batch_waits_for_the_can_start() {
         execution_id: 1,
         id: 99,
         result: "stale".into(),
+        handle: None,
     };
     seed_waiting_can(provider.as_ref(), instance, "Transition", stale).await;
     enqueue_successor(

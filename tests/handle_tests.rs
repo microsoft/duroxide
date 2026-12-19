@@ -417,10 +417,12 @@ async fn detach_refuses_explicit_id_and_unsupported_kind_and_starts_nothing() {
                 Err(DurableHandleError::NotDetachable(NotDetachable::ExplicitInstanceId))
             );
 
-            // Unsupported kinds in p3a: activity, timer, external wait, queue dequeue
+            // Refused activity (user-mapped) and unsupported kinds: timer, external wait, queue dequeue
             assert_eq!(
-                ctx.schedule_activity("SideEffect", "in").detach_handle(),
-                Err(DurableHandleError::NotDetachable(NotDetachable::KindNotSupported))
+                ctx.schedule_activity("SideEffect", "in")
+                    .map(|r| r.map(|s| s.len()))
+                    .detach_handle(),
+                Err(DurableHandleError::NotDetachable(NotDetachable::Mapped))
             );
             assert_eq!(
                 ctx.schedule_timer(Duration::from_secs(10)).detach_handle(),

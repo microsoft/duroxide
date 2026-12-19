@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 
 use super::handles::{
     HANDLE_WIRE_BASE, HandleKind, HandleKindSpec, HandleTable, SettleDisposition, SubOrchestrationKind,
+    history_requires_owned_activities,
 };
 use super::task_safety::{UserOperation, dispose_user_payload};
 
@@ -39,6 +40,16 @@ enum ReplayPollPolicy {
     Legacy,
     /// 0.4.0+ (rule H30): poll after each fully matched command group, never inside a group.
     GroupBoundary,
+}
+
+/// One explicit handle cancellation emitted by user code in the current turn.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingHandleCancel {
+    pub(crate) handle: String,
+    pub(crate) reason: String,
+    /// `true` for `cancel_handle` (keep record; activity cancel queues a marked reply if it
+    /// deletes the row); `false` for `release_handle` (delete silently without queuing a reply).
+    pub(crate) retain_reply: bool,
 }
 
 /// Result of executing an orchestration turn
@@ -101,11 +112,20 @@ pub struct ReplayEngine {
     /// detached in this turn.
     owned_start_handles: HashMap<u64, (String, (u64, u64))>,
 
-    /// Explicit `(handle_id, reason)` cancellations emitted in this turn (`cancel_handle` / `release_handle`).
-    handle_cancels: Vec<(String, String)>,
+    /// Scheduling event_id -> handle_id for owned activities detached in this turn.
+    owned_activity_handles: HashMap<u64, String>,
 
-    /// Number of unmatched handle replies dropped during `prep_completions` (rule H26).
+    /// Explicit handle cancellations emitted in this turn (`cancel_handle` / `release_handle`).
+    handle_cancels: Vec<PendingHandleCancel>,
+
+    /// Number of unmatched child handle replies dropped during `prep_completions` (rule H26).
     unmatched_handle_replies: u64,
+
+    /// Number of unmatched activity handle replies dropped during `prep_completions` (rule H26).
+    unmatched_activity_replies: u64,
+
+    /// Whether the provider supports owned activity handles (rule H42).
+    owned_activities_supported: bool,
 
     /// Total number of commands converted during this turn (including handle commands),
     /// used by `run_quiescence_loop` to detect whether the last poll emitted new work.
@@ -131,10 +151,19 @@ impl ReplayEngine {
             persisted_history_len: persisted_len,
             kv_snapshot: std::collections::HashMap::new(),
             owned_start_handles: HashMap::new(),
+            owned_activity_handles: HashMap::new(),
             handle_cancels: Vec::new(),
             unmatched_handle_replies: 0,
+            unmatched_activity_replies: 0,
+            owned_activities_supported: true,
             converted_commands_count: 0,
         }
+    }
+
+    /// Configure whether the backing provider supports owned activity handles (rule H42).
+    pub fn with_owned_activities_supported(mut self, supported: bool) -> Self {
+        self.owned_activities_supported = supported;
+        self
     }
 
     /// Set the number of events in baseline_history that were actually persisted.
@@ -172,9 +201,80 @@ impl ReplayEngine {
         let mut routing_view = HandleTable::fold_history(self.baseline_history.iter().chain(self.history_delta.iter()));
 
         for msg in messages {
-            // Handle replies (parent_id >= 2^52) are tested BEFORE execution-id, duplicate,
-            // and ordinary schedule-kind checks (03-runtime-design.md §5, rules H25-H27).
+            // Owned replies are tested BEFORE execution-id, duplicate, and ordinary schedule-kind
+            // checks (03-runtime-design.md §5, rules H25-H27, H39).
+            // TLA+: docs/formal/activity-handles/ActivityDetach.tla Deliver, ReceiveOther
             match &msg {
+                WorkItem::ActivityCompleted {
+                    instance: msg_instance,
+                    execution_id: msg_exec,
+                    id: msg_id,
+                    handle: Some(handle_id),
+                    ..
+                }
+                | WorkItem::ActivityFailed {
+                    instance: msg_instance,
+                    execution_id: msg_exec,
+                    id: msg_id,
+                    handle: Some(handle_id),
+                    ..
+                } => {
+                    let handle_id = handle_id.clone();
+                    match routing_view.settle_activity_disposition(
+                        &self.instance,
+                        &handle_id,
+                        msg_instance,
+                        *msg_exec,
+                        *msg_id,
+                    ) {
+                        SettleDisposition::Settle => {
+                            // Rule H11/H40/H41: owned activity failures (including cancellation and
+                            // poison) settle as data and never abort the owner turn.
+                            let outcome = match msg {
+                                WorkItem::ActivityCompleted { result, .. } => HandleOutcome::Completed { result },
+                                WorkItem::ActivityFailed { details, .. } => HandleOutcome::Failed { details },
+                                _ => unreachable!(),
+                            };
+                            let event_id = self.next_event_id;
+                            self.next_event_id += 1;
+                            self.history_delta.push(Event::with_event_id(
+                                event_id,
+                                &self.instance,
+                                self.execution_id,
+                                None,
+                                EventKind::HandleSettled {
+                                    handle: handle_id.clone(),
+                                    outcome: outcome.clone(),
+                                },
+                            ));
+                            routing_view.mark_settled(&handle_id, outcome);
+                        }
+                        SettleDisposition::Duplicate => {
+                            debug!(
+                                instance = %self.instance,
+                                handle = %handle_id,
+                                "dropping duplicate owned activity handle reply"
+                            );
+                        }
+                        SettleDisposition::UnmatchedReleased => {
+                            debug!(
+                                instance = %self.instance,
+                                handle = %handle_id,
+                                "dropping unmatched activity reply for handle released in this execution"
+                            );
+                            self.unmatched_activity_replies += 1;
+                        }
+                        SettleDisposition::UnmatchedMissing => {
+                            warn!(
+                                instance = %self.instance,
+                                handle = %handle_id,
+                                "dropping unmatched owned activity handle reply"
+                            );
+                            self.unmatched_activity_replies += 1;
+                        }
+                    }
+                    continue;
+                }
                 WorkItem::SubOrchCompleted {
                     parent_execution_id,
                     parent_id,
@@ -314,9 +414,9 @@ impl ReplayEngine {
                         continue;
                     }
                     match &e.kind {
-                        EventKind::ActivityScheduled { .. } => return Some("activity"),
+                        EventKind::ActivityScheduled { handle: None, .. } => return Some("activity"),
                         EventKind::TimerCreated { .. } => return Some("timer"),
-                        EventKind::SubOrchestrationScheduled { .. } => return Some("suborchestration"),
+                        EventKind::SubOrchestrationScheduled { handle: None, .. } => return Some("suborchestration"),
                         _ => {}
                     }
                 }
@@ -325,6 +425,19 @@ impl ReplayEngine {
             let mut nd_err: Option<crate::ErrorDetails> = None;
             match &msg {
                 WorkItem::ActivityCompleted { id, .. } | WorkItem::ActivityFailed { id, .. } => {
+                    // An ordinary (unmarked) reply targeting an owned activity schedule is dropped
+                    // rather than failing the owner or completing the handle (03-runtime-design.md §5).
+                    let targets_owned_handle = self.baseline_history.iter().chain(self.history_delta.iter()).any(|e| {
+                        e.event_id == *id && matches!(&e.kind, EventKind::ActivityScheduled { handle: Some(_), .. })
+                    });
+                    if targets_owned_handle {
+                        warn!(
+                            instance = %self.instance,
+                            activity_id = *id,
+                            "dropping ordinary activity reply targeting owned handle schedule"
+                        );
+                        continue;
+                    }
                     match schedule_kind(id) {
                         Some("activity") => {}
                         Some(other) => {
@@ -736,8 +849,16 @@ impl ReplayEngine {
             _ => ReplayPollPolicy::Legacy,
         };
         let handles_enabled = matches!(&pinned_version, Some(version) if *version >= DURABLE_HANDLES_SINCE);
+        if !self.owned_activities_supported && history_requires_owned_activities(&working_history) {
+            return TurnResult::Failed(crate::ErrorDetails::Infrastructure {
+                operation: "owned_activities_capability".to_string(),
+                message: "execution requires owned activity support, which the provider does not support".to_string(),
+                retryable: false,
+            });
+        }
         ctx.set_race_cancellation_policy(race_cancellation_policy);
         ctx.set_handles_enabled(handles_enabled);
+        ctx.set_owned_activities_enabled(handles_enabled && self.owned_activities_supported);
         // TLA+: docs/formal/durable-handles/HandleReplay.tla HistorySeed, LoadedSeed
         ctx.set_handle_seed(HandleTable::first_seed_in_history(working_history.iter()));
 
@@ -1112,19 +1233,47 @@ impl ReplayEngine {
                 }
             }
 
-            EventKind::ActivityScheduled { name, input: inp, .. } => {
-                self.match_and_bind_schedule(
-                    ctx,
-                    emitted_actions,
-                    open_schedules,
-                    schedule_kinds,
-                    event,
-                    ActionKind::Activity {
-                        name: name.clone(),
-                        input: inp.clone(),
-                    },
-                )?;
-                matched_command = true;
+            EventKind::ActivityScheduled {
+                name,
+                input: inp,
+                handle,
+                ..
+            } => {
+                if let Some(handle_id) = handle {
+                    // Owned activity: validate exact mark, handle id, name, input, session_id,
+                    // and tag without inserting into ordinary `open_schedules` (03-runtime-design.md §9.1).
+                    let (token, cmd) = match emitted_actions.pop_front() {
+                        Some(a) => a,
+                        None => {
+                            return Err(TurnResult::Failed(nondeterminism_error(
+                                "history schedule but no emitted action",
+                            )));
+                        }
+                    };
+                    if !command_matches_event_kind(&cmd, &event.kind) {
+                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
+                            "schedule mismatch: action={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&event.kind)
+                        ))));
+                    }
+                    ctx.bind_token(token, event.event_id());
+                    ctx.set_handle_schedule_id(handle_id, event.event_id());
+                    matched_command = true;
+                } else {
+                    self.match_and_bind_schedule(
+                        ctx,
+                        emitted_actions,
+                        open_schedules,
+                        schedule_kinds,
+                        event,
+                        ActionKind::Activity {
+                            name: name.clone(),
+                            input: inp.clone(),
+                        },
+                    )?;
+                    matched_command = true;
+                }
             }
             EventKind::TimerCreated { fire_at_ms } => {
                 self.match_and_bind_schedule(
@@ -1585,6 +1734,37 @@ impl ReplayEngine {
                     self.owned_start_handles.insert(event_id, (handle, wire_ids));
                     self.pending_actions.push(updated_action);
                 }
+                EmittedCommand::OwnedActivity { action, handle } => {
+                    ctx.bind_token(token, event_id);
+                    ctx.set_handle_schedule_id(&handle, event_id);
+                    let updated_action = update_action_event_id(action, self.execution_id, event_id);
+                    if let crate::Action::CallActivity {
+                        name,
+                        input,
+                        session_id,
+                        tag,
+                        ..
+                    } = &updated_action
+                    {
+                        let event = Event::with_event_id(
+                            event_id,
+                            &self.instance,
+                            self.execution_id,
+                            None,
+                            EventKind::ActivityScheduled {
+                                name: name.clone(),
+                                input: input.clone(),
+                                session_id: session_id.clone(),
+                                tag: tag.clone(),
+                                handle: Some(handle.clone()),
+                            },
+                        );
+                        synthetic_events.push(event.clone());
+                        self.history_delta.push(event);
+                    }
+                    self.owned_activity_handles.insert(event_id, handle);
+                    self.pending_actions.push(updated_action);
+                }
                 EmittedCommand::CancelHandle { handle, reason } => {
                     let event = Event::with_event_id(
                         event_id,
@@ -1598,7 +1778,11 @@ impl ReplayEngine {
                     );
                     synthetic_events.push(event.clone());
                     self.history_delta.push(event);
-                    self.handle_cancels.push((handle, reason));
+                    self.handle_cancels.push(PendingHandleCancel {
+                        handle,
+                        reason,
+                        retain_reply: true,
+                    });
                 }
                 EmittedCommand::ReleaseHandle {
                     handle,
@@ -1618,7 +1802,11 @@ impl ReplayEngine {
                     synthetic_events.push(event.clone());
                     self.history_delta.push(event);
                     if send_cancel {
-                        self.handle_cancels.push((handle, "handle released".to_string()));
+                        self.handle_cancels.push(PendingHandleCancel {
+                            handle,
+                            reason: "handle released".to_string(),
+                            retain_reply: false,
+                        });
                     }
                 }
             }
@@ -1850,7 +2038,7 @@ impl ReplayEngine {
                 [..self.persisted_history_len]
                 .iter()
                 .filter_map(|e| match &e.kind {
-                    EventKind::ActivityScheduled { .. } => Some(e.event_id()),
+                    EventKind::ActivityScheduled { handle: None, .. } => Some(e.event_id()),
                     _ => None,
                 })
                 .collect();
@@ -2134,9 +2322,14 @@ impl ReplayEngine {
         &self.cancelled_sub_orchestration_ids
     }
 
-    /// Number of unmatched handle replies dropped during `prep_completions` (rule H26).
+    /// Number of unmatched child handle replies dropped during `prep_completions` (rule H26).
     pub fn unmatched_handle_replies(&self) -> u64 {
         self.unmatched_handle_replies
+    }
+
+    /// Number of unmatched activity handle replies dropped during `prep_completions` (rule H26).
+    pub fn unmatched_activity_replies(&self) -> u64 {
+        self.unmatched_activity_replies
     }
 
     /// Wire `(parent_execution_id, parent_id)` if `scheduling_event_id` is an owned sub-orchestration
@@ -2147,8 +2340,15 @@ impl ReplayEngine {
             .map(|(_, wire)| *wire)
     }
 
-    /// Handle cancellations `(handle_id, reason)` emitted in this turn.
-    pub(crate) fn handle_cancels(&self) -> &[(String, String)] {
+    /// Handle id if `scheduling_event_id` is an owned activity detached in this turn.
+    pub(crate) fn owned_activity_handle(&self, scheduling_event_id: u64) -> Option<&str> {
+        self.owned_activity_handles
+            .get(&scheduling_event_id)
+            .map(String::as_str)
+    }
+
+    /// Handle cancellations emitted in this turn.
+    pub(crate) fn handle_cancels(&self) -> &[PendingHandleCancel] {
         &self.handle_cancels
     }
 
@@ -2241,6 +2441,7 @@ fn action_to_event(action: &Action, instance: &str, execution_id: u64, event_id:
             input: input.clone(),
             session_id: session_id.clone(),
             tag: tag.clone(),
+            handle: None,
         },
         Action::CreateTimer { fire_at_ms, .. } => EventKind::TimerCreated {
             fire_at_ms: *fire_at_ms,
@@ -2391,7 +2592,7 @@ fn format_command_for_mismatch(cmd: &EmittedCommand) -> String {
 }
 
 /// Format an `EventKind` for nondeterminism diagnostics, preserving exact
-/// pre-0.4.0 debug formatting when `SubOrchestrationScheduled.handle` is `None` (rule H34).
+/// pre-0.4.0 debug formatting when `handle` is `None` (rule H34).
 fn format_event_kind_for_mismatch(kind: &EventKind) -> String {
     match kind {
         EventKind::SubOrchestrationScheduled {
@@ -2400,6 +2601,15 @@ fn format_event_kind_for_mismatch(kind: &EventKind) -> String {
             input,
             handle: None,
         } => format!("SubOrchestrationScheduled {{ name: {name:?}, instance: {instance:?}, input: {input:?} }}"),
+        EventKind::ActivityScheduled {
+            name,
+            input,
+            session_id,
+            tag,
+            handle: None,
+        } => format!(
+            "ActivityScheduled {{ name: {name:?}, input: {input:?}, session_id: {session_id:?}, tag: {tag:?} }}"
+        ),
         other => format!("{other:?}"),
     }
 }
@@ -2424,6 +2634,26 @@ fn command_matches_event_kind(cmd: &EmittedCommand, event_kind: &EventKind) -> b
                 handle: Some(eh),
             },
         ) => name == en && input == ei && instance == e_inst && handle == eh,
+        (
+            EmittedCommand::OwnedActivity {
+                action:
+                    Action::CallActivity {
+                        name,
+                        input,
+                        session_id,
+                        tag,
+                        ..
+                    },
+                handle,
+            },
+            EventKind::ActivityScheduled {
+                name: en,
+                input: ei,
+                session_id: es,
+                tag: et,
+                handle: Some(eh),
+            },
+        ) => name == en && input == ei && session_id == es && tag == et && handle == eh,
         // Reason text is not compared on HandleCancelRequested (03-runtime-design.md §9.1).
         (EmittedCommand::CancelHandle { handle, .. }, EventKind::HandleCancelRequested { handle: eh, .. }) => {
             handle == eh
@@ -2452,6 +2682,7 @@ fn action_matches_event_kind(action: &Action, event_kind: &EventKind) -> bool {
                 input: ei,
                 session_id: es,
                 tag: et,
+                handle: None,
             },
         ) => name == en && input == ei && session_id == es && tag == et,
 

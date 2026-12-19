@@ -14,8 +14,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::HandleKind as PublicHandleKind;
-use crate::providers::WorkItem;
-use crate::{CarriedHandle, CarriedState, Event, EventKind, HandleOutcome, NotDetachable, ScheduleKind};
+use crate::providers::{OrchestrationItem, OwnedActivityCancel, WorkItem};
+use crate::{
+    AppErrorKind, CarriedHandle, CarriedState, DurableHandle, ErrorDetails, Event, EventKind, HandleOutcome,
+    NotDetachable, ScheduleKind,
+};
 
 /// Lower bound for the random handle id seed (`2^62`).
 pub(crate) const HANDLE_SEED_MIN: u64 = 1u64 << 62;
@@ -39,6 +42,7 @@ pub(crate) const MAX_HANDLE_EXECUTION: u64 = (1u64 << 32) - 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum HandleKind {
     SubOrchestration,
+    Activity,
     #[cfg(test)]
     TestOther,
 }
@@ -47,6 +51,7 @@ impl From<PublicHandleKind> for HandleKind {
     fn from(kind: PublicHandleKind) -> Self {
         match kind {
             PublicHandleKind::SubOrchestration => HandleKind::SubOrchestration,
+            PublicHandleKind::Activity => HandleKind::Activity,
         }
     }
 }
@@ -56,6 +61,7 @@ impl HandleKind {
     pub(crate) const fn tag(self) -> &'static str {
         match self {
             HandleKind::SubOrchestration => "sub",
+            HandleKind::Activity => "act",
             #[cfg(test)]
             HandleKind::TestOther => "oth",
         }
@@ -65,6 +71,7 @@ impl HandleKind {
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         match tag {
             "sub" => Some(HandleKind::SubOrchestration),
+            "act" => Some(HandleKind::Activity),
             #[cfg(test)]
             "oth" => Some(HandleKind::TestOther),
             _ => None,
@@ -75,6 +82,7 @@ impl HandleKind {
     pub(crate) fn to_public(self) -> Option<PublicHandleKind> {
         match self {
             HandleKind::SubOrchestration => Some(PublicHandleKind::SubOrchestration),
+            HandleKind::Activity => Some(PublicHandleKind::Activity),
             #[cfg(test)]
             HandleKind::TestOther => None,
         }
@@ -177,6 +185,109 @@ impl HandleKindSpec for SubOrchestrationKind {
             reason,
         }
     }
+}
+
+/// Kind specification for owned activities (rules H38-H42; 03-runtime-design.md §3.3).
+pub(crate) struct ActivityKind;
+
+impl HandleKindSpec for ActivityKind {
+    fn kind(&self) -> HandleKind {
+        HandleKind::Activity
+    }
+
+    fn check_detach(
+        &self,
+        schedule_kind: &ScheduleKind,
+        _explicit_instance_id: bool,
+        user_mapped: bool,
+    ) -> Result<(), NotDetachable> {
+        if !matches!(schedule_kind, ScheduleKind::Activity { .. }) {
+            return Err(NotDetachable::KindNotSupported);
+        }
+        if user_mapped {
+            return Err(NotDetachable::Mapped);
+        }
+        Ok(())
+    }
+
+    fn encode_start_wire(&self, _seed: u64, execution: u64, position: u64) -> (u64, u64) {
+        // Activities keep their real (execution_id, scheduling_event_id) on the wire
+        // and carry the full handle id in `ActivityExecute.owned`.
+        (execution, position)
+    }
+
+    fn decode_reply_wire(&self, _owner: &str, _wire_exec: u64, _wire_id: u64) -> Option<String> {
+        // Activity replies carry the full handle id explicitly in `handle`.
+        None
+    }
+
+    fn build_cancel_work_item(&self, _handle_id: &str, _reason: String) -> WorkItem {
+        unreachable!("owned activities cancel via OwnedActivityCancel, not CancelInstance")
+    }
+}
+
+/// Build an [`OwnedActivityCancel`] from a handle id and its original schedule id (rule H40).
+///
+/// When `cancel_reason` is `Some(reason)`, attaches the marked `WorkItem::ActivityFailed`
+/// (`AppErrorKind::Cancelled`) reply to be enqueued atomically if the work row is deleted.
+/// When `None`, deletes silently (`release_handle` or owner termination).
+// TLA+: docs/formal/activity-handles/ActivityDetach.tla CancelHandle, GiveUp
+pub(crate) fn build_owned_activity_cancel(
+    owner: &str,
+    handle_id: &str,
+    schedule_id: u64,
+    cancel_reason: Option<String>,
+) -> Option<OwnedActivityCancel> {
+    let parsed = parse_handle_id(handle_id)?;
+    if parsed.kind != HandleKind::Activity || parsed.owner != owner {
+        return None;
+    }
+    let cancel_reply = cancel_reason.map(|reason| WorkItem::ActivityFailed {
+        instance: owner.to_string(),
+        execution_id: parsed.execution,
+        id: schedule_id,
+        details: ErrorDetails::Application {
+            kind: AppErrorKind::Cancelled { reason },
+            message: String::new(),
+            retryable: false,
+        },
+        handle: Some(handle_id.to_string()),
+    });
+    Some(OwnedActivityCancel {
+        instance: owner.to_string(),
+        execution_id: parsed.execution,
+        activity_id: schedule_id,
+        handle: handle_id.to_string(),
+        cancel_reply,
+    })
+}
+
+/// Returns `true` if `history` contains any owned activity schedule or carried activity record.
+pub(crate) fn history_requires_owned_activities(history: &[Event]) -> bool {
+    history.iter().any(|e| match &e.kind {
+        EventKind::ActivityScheduled { handle: Some(_), .. } => true,
+        EventKind::OrchestrationStarted {
+            carried_handles: Some(carried),
+            ..
+        } => carried.iter().any(|c| c.kind == PublicHandleKind::Activity),
+        _ => false,
+    })
+}
+
+/// Returns `true` if a fetched orchestration batch requires owned-activity provider support
+/// (rule H42; 03-runtime-design.md §10.1).
+pub(crate) fn execution_requires_owned_activities(item: &OrchestrationItem) -> bool {
+    if history_requires_owned_activities(&item.history) {
+        return true;
+    }
+    item.messages.iter().any(|msg| match msg {
+        WorkItem::ActivityCompleted { handle: Some(_), .. } | WorkItem::ActivityFailed { handle: Some(_), .. } => true,
+        WorkItem::ContinueAsNew {
+            carried_handles: Some(carried),
+            ..
+        } => carried.iter().any(|c| c.kind == PublicHandleKind::Activity),
+        _ => false,
+    })
 }
 
 /// Draw a uniform random seed in `[2^62, 2^63 - 1]` with 62 independent random bits (rule H2).
@@ -348,7 +459,18 @@ impl HandleRecordState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandleRecord {
     pub(crate) kind: HandleKind,
+    /// Original `ActivityScheduled` event_id for owned activities (`None` for children).
+    pub(crate) schedule_id: Option<u64>,
     pub(crate) state: HandleRecordState,
+}
+
+/// Result of polling `wait_on_any` against the code-view `HandleTable` (rules H43-H46).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandleAnyPoll {
+    Empty,
+    Unknown,
+    Pending,
+    Ready(usize),
 }
 
 /// Outcome of routing a reply against the routing view of `HandleTable`.
@@ -414,6 +536,10 @@ impl HandleTable {
                 EventKind::SubOrchestrationScheduled {
                     handle: Some(handle_id),
                     ..
+                }
+                | EventKind::ActivityScheduled {
+                    handle: Some(handle_id),
+                    ..
                 } => {
                     if let Some(parsed) = parse_handle_id(handle_id) {
                         return Some(parsed.seed);
@@ -432,13 +558,22 @@ impl HandleTable {
             let kind = HandleKind::from(entry.kind);
             match self.records.get_mut(&entry.id) {
                 Some(existing) => {
+                    if existing.schedule_id.is_none() {
+                        existing.schedule_id = entry.schedule_id;
+                    }
                     if incoming.rank() > existing.state.rank() {
                         existing.state = incoming;
                     }
                 }
                 None => {
-                    self.records
-                        .insert(entry.id.clone(), HandleRecord { kind, state: incoming });
+                    self.records.insert(
+                        entry.id.clone(),
+                        HandleRecord {
+                            kind,
+                            schedule_id: entry.schedule_id,
+                            state: incoming,
+                        },
+                    );
                 }
             }
         }
@@ -446,10 +581,42 @@ impl HandleTable {
 
     /// Insert a newly detached record as `Running` if not already present.
     pub(crate) fn insert_running(&mut self, handle_id: String, kind: HandleKind) {
-        self.records.entry(handle_id).or_insert(HandleRecord {
-            kind,
-            state: HandleRecordState::Running,
-        });
+        self.insert_running_with_schedule(handle_id, kind, None);
+    }
+
+    /// Insert a newly detached record as `Running` with an optional schedule event id.
+    pub(crate) fn insert_running_with_schedule(
+        &mut self,
+        handle_id: String,
+        kind: HandleKind,
+        schedule_id: Option<u64>,
+    ) {
+        match self.records.get_mut(&handle_id) {
+            Some(existing) => {
+                if existing.schedule_id.is_none() && schedule_id.is_some() {
+                    existing.schedule_id = schedule_id;
+                }
+            }
+            None => {
+                self.records.insert(
+                    handle_id,
+                    HandleRecord {
+                        kind,
+                        schedule_id,
+                        state: HandleRecordState::Running,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Attach the assigned `ActivityScheduled` event_id to an existing activity handle record.
+    pub(crate) fn set_schedule_id(&mut self, handle_id: &str, schedule_id: u64) {
+        if let Some(rec) = self.records.get_mut(handle_id)
+            && rec.schedule_id.is_none()
+        {
+            rec.schedule_id = Some(schedule_id);
+        }
     }
 
     /// Advance an existing record to `CancelRequested` (monotonic; no-op if already `>= CancelRequested`).
@@ -494,6 +661,12 @@ impl HandleTable {
             } => {
                 self.insert_running(handle_id.clone(), HandleKind::SubOrchestration);
             }
+            EventKind::ActivityScheduled {
+                handle: Some(handle_id),
+                ..
+            } => {
+                self.insert_running_with_schedule(handle_id.clone(), HandleKind::Activity, Some(event.event_id));
+            }
             EventKind::HandleCancelRequested { handle, .. } => {
                 self.mark_cancel_requested(handle);
             }
@@ -513,8 +686,9 @@ impl HandleTable {
     }
 
     /// Produce the deterministic oldest-first list of unreleased records to carry across
-    /// `continue_as_new` (rules H18, H19; 03-runtime-design.md §7).
+    /// `continue_as_new` (rules H18, H19, H39; 03-runtime-design.md §7).
     // TLA+: docs/formal/durable-handles/DurableHandles.tla CarryOf
+    // TLA+: docs/formal/activity-handles/ActivityDetach.tla Roll
     pub(crate) fn to_carried_handles(&self) -> Vec<CarriedHandle> {
         let mut carried: Vec<CarriedHandle> = self
             .records
@@ -525,12 +699,83 @@ impl HandleTable {
                 Some(CarriedHandle {
                     id: id.clone(),
                     kind,
+                    schedule_id: rec.schedule_id,
                     state,
                 })
             })
             .collect();
         carried.sort_by(|a, b| handle_sort_key(&a.id).cmp(&handle_sort_key(&b.id)));
         carried
+    }
+
+    /// Evaluate `wait_on_any` over an ordered slice of handles against this code view
+    /// (rules H43-H46; 03-runtime-design.md §9.4).
+    ///
+    /// Validates the entire list before selecting the lowest zero-based ready index.
+    /// Never mutates any record.
+    // TLA+: docs/formal/activity-handles/WaitAnyReplay.tla Pick, Legal
+    pub(crate) fn select_any(&self, handles: &[DurableHandle]) -> HandleAnyPoll {
+        if handles.is_empty() {
+            return HandleAnyPoll::Empty;
+        }
+        let mut winner: Option<usize> = None;
+        for (index, handle) in handles.iter().enumerate() {
+            match self.records.get(&handle.id) {
+                Some(rec) => match &rec.state {
+                    HandleRecordState::Running | HandleRecordState::CancelRequested => {}
+                    HandleRecordState::Settled(_) => {
+                        if winner.is_none() {
+                            winner = Some(index);
+                        }
+                    }
+                    HandleRecordState::Released => return HandleAnyPoll::Unknown,
+                },
+                None => return HandleAnyPoll::Unknown,
+            }
+        }
+        match winner {
+            Some(index) => HandleAnyPoll::Ready(index),
+            None => HandleAnyPoll::Pending,
+        }
+    }
+
+    /// Classify an incoming marked activity reply against the routing view
+    /// (rules H25-H27, H39; 03-runtime-design.md §5).
+    ///
+    /// Validates the full handle id, owner instance, kind (`Activity`), original execution id,
+    /// and original `schedule_id` before permitting settlement.
+    // TLA+: docs/formal/activity-handles/ActivityDetach.tla Deliver, ReceiveOther
+    pub(crate) fn settle_activity_disposition(
+        &self,
+        owner: &str,
+        handle_id: &str,
+        msg_instance: &str,
+        msg_exec: u64,
+        msg_id: u64,
+    ) -> SettleDisposition {
+        if msg_instance != owner {
+            return SettleDisposition::UnmatchedMissing;
+        }
+        let Some(parsed) = parse_handle_id(handle_id) else {
+            return SettleDisposition::UnmatchedMissing;
+        };
+        if parsed.kind != HandleKind::Activity || parsed.owner != owner || parsed.execution != msg_exec {
+            return SettleDisposition::UnmatchedMissing;
+        }
+        match self.records.get(handle_id) {
+            Some(rec) if rec.kind == HandleKind::Activity && rec.schedule_id == Some(msg_id) => match rec.state {
+                HandleRecordState::Running | HandleRecordState::CancelRequested => SettleDisposition::Settle,
+                HandleRecordState::Settled(_) => SettleDisposition::Duplicate,
+                HandleRecordState::Released => SettleDisposition::UnmatchedReleased,
+            },
+            _ => {
+                if self.released_in_execution.contains(handle_id) {
+                    SettleDisposition::UnmatchedReleased
+                } else {
+                    SettleDisposition::UnmatchedMissing
+                }
+            }
+        }
     }
 
     /// Classify an incoming reply for `handle_id` and `expected_kind` against the routing view.
@@ -598,12 +843,21 @@ pub(crate) fn settled_handles_in_delta(delta: &[Event]) -> HashSet<String> {
         .collect()
 }
 
+/// One handle selected for cancellation when the owner ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnerEndCancel {
+    pub(crate) handle: String,
+    pub(crate) kind: PublicHandleKind,
+    /// Original `ActivityScheduled` event_id for owned activities (`None` for children).
+    pub(crate) schedule_id: Option<u64>,
+}
+
 /// Owner-end cancellation and untaken-result plan computed from durable history
 /// (rules H22-H24, H37; 03-runtime-design.md §8 & §15).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct OwnerEndPlan {
-    /// Deterministic list of `(handle_id, kind)` that must receive a `CancelInstance`.
-    pub(crate) cancels: Vec<(String, PublicHandleKind)>,
+    /// Deterministic list of handles that must be cancelled when the owner ends.
+    pub(crate) cancels: Vec<OwnerEndCancel>,
     /// Counts of untaken `Settled` results dropped at owner end, grouped by kind.
     pub(crate) untaken_by_kind: Vec<(PublicHandleKind, u64)>,
     /// Counts of owner-end cancels sent, grouped by kind.
@@ -629,28 +883,33 @@ impl OwnerEndPlan {
 ///
 /// Untaken results are every `Settled` record remaining in `final_table`.
 // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel, AckPoison
+// TLA+: docs/formal/activity-handles/ActivityDetach.tla GiveUp
 pub(crate) fn plan_owner_end(
     pre_turn: &HandleTable,
     final_table: &HandleTable,
     settled_in_delta: &HashSet<String>,
 ) -> OwnerEndPlan {
-    let mut cancels: Vec<(String, PublicHandleKind)> = pre_turn
+    let mut cancels: Vec<OwnerEndCancel> = pre_turn
         .records
         .iter()
         .filter_map(|(id, rec)| {
             if rec.state == HandleRecordState::Running && !settled_in_delta.contains(id) {
                 let kind = rec.kind.to_public()?;
-                Some((id.clone(), kind))
+                Some(OwnerEndCancel {
+                    handle: id.clone(),
+                    kind,
+                    schedule_id: rec.schedule_id,
+                })
             } else {
                 None
             }
         })
         .collect();
-    cancels.sort_by(|a, b| handle_sort_key(&a.0).cmp(&handle_sort_key(&b.0)));
+    cancels.sort_by(|a, b| handle_sort_key(&a.handle).cmp(&handle_sort_key(&b.handle)));
 
     let mut cancel_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
-    for (_, kind) in &cancels {
-        *cancel_counts.entry(*kind).or_insert(0) += 1;
+    for c in &cancels {
+        *cancel_counts.entry(c.kind).or_insert(0) += 1;
     }
 
     let mut untaken_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
@@ -723,9 +982,42 @@ pub(in crate::runtime) struct CarryTelemetry {
 /// Post-ack handle telemetry for one committed orchestration turn.
 #[derive(Debug, Default, Clone)]
 pub(in crate::runtime) struct HandleTurnTelemetry {
-    pub(in crate::runtime) unmatched_replies: u64,
+    pub(in crate::runtime) unmatched_sub_replies: u64,
+    pub(in crate::runtime) unmatched_activity_replies: u64,
     pub(in crate::runtime) carry: Option<CarryTelemetry>,
     pub(in crate::runtime) owner_end: Option<OwnerEndPlan>,
+}
+
+/// Dispatch all cancels in an [`OwnerEndPlan`] into `orchestrator_items` (children) and
+/// `owned_activity_cancels` (activities, silent delete with `cancel_reply: None`).
+// TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+// TLA+: docs/formal/activity-handles/ActivityDetach.tla GiveUp
+pub(in crate::runtime) fn emit_owner_end_cancels(
+    owner: &str,
+    plan: &OwnerEndPlan,
+    default_reason: &str,
+    explicit_reasons: Option<&HashMap<&str, &str>>,
+    orchestrator_items: &mut Vec<WorkItem>,
+    owned_activity_cancels: &mut Vec<OwnedActivityCancel>,
+) {
+    for c in &plan.cancels {
+        match c.kind {
+            PublicHandleKind::SubOrchestration => {
+                let reason = explicit_reasons
+                    .and_then(|m| m.get(c.handle.as_str()).copied())
+                    .unwrap_or(default_reason)
+                    .to_string();
+                orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(&c.handle, reason));
+            }
+            PublicHandleKind::Activity => {
+                if let Some(schedule_id) = c.schedule_id
+                    && let Some(cancel) = build_owned_activity_cancel(owner, &c.handle, schedule_id, None)
+                {
+                    owned_activity_cancels.push(cancel);
+                }
+            }
+        }
+    }
 }
 
 /// Build [`CarryTelemetry`] from a non-empty carried list for `current_execution`.
@@ -986,7 +1278,14 @@ mod tests {
 
         let plan = plan_owner_end(&pre, &final_table, &settled_delta);
         // Only h1 was pre-turn Running and not settled in delta (h2 was CancelRequested, h3/h4 Settled).
-        assert_eq!(plan.cancels, vec![(h1.clone(), PublicHandleKind::SubOrchestration)]);
+        assert_eq!(
+            plan.cancels,
+            vec![OwnerEndCancel {
+                handle: h1.clone(),
+                kind: PublicHandleKind::SubOrchestration,
+                schedule_id: None,
+            }]
+        );
         assert_eq!(plan.total_cancels(), 1);
         assert_eq!(plan.total_untaken(), 2);
 

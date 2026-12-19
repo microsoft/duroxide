@@ -103,6 +103,7 @@ pub async fn test_duplicate_event_id_rejection<F: ProviderFactory>(factory: &F) 
                     input: "{}".to_string(),
                     session_id: None,
                     tag: None,
+                    handle: None,
                 },
             )],
             vec![],

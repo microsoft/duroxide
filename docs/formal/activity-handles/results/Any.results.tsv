@@ -1,0 +1,8 @@
+AnySafety	WaitAnyReplay	comparison	PASS	PASS	1105	0
+AnyWitness	WaitAnyReplay	diagnostic	Wit_Batch	Wit_Batch	12	12
+AnyDrop	WaitAnyReplay	diagnostic	Wit_Drop	Wit_Drop	23	12
+AnyInvalid	WaitAnyReplay	diagnostic	Wit_Invalid	Wit_Invalid	20	12
+AnyBoundary	WaitAnyReplay	diagnostic	Wit_Boundary	Wit_Boundary	26	12
+AnyLookahead	WaitAnyReplay	deliberate	Inv_FirstReadyPoll	Inv_FirstReadyPoll	4	12
+AnyAcross	WaitAnyReplay	deliberate	Inv_SameWinner	Inv_SameWinner	19	12
+AnyReplay	WaitAnyReplay	deliberate	Inv_SameWinner	Inv_SameWinner	6	12

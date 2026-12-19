@@ -965,6 +965,11 @@ impl Runtime {
                         p.record_handle_detached(orchestration_name, crate::HandleKind::SubOrchestration.as_str(), 1);
                     }
                 }
+                crate::EventKind::ActivityScheduled { handle: Some(_), .. } if sends_owned_starts => {
+                    if let Some(p) = provider {
+                        p.record_handle_detached(orchestration_name, crate::HandleKind::Activity.as_str(), 1);
+                    }
+                }
                 crate::EventKind::HandleSettled { handle, outcome } => {
                     let kind = handles::parse_handle_id(handle)
                         .and_then(|p| p.kind.to_public())
@@ -994,14 +999,21 @@ impl Runtime {
         }
 
         // Unmatched replies dropped during prep_completions (rule H26).
-        if telemetry.unmatched_replies > 0
-            && let Some(p) = provider
-        {
-            p.record_handle_unmatched_replies(
-                orchestration_name,
-                crate::HandleKind::SubOrchestration.as_str(),
-                telemetry.unmatched_replies,
-            );
+        if let Some(p) = provider {
+            if telemetry.unmatched_sub_replies > 0 {
+                p.record_handle_unmatched_replies(
+                    orchestration_name,
+                    crate::HandleKind::SubOrchestration.as_str(),
+                    telemetry.unmatched_sub_replies,
+                );
+            }
+            if telemetry.unmatched_activity_replies > 0 {
+                p.record_handle_unmatched_replies(
+                    orchestration_name,
+                    crate::HandleKind::Activity.as_str(),
+                    telemetry.unmatched_activity_replies,
+                );
+            }
         }
 
         // Rollover carry histograms, warning (H36), and cap failure (H20).

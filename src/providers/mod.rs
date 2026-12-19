@@ -204,6 +204,37 @@ pub struct ScheduledActivityIdentifier {
     pub activity_id: u64,
 }
 
+/// Metadata attached to [`WorkItem::ActivityExecute`] for an owned activity durable handle
+/// so workers construct [`crate::ActivityContext`] and tag replies without consulting pruned
+/// origin history (rules H39, H41; 03-runtime-design.md §3.3).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct OwnedActivityMetadata {
+    /// Full durable handle id (`{owner}::act::h{seed}_{execution}_{position}`).
+    pub handle: String,
+    /// Originating orchestration name captured at schedule time.
+    pub orchestration_name: String,
+    /// Originating orchestration version captured at schedule time.
+    pub orchestration_version: String,
+}
+
+/// Specification for cancelling an owned activity atomically inside
+/// [`Provider::ack_orchestration_item_with_owned_cancels`] (rule H40; 03-runtime-design.md §11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedActivityCancel {
+    /// Instance ID of the owning orchestration.
+    pub instance: String,
+    /// Original execution ID where the owned activity was scheduled.
+    pub execution_id: u64,
+    /// Original `ActivityScheduled` event_id.
+    pub activity_id: u64,
+    /// Exact durable handle id stored in `WorkItem::ActivityExecute.owned.handle`.
+    pub handle: String,
+    /// If `Some`, enqueue this marked `WorkItem::ActivityFailed` reply to the orchestrator
+    /// queue **only** when the matching worker-queue row was deleted (`cancel_handle`).
+    /// If `None`, delete silently with no reply (`release_handle` or owner termination).
+    pub cancel_reply: Option<WorkItem>,
+}
+
 /// Configuration for session-aware work item fetching.
 ///
 /// When passed to [`Provider::fetch_work_item`], enables session routing:
@@ -470,6 +501,11 @@ pub enum WorkItem {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[serde(default)]
         tag: Option<String>,
+        /// Owned durable handle metadata when detached via `detach_handle()`.
+        /// Omitted from serialized JSON for ordinary activities (rule H34).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        owned: Option<OwnedActivityMetadata>,
     },
 
     /// Activity completed successfully (goes to orchestrator queue)
@@ -480,6 +516,11 @@ pub enum WorkItem {
         execution_id: u64,
         id: u64, // source_event_id referencing ActivityScheduled
         result: String,
+        /// Owned durable handle id echoed from `ActivityExecute.owned.handle`.
+        /// Omitted from serialized JSON for ordinary activities (rule H34).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        handle: Option<String>,
     },
 
     /// Activity failed with error (goes to orchestrator queue)
@@ -490,6 +531,11 @@ pub enum WorkItem {
         execution_id: u64,
         id: u64, // source_event_id referencing ActivityScheduled
         details: crate::ErrorDetails,
+        /// Owned durable handle id echoed from `ActivityExecute.owned.handle`.
+        /// Omitted from serialized JSON for ordinary activities (rule H34).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        handle: Option<String>,
     },
 
     /// Timer fired (goes to orchestrator queue with delayed visibility)
@@ -1514,6 +1560,56 @@ pub trait Provider: Any + Send + Sync {
         _metadata: ExecutionMetadata,
         _cancelled_activities: Vec<ScheduledActivityIdentifier>,
     ) -> Result<(), ProviderError>;
+
+    /// Whether this provider supports owned activity durable handles: atomic conditional
+    /// cancellation that matches `(instance, execution_id, activity_id, handle)` on the
+    /// worker queue and enqueues the supplied marked cancellation reply only if the row
+    /// was deleted (rules H40, H42; 03-runtime-design.md §11.1).
+    ///
+    /// Defaults to `false` so external providers compile unchanged and refuse owned activity
+    /// detaches with [`crate::DurableHandleError::Unsupported`] until they implement
+    /// [`ack_orchestration_item_with_owned_cancels`](Self::ack_orchestration_item_with_owned_cancels).
+    fn supports_owned_activities(&self) -> bool {
+        false
+    }
+
+    /// Atomically acknowledge an orchestration turn with optional owned-activity cancellations
+    /// (rule H40; 03-runtime-design.md §11.1).
+    ///
+    /// The default implementation forwards directly to [`ack_orchestration_item`](Self::ack_orchestration_item)
+    /// when `owned_activity_cancels` is empty, and returns a permanent error otherwise so
+    /// providers without conditional owned-activity cancellation never silently substitute
+    /// ordinary cancellation.
+    #[allow(clippy::too_many_arguments)]
+    async fn ack_orchestration_item_with_owned_cancels(
+        &self,
+        lock_token: &str,
+        execution_id: u64,
+        history_delta: Vec<Event>,
+        worker_items: Vec<WorkItem>,
+        orchestrator_items: Vec<WorkItem>,
+        metadata: ExecutionMetadata,
+        cancelled_activities: Vec<ScheduledActivityIdentifier>,
+        owned_activity_cancels: Vec<OwnedActivityCancel>,
+    ) -> Result<(), ProviderError> {
+        if owned_activity_cancels.is_empty() {
+            self.ack_orchestration_item(
+                lock_token,
+                execution_id,
+                history_delta,
+                worker_items,
+                orchestrator_items,
+                metadata,
+                cancelled_activities,
+            )
+            .await
+        } else {
+            Err(ProviderError::permanent(
+                "ack_orchestration_item_with_owned_cancels",
+                "provider does not support owned activity cancellation",
+            ))
+        }
+    }
 
     /// Abandon orchestration processing (used for errors/retries).
     ///

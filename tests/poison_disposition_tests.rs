@@ -349,6 +349,7 @@ async fn check_propagated_poison(source: PoisonSource, outcome: AckOutcome) {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
             PoisonMessageType::Activity {
                 instance: INSTANCE.to_string(),
@@ -382,6 +383,7 @@ async fn check_propagated_poison(source: PoisonSource, outcome: AckOutcome) {
             execution_id: 1,
             id: 2,
             details: poison.clone(),
+            handle: None,
         },
         PoisonSource::SubOrchestration => WorkItem::SubOrchFailed {
             parent_instance: INSTANCE.to_string(),

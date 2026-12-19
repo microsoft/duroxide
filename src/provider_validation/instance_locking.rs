@@ -201,6 +201,7 @@ pub async fn test_completions_arriving_during_lock_blocked<F: ProviderFactory>(f
                     execution_id: 1,
                     id: i,
                     result: format!("result-{i}"),
+                    handle: None,
                 },
                 None,
             )
@@ -317,6 +318,7 @@ pub async fn test_cross_instance_lock_isolation<F: ProviderFactory>(factory: &F)
                 execution_id: 1,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             },
             None,
         )
@@ -355,6 +357,7 @@ pub async fn test_message_tagging_during_lock<F: ProviderFactory>(factory: &F) {
                 execution_id: 1,
                 id: 1,
                 result: "msg1".to_string(),
+                handle: None,
             },
             None,
         )
@@ -368,6 +371,7 @@ pub async fn test_message_tagging_during_lock<F: ProviderFactory>(factory: &F) {
                 execution_id: 1,
                 id: 2,
                 result: "msg2".to_string(),
+                handle: None,
             },
             None,
         )
@@ -391,6 +395,7 @@ pub async fn test_message_tagging_during_lock<F: ProviderFactory>(factory: &F) {
                 execution_id: 1,
                 id: 3,
                 result: "msg3".to_string(),
+                handle: None,
             },
             None,
         )
@@ -442,6 +447,7 @@ pub async fn test_ack_only_affects_locked_messages<F: ProviderFactory>(factory: 
                 execution_id: 1,
                 id: 1,
                 result: "msg1".to_string(),
+                handle: None,
             },
             None,
         )
@@ -464,6 +470,7 @@ pub async fn test_ack_only_affects_locked_messages<F: ProviderFactory>(factory: 
                 execution_id: 1,
                 id: 2,
                 result: "msg2".to_string(),
+                handle: None,
             },
             None,
         )
@@ -477,6 +484,7 @@ pub async fn test_ack_only_affects_locked_messages<F: ProviderFactory>(factory: 
                 execution_id: 1,
                 id: 3,
                 result: "msg3".to_string(),
+                handle: None,
             },
             None,
         )

@@ -833,6 +833,7 @@ fn old_execution_keeps_todays_poll_points() {
         execution_id: 1,
         id: 8,
         result: "a".into(),
+        handle: None,
     }]);
     match engine.execute_orchestration(
         select_handler.clone(),
@@ -922,6 +923,7 @@ fn old_execution_keeps_todays_poll_points() {
             execution_id: 1,
             id: 8,
             result: "a".into(),
+            handle: None,
         }]);
         let res = engine.execute_orchestration(
             select_handler.clone(),
