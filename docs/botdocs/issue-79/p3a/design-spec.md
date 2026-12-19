@@ -173,8 +173,67 @@ These follow the settled built-in options of the Issue 79 specification.
 
 | Relaxed rule | Why needed | Exact edits made | Approval |
 |---|---|---|---|
-| `existing-test-edit` | Adding `handle: Option<String>` to `EventKind::SubOrchestrationScheduled` causes a compile error at existing struct-literal constructors of that variant. | Added `handle: None` only (zero assertion or behavior changes) at 6 sites across 5 files. Files: `src/provider_validation/race_replay.rs` (1), `src/runtime/execution.rs` tests (1), `tests/poison_disposition_tests.rs` (1), `tests/replay_engine/helpers.rs` (1), and `tests/scenarios/suborch_id_collision.rs` (2). | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` | Adding `handle: Option<String>` to `EventKind::SubOrchestrationScheduled` causes a compile error at existing struct-literal constructors of that variant. | Added `handle: None` only (zero assertion or behavior changes) at 6 sites across 5 files, plus `mod handles;` in `tests/replay_engine/mod.rs`. Files: `src/provider_validation/race_replay.rs` (1), `src/runtime/execution.rs` tests (1), `tests/poison_disposition_tests.rs` (1), `tests/replay_engine/helpers.rs` (1), and `tests/scenarios/suborch_id_collision.rs` (2). | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
 | `documented-limit` | `EventKind::SubOrchestrationScheduled` gains `handle: Option<String>` and `EventKind` gains `HandleSettled`, `HandleCancelRequested`, and `HandleReleased` (`0.4.0` minor break). | Listed each changed and new variant under **What This Adds** and added a `0.4.0` note to `docs/migration-guide.md`. Serialized JSON stays byte-identical when `handle` is `None`. No other surface changed. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+
+Exact diff across existing test and validation files (additions only; zero lines removed or altered):
+
+```diff
+--- a/src/provider_validation/race_replay.rs
++++ b/src/provider_validation/race_replay.rs
+@@ -496,6 +496,7 @@ pub async fn test_continue_as_new_duplicate_start
+                             name: "Transition".into(),
+                             instance: "can-child".into(),
+                             input: "duplicate".into(),
++                            handle: None,
+                         },
+--- a/src/runtime/execution.rs
++++ b/src/runtime/execution.rs
+@@ -1066,6 +1066,7 @@ mod tests
+             EventKind::SubOrchestrationScheduled {
+                 name: "child".to_string(),
+                 instance: child.to_string(),
+                 input: "{}".to_string(),
++                handle: None,
+             },
+--- a/tests/poison_disposition_tests.rs
++++ b/tests/poison_disposition_tests.rs
+@@ -362,6 +362,7 @@ async fn check_propagated_poison
+                 name: "Task".to_string(),
+                 instance: "poison-child".to_string(),
+                 input: "{}".to_string(),
++                handle: None,
+             },
+--- a/tests/replay_engine/helpers.rs
++++ b/tests/replay_engine/helpers.rs
+@@ -156,6 +156,7 @@ pub fn sub_orch_scheduled
+             name: name.to_string(),
+             instance: instance.to_string(),
+             input: input.to_string(),
++            handle: None,
+         },
+--- a/tests/replay_engine/mod.rs
++++ b/tests/replay_engine/mod.rs
+@@ -17,6 +17,7 @@ mod event_allocation;
+ mod failure_handling;
+ mod fresh_execution;
++mod handles;
+ mod history_corruption;
+--- a/tests/scenarios/suborch_id_collision.rs
++++ b/tests/scenarios/suborch_id_collision.rs
+@@ -187,6 +187,7 @@ async fn in_flight_instance_keeps_pre_upgrade_child_id_on_replay
+                     name: "Child".to_string(),
+                     instance: recorded_child_suffix.to_string(),
+                     input: "x".to_string(),
++                    handle: None,
+                 },
+@@ -784,6 +785,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
+                     name: "Child".to_string(),
+                     instance: child_id.to_string(),
+                     input: "x".to_string(),
++                    handle: None,
+                 },
+```
 
 ---
 
@@ -184,11 +243,11 @@ These follow the settled built-in options of the Issue 79 specification.
 |---|---|---|
 | Public types (`src/lib.rs`) | `DurableHandle`, `DurableHandleWait`, `DurableHandleClaim`, `DurableHandleError`, `NotDetachable`, `HandleOutcome`, `HandleReleaseReason` | `DurableHandleError` and `NotDetachable` are `#[non_exhaustive]`. |
 | Public methods (`src/lib.rs`) | `DurableFuture::detach_handle`, `DurableHandle::id`, `DurableHandleClaim::{handle, take, take_typed}`, `OrchestrationContext::{wait_on, cancel_handle, release_handle}` | Purely additive on `DurableFuture` and `OrchestrationContext`. |
+| Public method (`src/runtime/replay_engine.rs`) | `ReplayEngine::unmatched_handle_replies(&self) -> u64` | Returns unmatched handle replies dropped during `prep_completions` (`H26`). Post-ack Prometheus metrics ship in `p3b`. |
 | Changed `EventKind` variant | `EventKind::SubOrchestrationScheduled { ..., handle: Option<String> }` | Uses `#[serde(default, skip_serializing_if = "Option::is_none")]`. |
 | New `EventKind` variants | `HandleSettled { handle, outcome }`, `HandleCancelRequested { handle, reason }`, `HandleReleased { handle, reason }` | Stored in SQLite `history` table with matching `event_type` strings. |
 | Internal module | `src/runtime/handles.rs` (`HandleKind`, `HandleKindSpec`, `HandleTable`, wire encoding, record fold) | Internal `pub(crate)` module with no public runtime exports. |
-| Metric counter | `duroxide_handle_unmatched_replies_total` (`orchestration_name`, `kind`) | Incremented when an unmatched handle reply is dropped (`H26`). |
-| Formal map | `// TLA+:` annotations on covered guards + extended `docs/formal/durable-handles/SOURCE-MAP.md` | Covers `DurableHandles.tla` and `HandleReplay.tla` actions in `p3a`. |
+| Formal model & map | `HandleReplay.tla` (`EarlyReconcile` + 5 early-return cases), `// TLA+:` annotations, and extended `docs/formal/durable-handles/SOURCE-MAP.md` | Covers `DurableHandles.tla` and `HandleReplay.tla` actions in `p3a`. |
 | Documentation | `docs/migration-guide.md` (`0.4.0` durable-handles `EventKind` note) | Explains source break and wire compatibility. |
 
 ---

@@ -46,3 +46,8 @@ ReplayFaultRecordAtBind	HandleReplay	deliberate	Inv_VisibleAtDetach	Delay activi
 ReplayFaultDrawOnError	HandleReplay	deliberate	Inv_SeedDiscipline	Allocate seed before checking detach eligibility
 ReplayFaultKeepRefused	HandleReplay	deliberate	Inv_Refused	Retain unsupported pending activity start
 ReplayFaultMidGroup	HandleReplay	deliberate	Inv_SameValues	Legacy poll on first queue before rest of mixed group
+ReplayG11EarlyReturn	HandleReplay	comparison	PASS	Early return with unmatched persisted handle command fails replay
+ReplayEndpointEarlyReturn	HandleReplay	diagnostic	Wit_EarlyReturn	Reach early-return nondeterminism endpoint for unmatched handle command
+ReplayFaultEarlyReturn	HandleReplay	deliberate	Inv_G11EarlyReturn	Ignore unmatched handle command on early return
+ReplayOrdinaryEarlyReturn	HandleReplay	comparison	PASS	Ordinary execution returning early keeps F4 without nondeterminism (H34)
+ReplayWitnessOrdinaryEarlyReturn	HandleReplay	diagnostic	Wit_OrdinaryEarlyReturn	Reach ordinary early-return completion without nondeterminism

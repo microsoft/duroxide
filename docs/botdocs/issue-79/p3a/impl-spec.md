@@ -54,8 +54,8 @@ Each step starts with its failing test and keeps ordinary operations on their ex
 
 1. Define `DURABLE_HANDLES_SINCE = semver::Version::new(0, 4, 0)` in `src/runtime/replay_engine.rs`.
 2. Compute `handles_enabled` from `working_history[0].duroxide_version` and pass it to `ctx.set_handles_enabled`.
-3. Draw seeds uniformly in `[2^62, 2^63 - 1]` using `Uuid::new_v4()`.
-4. Format handle ids as `{owner}::{tag}::h{seed:016x}_{execution}_{position}`.
+3. Draw 62 uniform random bits in `[2^62, 2^63 - 1]` from the low 64 bits of `Uuid::new_v4().as_u128()` with variant bits masked.
+4. Format handle ids as `{owner}::{tag}::h{seed:016x}_{execution}_{position}` and compute wire ids at detach time.
 5. Recover the first handle seed from `working_history` before poll 1 so replays reuse the committed seed.
 
 ### Step 3 details: `detach_handle`, views, and `wait_on`
@@ -75,7 +75,7 @@ Each step starts with its failing test and keeps ordinary operations on their ex
 2. Intercept `SubOrchCompleted` and `SubOrchFailed` with `parent_id >= 2^52` before execution-id, duplicate, and schedule-kind checks.
 3. Decode `(seed, execution, position)` and look up the reconstructed handle id for `HandleKind::SubOrchestration`.
 4. For `Running` or `CancelRequested`, emit `HandleSettled` without setting `abort_error` and mark the routing view `Settled`.
-5. Drop duplicates for `Settled` at `debug`. Drop unmatched replies (at `debug` if released in this execution, else `warn`) and increment `unmatched_handle_replies` and `duroxide_handle_unmatched_replies_total`.
+5. Drop duplicates for `Settled` at `debug`. Drop unmatched replies (at `debug` if released in this execution, else `warn`) and increment `ReplayEngine::unmatched_handle_replies`. Post-ack Prometheus counters ship in `p3b`.
 6. Drop ordinary replies (`parent_id < 2^52`) that target a marked `SubOrchestrationScheduled` event at `warn`.
 7. Apply `HandleSettled` to the code view in `apply_history_event` and set `*must_poll = true`.
 
@@ -90,12 +90,12 @@ Each step starts with its failing test and keeps ordinary operations on their ex
 1. `cancel_handle` transitions `Running` to `CancelRequested` and emits `EmittedCommand::CancelHandle`. On `CancelRequested` or `Settled`, it returns `Ok(())` with no event. On missing or `Released`, it returns `Err(Unknown)`.
 2. `release_handle` transitions any live state to `Released` and emits `EmittedCommand::ReleaseHandle(Explicit)` with `send_cancel = true` only when the prior code-view state was `Running`.
 3. Count all converted commands in `ReplayEngine::convert_emitted_actions` so `run_quiescence_loop` re-polls after handle commands (`H8`).
-4. In `execution.rs`, emit `CancelInstance` after starts on `Continue` and `ContinueAsNew`, and suppress cancels for handles detached in the same terminal turn (`H16`).
+4. In `execution.rs`, emit `CancelInstance` after starts on `Continue` and `ContinueAsNew` using stored wire ids. On terminal endings, suppress cancels for handles detached in that turn or already settled (`EndCancel`).
 
 ### Step 7 details: replay checks, formal map, and migration note
 
 1. Match `SubOrchestrationScheduled { handle: Some(_), .. }`, `HandleCancelRequested`, and `HandleReleased` in `apply_history_event` and set `matched_command = true`.
 2. Skip `open_schedules` insertion for marked `SubOrchestrationScheduled` events.
 3. Ignore `reason` text when matching `HandleCancelRequested`; compare `handle` and `reason` when matching `HandleReleased`.
-4. When user code returns `Poll::Ready` before `replay_boundary`, match remaining persisted commands against `emitted_actions`. Fail with nondeterminism if any persisted handle command is unmatched or any emitted action mismatches.
-5. Add `// TLA+:` comments on covered guards and update `docs/formal/durable-handles/SOURCE-MAP.md` and `docs/migration-guide.md`.
+4. When `handles_enabled` is true and user code returns `Poll::Ready` before `replay_boundary` with a persisted handle command remaining, run `reconcile_early_return`. Ordinary and pre-`0.4.0` executions skip this check (`H34`).
+5. Update `HandleReplay.tla` (`EarlyReconcile` and 5 early-return cases), add `// TLA+:` comments on covered guards, and update `SOURCE-MAP.md` and `docs/migration-guide.md`.

@@ -250,5 +250,80 @@ async fn orchestration_without_handles_writes_todays_history_and_messages() {
     }
     assert!(saw_sub_orch, "expected SubOrchestrationScheduled in history");
 
+    // Also verify the dispatched WorkItem messages (StartOrchestration and CancelInstance) for
+    // ordinary sub-orchestrations keep today's exact wire fields (parent_id = local event_id < 2^52,
+    // parent_execution_id = current execution_id = 1, and ordinary CancelInstance on dropped loser).
+    let child_history = store
+        .read("ordinary-parent-1::sub::4")
+        .await
+        .expect("read ordinary child history");
+    let child_started = child_history
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::OrchestrationStarted {
+                parent_instance,
+                parent_id,
+                parent_execution_id,
+                ..
+            } => Some((parent_instance.clone(), *parent_id, *parent_execution_id)),
+            _ => None,
+        })
+        .expect("ordinary child must have OrchestrationStarted");
+    assert_eq!(child_started.0.as_deref(), Some("ordinary-parent-1"));
+    assert_eq!(
+        child_started.1,
+        Some(4),
+        "ordinary StartOrchestration parent_id must equal local scheduling event_id (not >= 2^52)"
+    );
+    assert_eq!(
+        child_started.2,
+        Some(1),
+        "ordinary StartOrchestration parent_execution_id must equal execution_id 1 (not a seed >= 2^62)"
+    );
+
     rt.shutdown(None).await;
+
+    // Verify ordinary dropped-child future still dispatches ordinary WorkItem::CancelInstance.
+    let store2 = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite2"));
+    let orchs2 = OrchestrationRegistry::builder()
+        .register("SlowChild", |ctx: OrchestrationContext, _| async move {
+            ctx.schedule_timer(Duration::from_secs(30)).await;
+            Ok("slow".to_string())
+        })
+        .register("RaceParent", |ctx: OrchestrationContext, _| async move {
+            let child = ctx.schedule_sub_orchestration("SlowChild", "x");
+            let timer = ctx.schedule_timer(Duration::from_millis(20));
+            let _ = ctx.select2(child, timer).await;
+            Ok("timer-won".to_string())
+        })
+        .build();
+    let rt2 = runtime::Runtime::start_with_store(store2.clone(), ActivityRegistry::builder().build(), orchs2).await;
+    let client2 = Client::new(store2.clone());
+    client2
+        .start_orchestration("ordinary-race-parent", "RaceParent", "")
+        .await
+        .expect("start race");
+    let st2 = client2
+        .wait_for_orchestration("ordinary-race-parent", Duration::from_secs(5))
+        .await
+        .expect("wait race");
+    assert!(matches!(st2, runtime::OrchestrationStatus::Completed { .. }));
+    let child_st = client2
+        .wait_for_orchestration("ordinary-race-parent::sub::2", Duration::from_secs(5))
+        .await
+        .expect("wait cancelled ordinary child");
+    assert!(
+        matches!(
+            child_st,
+            runtime::OrchestrationStatus::Failed {
+                details: ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { ref reason },
+                    ..
+                },
+                ..
+            } if reason == "parent dropped sub-orchestration future"
+        ),
+        "ordinary dropped child must receive ordinary CancelInstance, got {child_st:?}"
+    );
+    rt2.shutdown(None).await;
 }

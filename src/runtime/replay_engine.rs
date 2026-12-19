@@ -97,8 +97,9 @@ pub struct ReplayEngine {
     /// Seeded into `ctx.inner.kv_state` and `ctx.inner.kv_metadata` before the orchestration turn executes.
     kv_snapshot: std::collections::HashMap<String, crate::providers::KvEntry>,
 
-    /// Scheduling event_id -> handle_id for owned sub-orchestrations detached in this turn.
-    owned_start_handles: HashMap<u64, String>,
+    /// Scheduling event_id -> (handle_id, (parent_execution_id, parent_id)) for owned sub-orchestrations
+    /// detached in this turn.
+    owned_start_handles: HashMap<u64, (String, (u64, u64))>,
 
     /// Explicit `(handle_id, reason)` cancellations emitted in this turn (`cancel_handle` / `release_handle`).
     handle_cancels: Vec<(String, String)>,
@@ -169,14 +170,6 @@ impl ReplayEngine {
         );
 
         let mut routing_view = HandleTable::fold_history(self.baseline_history.iter().chain(self.history_delta.iter()));
-        let orchestration_name = self
-            .baseline_history
-            .first()
-            .and_then(|e| match &e.kind {
-                EventKind::OrchestrationStarted { name, .. } => Some(name.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
 
         for msg in messages {
             // Handle replies (parent_id >= 2^52) are tested BEFORE execution-id, duplicate,
@@ -203,12 +196,6 @@ impl ReplayEngine {
                                 "dropping handle reply with out-of-range wire numbers"
                             );
                             self.unmatched_handle_replies += 1;
-                            metrics::counter!(
-                                "duroxide_handle_unmatched_replies_total",
-                                "orchestration_name" => orchestration_name.clone(),
-                                "kind" => HandleKind::SubOrchestration.metric_label(),
-                            )
-                            .increment(1);
                         }
                         Some(handle_id) => {
                             match routing_view.settle_disposition(&handle_id, HandleKind::SubOrchestration) {
@@ -250,12 +237,6 @@ impl ReplayEngine {
                                         "dropping unmatched reply for handle released in this execution"
                                     );
                                     self.unmatched_handle_replies += 1;
-                                    metrics::counter!(
-                                        "duroxide_handle_unmatched_replies_total",
-                                        "orchestration_name" => orchestration_name.clone(),
-                                        "kind" => HandleKind::SubOrchestration.metric_label(),
-                                    )
-                                    .increment(1);
                                 }
                                 SettleDisposition::UnmatchedMissing => {
                                     warn!(
@@ -264,12 +245,6 @@ impl ReplayEngine {
                                         "dropping unmatched handle reply"
                                     );
                                     self.unmatched_handle_replies += 1;
-                                    metrics::counter!(
-                                        "duroxide_handle_unmatched_replies_total",
-                                        "orchestration_name" => orchestration_name.clone(),
-                                        "kind" => HandleKind::SubOrchestration.metric_label(),
-                                    )
-                                    .increment(1);
                                 }
                             }
                         }
@@ -838,7 +813,8 @@ impl ReplayEngine {
                 if must_poll {
                     match Self::poll_orchestration_future(&mut fut, &ctx, &mut emitted_actions, &identity) {
                         Ok(Some(result)) => {
-                            if event_index < replay_boundary
+                            if handles_enabled
+                                && event_index < replay_boundary
                                 && let Err(err) = Self::reconcile_early_return(
                                     &working_history[event_index..replay_boundary],
                                     &mut emitted_actions,
@@ -947,20 +923,30 @@ impl ReplayEngine {
         }
     }
 
-    /// Reconcile remaining persisted events when user code returns `Poll::Ready` before
-    /// the replay loop reaches `replay_boundary` (rule H29 / 03-runtime-design.md §9.1).
+    /// Reconcile remaining persisted handle commands when user code returns `Poll::Ready`
+    /// before the replay loop reaches `replay_boundary` (rule H29 / 03-runtime-design.md §9.1).
     ///
-    /// Recorded handle commands (`SubOrchestrationScheduled { handle: Some(_) }`,
-    /// `HandleCancelRequested`, `HandleReleased`) must always be matched by emitted
-    /// commands; an unmatched persisted handle command fails replay with nondeterminism.
-    /// Ordinary recorded commands keep existing early-return behavior when `emitted_actions`
-    /// is empty (e.g., `history_schedule_no_emitted_action`), while any non-empty emitted
-    /// action mismatch still fails with nondeterminism.
-    // TLA+: docs/formal/durable-handles/HandleReplay.tla Iter
+    /// Called only for `handles_enabled` (`>= 0.4.0`) executions and only when `remaining_persisted`
+    /// contains at least one recorded handle command (`SubOrchestrationScheduled { handle: Some(_) }`,
+    /// `HandleCancelRequested`, or `HandleReleased`). Ordinary executions and pre-`0.4.0` executions
+    /// skip this check completely so their early-return behavior is unchanged (rule H34 / G10).
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla EarlyReconcile, Iter
     fn reconcile_early_return(
         remaining_persisted: &[Event],
         emitted_actions: &mut VecDeque<(u64, EmittedCommand)>,
     ) -> Result<(), TurnResult> {
+        let has_handle_command = remaining_persisted.iter().any(|ev| {
+            matches!(
+                &ev.kind,
+                EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
+                    | EventKind::HandleCancelRequested { .. }
+                    | EventKind::HandleReleased { .. }
+            )
+        });
+        if !has_handle_command {
+            return Ok(());
+        }
+
         for ev in remaining_persisted {
             match &ev.kind {
                 EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
@@ -974,8 +960,9 @@ impl ReplayEngine {
                     };
                     if !command_matches_event_kind(&cmd, &ev.kind) {
                         return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                            "handle command mismatch on early return: command={cmd:?} vs event={:?}",
-                            ev.kind
+                            "handle command mismatch on early return: command={} vs event={}",
+                            format_command_for_mismatch(&cmd),
+                            format_event_kind_for_mismatch(&ev.kind)
                         ))));
                     }
                 }
@@ -990,13 +977,6 @@ impl ReplayEngine {
                         })
                     {
                         emitted_actions.remove(index);
-                    } else if let Some((_, cmd)) = emitted_actions.pop_front()
-                        && !command_matches_event_kind(&cmd, &ev.kind)
-                    {
-                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                            "kv clear mismatch on early return: command={cmd:?} vs event={:?}",
-                            ev.kind
-                        ))));
                     }
                 }
                 EventKind::ActivityScheduled { .. }
@@ -1008,24 +988,18 @@ impl ReplayEngine {
                 | EventKind::CustomStatusUpdated { .. }
                 | EventKind::KeyValueSet { .. }
                 | EventKind::KeyValuesCleared => {
-                    if let Some((_, cmd)) = emitted_actions.pop_front()
-                        && !command_matches_event_kind(&cmd, &ev.kind)
+                    if let Some((_, cmd)) = emitted_actions.front()
+                        && command_matches_event_kind(cmd, &ev.kind)
                     {
-                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                            "schedule mismatch on early return: command={cmd:?} vs event={:?}",
-                            ev.kind
-                        ))));
+                        emitted_actions.pop_front();
                     }
                 }
                 #[cfg(feature = "replay-version-test")]
                 EventKind::ExternalSubscribed2 { .. } => {
-                    if let Some((_, cmd)) = emitted_actions.pop_front()
-                        && !command_matches_event_kind(&cmd, &ev.kind)
+                    if let Some((_, cmd)) = emitted_actions.front()
+                        && command_matches_event_kind(cmd, &ev.kind)
                     {
-                        return Err(TurnResult::Failed(nondeterminism_error(&format!(
-                            "schedule mismatch on early return: command={cmd:?} vs event={:?}",
-                            ev.kind
-                        ))));
+                        emitted_actions.pop_front();
                     }
                 }
                 _ => {}
@@ -1570,7 +1544,11 @@ impl ReplayEngine {
 
                     self.pending_actions.push(updated_action);
                 }
-                EmittedCommand::OwnedSubOrchestration { action, handle } => {
+                EmittedCommand::OwnedSubOrchestration {
+                    action,
+                    handle,
+                    wire_ids,
+                } => {
                     ctx.bind_token(token, event_id);
                     let updated_action = update_action_event_id(action, self.execution_id, event_id);
                     if let crate::Action::StartSubOrchestration {
@@ -1595,7 +1573,7 @@ impl ReplayEngine {
                         synthetic_events.push(event.clone());
                         self.history_delta.push(event);
                     }
-                    self.owned_start_handles.insert(event_id, handle);
+                    self.owned_start_handles.insert(event_id, (handle, wire_ids));
                     self.pending_actions.push(updated_action);
                 }
                 EmittedCommand::CancelHandle { handle, reason } => {
@@ -2152,14 +2130,17 @@ impl ReplayEngine {
         self.unmatched_handle_replies
     }
 
-    /// Handle id if `scheduling_event_id` is an owned sub-orchestration detached in this turn.
-    pub(crate) fn owned_start_handle(&self, scheduling_event_id: u64) -> Option<&str> {
-        self.owned_start_handles.get(&scheduling_event_id).map(String::as_str)
+    /// Wire `(parent_execution_id, parent_id)` if `scheduling_event_id` is an owned sub-orchestration
+    /// detached in this turn.
+    pub(crate) fn owned_start_wire_ids(&self, scheduling_event_id: u64) -> Option<(u64, u64)> {
+        self.owned_start_handles
+            .get(&scheduling_event_id)
+            .map(|(_, wire)| *wire)
     }
 
     /// Whether `handle_id` was detached in this turn (used to suppress cancels on terminal turns, rule H16).
     pub(crate) fn was_handle_detached_this_turn(&self, handle_id: &str) -> bool {
-        self.owned_start_handles.values().any(|h| h == handle_id)
+        self.owned_start_handles.values().any(|(h, _)| h == handle_id)
     }
 
     /// Handle cancellations `(handle_id, reason)` emitted in this turn.
@@ -2430,6 +2411,7 @@ fn command_matches_event_kind(cmd: &EmittedCommand, event_kind: &EventKind) -> b
                     name, instance, input, ..
                 },
                 handle,
+                ..
             },
             EventKind::SubOrchestrationScheduled {
                 name: en,

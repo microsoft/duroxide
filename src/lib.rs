@@ -706,6 +706,7 @@ impl<T: Send + 'static> DurableFuture<T> {
         inner.next_detach_position += 1;
 
         let handle_id = SubOrchestrationKind.format_handle_id(&inner.instance_id, seed, inner.execution_id, position);
+        let wire_ids = SubOrchestrationKind.encode_start_wire(seed, inner.execution_id, position);
 
         // Rewrite the pending start in place, preserving its schedule position (03-runtime-design.md §4.1).
         let entry = &mut inner.emitted_actions[idx];
@@ -725,6 +726,7 @@ impl<T: Send + 'static> DurableFuture<T> {
         entry.1 = EmittedCommand::OwnedSubOrchestration {
             action,
             handle: handle_id.clone(),
+            wire_ids,
         };
 
         // Record is live as Running in the code view immediately (rule H1).
@@ -2054,6 +2056,7 @@ pub(crate) enum EmittedCommand {
     OwnedSubOrchestration {
         action: Action,
         handle: String,
+        wire_ids: (u64, u64),
     },
     CancelHandle {
         handle: String,

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use tracing::debug;
 
-use super::handles::{HandleKindSpec, SubOrchestrationKind, parse_handle_id};
+use super::handles::{HandleKindSpec, SubOrchestrationKind};
 use super::replay_engine::{ReplayEngine, TurnResult};
 use crate::{
     Event, EventKind,
@@ -227,14 +227,9 @@ impl Runtime {
                         } => {
                             let child_full = crate::build_child_instance_id(instance, sub_instance);
                             // TLA+: docs/formal/durable-handles/DurableHandles.tla LinkFields, OpStart
-                            let (parent_execution_id, parent_id) =
-                                if let Some(handle_id) = turn.owned_start_handle(*scheduling_event_id) {
-                                    let parsed =
-                                        parse_handle_id(handle_id).expect("owned handle id must parse before dispatch");
-                                    SubOrchestrationKind.encode_start_wire(&parsed)
-                                } else {
-                                    (execution_id, *scheduling_event_id)
-                                };
+                            let (parent_execution_id, parent_id) = turn
+                                .owned_start_wire_ids(*scheduling_event_id)
+                                .unwrap_or((execution_id, *scheduling_event_id));
                             orchestrator_items.push(WorkItem::StartOrchestration {
                                 instance: child_full,
                                 orchestration: name.clone(),
@@ -283,10 +278,14 @@ impl Runtime {
                 enqueue_detached_from_pending(turn.pending_actions());
 
                 // Rule H4 & H16: owned starts detached in a terminal turn are not sent, and
-                // cancels are only sent for handles whose start was already committed.
-                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, OpCancel
+                // cancels are only sent for already-started, unsettled handles (p3b extends this
+                // path to full EndCancel owner-end cleanup of all running handles).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
                 for (handle_id, reason) in turn.handle_cancels() {
-                    if !turn.was_handle_detached_this_turn(handle_id) {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
                         orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
                     }
                 }
@@ -326,10 +325,14 @@ impl Runtime {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
 
-                // Rule H4 & H16: send explicit handle cancels only for already-started handles.
-                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, OpCancel
+                // Rule H4 & H16: send explicit handle cancels only for already-started, unsettled
+                // handles (p3b extends this path to full EndCancel owner-end cleanup).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
                 for (handle_id, reason) in turn.handle_cancels() {
-                    if !turn.was_handle_detached_this_turn(handle_id) {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
                         orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
                     }
                 }
@@ -440,10 +443,8 @@ impl Runtime {
                         instance: sub_instance,
                         input: child_input,
                     } = action
-                        && let Some(handle_id) = turn.owned_start_handle(*scheduling_event_id)
+                        && let Some((parent_execution_id, parent_id)) = turn.owned_start_wire_ids(*scheduling_event_id)
                     {
-                        let parsed = parse_handle_id(handle_id).expect("owned handle id must parse before dispatch");
-                        let (parent_execution_id, parent_id) = SubOrchestrationKind.encode_start_wire(&parsed);
                         orchestrator_items.push(WorkItem::StartOrchestration {
                             instance: crate::build_child_instance_id(instance, sub_instance),
                             orchestration: name.clone(),
@@ -495,9 +496,14 @@ impl Runtime {
                     });
                 }
 
-                // Rule H4 & H16: send explicit handle cancels only for already-started handles.
+                // Rule H4 & H16: send explicit handle cancels only for already-started, unsettled
+                // handles (p3b extends this path to full EndCancel owner-end cleanup).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
                 for (handle_id, cancel_reason) in turn.handle_cancels() {
-                    if !turn.was_handle_detached_this_turn(handle_id) {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
                         orchestrator_items
                             .push(SubOrchestrationKind.build_cancel_work_item(handle_id, cancel_reason.clone()));
                     }

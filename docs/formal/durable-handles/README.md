@@ -13,16 +13,16 @@ Handle-lifecycle actions (`DurableHandles.tla` and handle-specific steps in `Han
 
 ## Recorded Verification Runs
 
-The `results/*.results.tsv` tables hold the outcomes of the 96 directed TLC cases.
-In part `p2`, the directed `Replay` (48 cases) and `Control` (9 cases) suites were re-run against the pinned `tla2tools.jar` (`bash check.sh Replay Control`): all **57/57** cases matched their expected outcomes (`Replay`: 22 comparison PASS, 16 diagnostic witnesses, 10 deliberate faults; `Control`: 4 comparison PASS, 5 diagnostic witnesses).
+The `results/*.results.tsv` tables hold the outcomes of the 101 directed TLC cases.
+In part `p3a`, `HandleReplay.tla` added `EarlyReconcile` (for early-return handle command validation under `H29` while preserving `H34` for ordinary executions) and 5 directed early-return cases (`ReplayG11EarlyReturn`, `ReplayEndpointEarlyReturn`, `ReplayFaultEarlyReturn`, `ReplayOrdinaryEarlyReturn`, `ReplayWitnessOrdinaryEarlyReturn`).
 
 | Suite | Results file | Cases | Comparison (PASS) | Diagnostic witnesses | Deliberate faults | Matched |
 |---|---|---:|---:|---:|---:|---:|
-| Control (re-run in `p2`) | `results/Control.results.tsv` | 9 | 4 | 5 | 0 | 9/9 |
+| Control | `results/Control.results.tsv` | 9 | 4 | 5 | 0 | 9/9 |
 | Protocol | `results/Protocol.results.tsv` | 34 | 13 | 9 | 12 | 34/34 |
-| Replay (re-run in `p2`) | `results/Replay.results.tsv` | 48 | 22 | 16 | 10 | 48/48 |
+| Replay | `results/Replay.results.tsv` | 53 | 24 | 18 | 11 | 53/53 |
 | Review | `results/Review.results.tsv` | 5 | 1 | 3 | 1 | 5/5 |
-| **Total** | | **96** | **40** | **33** | **23** | **96/96** |
+| **Total** | | **101** | **42** | **35** | **24** | **101/101** |
 
 - **Comparison cases (40):** Exhaustive TLC completed with `PASS` (`0` invariant violations).
 - **Diagnostic witnesses (33):** Negated canary invariants emitted concrete reachability traces proving each protocol branch is exercised.
