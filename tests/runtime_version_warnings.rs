@@ -33,6 +33,7 @@ async fn invalid_stamp_warns_on_every_turn() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         );
         start.duroxide_version = stamp.into();

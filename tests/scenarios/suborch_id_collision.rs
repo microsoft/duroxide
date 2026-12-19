@@ -177,6 +177,7 @@ async fn in_flight_instance_keeps_pre_upgrade_child_id_on_replay() {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -724,6 +725,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -777,6 +779,7 @@ async fn legacy_provider_bypass_terminal_collision_routes_via_fallback_on_fresh_
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(

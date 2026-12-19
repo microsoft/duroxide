@@ -1507,12 +1507,11 @@ mod tests {
         test_kv_delta_prune_untouched_key_survives(&SqliteTestFactory).await;
     }
 
-    // Durable handles validation tests (Tasks 12 & 14: rules H3, H15, H18, H22, H26, H38-H40)
+    // Durable handles validation tests (Task 12: rules H3, H15, H18, H22, H26)
     use duroxide::provider_validations::handles::{
         test_handle_owner_end_cancels_carried_children, test_handle_release_cancels_and_drops_late_reply,
         test_handle_result_survives_rollover, test_handle_unmatched_reply_dropped_without_failing_owner,
-        test_new_events_and_fields_round_trip, test_owned_activity_cancel_vs_completion_race,
-        test_owned_activity_round_trip_and_prune,
+        test_new_events_and_fields_round_trip,
     };
 
     #[tokio::test]
@@ -1539,6 +1538,11 @@ mod tests {
     async fn test_sqlite_handle_unmatched_reply_dropped_without_failing_owner() {
         test_handle_unmatched_reply_dropped_without_failing_owner(&SqliteTestFactory).await;
     }
+
+    // Owned activity handle validation tests (Task 14: rules H38-H40)
+    use duroxide::provider_validations::handles::{
+        test_owned_activity_cancel_vs_completion_race, test_owned_activity_round_trip_and_prune,
+    };
 
     #[tokio::test]
     async fn test_sqlite_owned_activity_round_trip_and_prune() {

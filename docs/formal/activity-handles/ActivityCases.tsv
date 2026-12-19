@@ -17,3 +17,6 @@ ActivityWrongId	ActivityDetach	deliberate	NoCrossRun	Match a foreign reply by sc
 ActivityReissue	ActivityDetach	deliberate	OneSchedule	Start the activity again on rollover
 ActivityLostKey	ActivityDetach	deliberate	PruneSafe	Discard the original cancellation key at rollover
 ActivityLostWait	ActivityDetach	deliberate	HasOutcomePath	Cancel work on dropped wait
+ActivityCapPin	ActivityDetach	comparison	PASS	Pinned execution capability keeps replay stable across mid-execution provider upgrade and downgrade
+ActivityCapWitness	ActivityDetach	diagnostic	CanaryCapPin	Reach replay after mid-execution provider upgrade with fallback preserved
+ActivityLiveCap	ActivityDetach	deliberate	CapPinStable	Read live provider capability on replay after mid-execution upgrade

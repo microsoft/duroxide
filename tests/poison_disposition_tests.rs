@@ -421,6 +421,7 @@ async fn check_propagated_poison(source: PoisonSource, outcome: AckOutcome) {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(2, INSTANCE, 1, None, scheduled),

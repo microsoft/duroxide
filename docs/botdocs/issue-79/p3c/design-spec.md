@@ -103,7 +103,6 @@ Only the transaction that deletes the row enqueues a marked reply; the loser enq
 |---|---|---|
 | PostgreSQL provider procedures and PG validations | Step 4 (`duroxide-pg`, `duroxide-pg-opt`) | `duroxide-pg` builds unchanged and defaults `supports_owned_activities()` to `false` until Step 4 ships its migration. |
 | Node.js and Python binding APIs | Step 5 (`duroxide-node`, `duroxide-python`) | Exposing `detachHandle` on activities and `waitOnAny` in JS and Python generators. |
-| Mid-execution provider upgrade without a new start field | Rollout rule (`H42`) | Adding a capability field to `OrchestrationStarted` would violate `H34` and `input.relax`. Pre-`0.4.0` executions stay pinned via `duroxide_version`; `0.4.0` runs that lose capability are refused before execution. |
 | Exactly-once external side effects | Application idempotency (`H41`) | A worker that loses its lease after an external call may run twice; callers use idempotency keys. |
 | Mixed-fleet older activity workers | Operator rollout (`03-runtime-design.md` §10.1) | An execution version filter does not restrict activity workers; operators must upgrade all eligible workers before the first activity detach. |
 | Release tagging or `CHANGELOG.md` edits | Release PR after `p3c` merges | Changelog text goes in `implementation-report.md`. |
@@ -123,11 +122,15 @@ Only the transaction that deletes the row enqueues a marked reply; the loser enq
 
 ## (h) Compatibility and Risks
 
-- **Ordinary operations (`H34`):** Orchestrations that never detach an activity write byte-identical `ActivityScheduled`, `ActivityExecute`, `ActivityCompleted`, and `ActivityFailed` JSON with no new fields.
-- **Additive provider contract (`H42`):** `Provider::supports_owned_activities()` defaults to `false`, and `Provider::ack_orchestration_item_with_owned_cancels` delegates to `ack_orchestration_item` when `owned_activity_cancels` is empty. `SqliteProvider` overrides both.
-- **Source break in `0.4.0`:** Existing struct literals for `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` gain optional fields (`None` for ordinary work). `HandleKind` and `DurableHandleError` are already `#[non_exhaustive]`.
-- **SQLite schema:** Zero table or column changes.
-- **Mixed-fleet rollout:** Unlike owned children, execution version pins do not stop an older worker from fetching `ActivityExecute`. Upgrade storage and every eligible activity and orchestration worker before enabling owned activity detaches; drain owned work before rollback.
+| Area | Rule and behavior |
+|---|---|
+| Ordinary operations (`H34`) | Capable providers (`SqliteProvider` or upgraded PG) omit all new fields when `None`, keeping JSON byte-identical. |
+| `H34` exception (`H42`) | Incapable `0.4.0+` providers write `owned_activities_unsupported: Some(true)` on `OrchestrationStarted` so replay ignores mid-execution provider upgrades. Older workers ignore it. |
+| Additive provider contract (`H42`) | `Provider::supports_owned_activities()` defaults to `false`. `ack_orchestration_item_with_owned_cancels` delegates to `ack_orchestration_item` when empty. `SqliteProvider` overrides both. |
+| Lost capability refusal (`H42`) | If a capable execution's live provider later loses support, the dispatcher refuses and abandons any turn starting, replying to, or cancelling owned activities. |
+| Source break in `0.4.0` | Struct literals for changed `EventKind`, `WorkItem`, and `CarriedHandle` variants gain optional fields. `HandleKind` and `DurableHandleError` remain `#[non_exhaustive]`. |
+| SQLite schema | Zero table or column changes. |
+| Mixed-fleet rollout | Version pins do not gate activity workers. Upgrade storage and all eligible workers before the first activity detach; drain owned work before rollback. |
 
 ---
 
@@ -135,31 +138,43 @@ Only the transaction that deletes the row enqueues a marked reply; the loser enq
 
 | Relaxed rule | Why needed | Exact edits made | Approval |
 |---|---|---|---|
-| `existing-test-edit` (struct literals) | Adding optional `handle` / `owned` / `schedule_id` fields from `03-runtime-design.md` §2 to `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` causes compile errors at existing struct literals. | Added `<field>: None` only (zero assertion or behavior changes) across 33 existing files (169 sites total; file counts below). Registered 2 new validation tests in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (struct literals) | Adding optional `handle`, `owned`, `schedule_id`, and `owned_activities_unsupported` fields to `EventKind::ActivityScheduled`, `EventKind::OrchestrationStarted`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` causes compile errors at existing struct literals. | Added `<field>: None` only (zero assertion or behavior changes) across 55 existing files (315 sites total, including `#[cfg(test)]` blocks in 6 `src/` files; complete file table below). Appended 2 new validation registrations in `tests/sqlite_provider_validations.rs`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`; `owned_activities_unsupported` approved by lead session `cd4f6fa0`, 2026-12-18 23:30 PST. |
 | `existing-test-edit` (`p3a` activity gap test) | `tests/handle_tests.rs` `detach_refuses_explicit_id_and_unsupported_kind_and_starts_nothing` explicitly tested `p3a`'s declared activity gap (`schedule_activity(...).detach_handle() == Err(KindNotSupported)`). | Updated that one call to `schedule_activity("SideEffect", "in").map(\|r\| r.map(\|s\| s.len())).detach_handle() == Err(NotDetachable(Mapped))`, keeping all existing assertions (`activity_runs == 0`, zero history events). | Extended approval by `@affandar`, 2026-12-18 20:51 PST ("Allow it and extend the approval"). |
-| `documented-limit` | `0.4.0` minor source break for literal builders of the changed `EventKind`, `WorkItem`, and `CarriedHandle` variants, plus additive `HandleKind::Activity` and `DurableHandleError::Empty`. | Documented every changed and new variant under What This Adds below and in the `0.4.0` section of `docs/migration-guide.md`. JSON stays byte-identical when fields are `None`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `documented-limit` | `0.4.0` minor source break for literal builders of the changed variants, additive `HandleKind::Activity` and `DurableHandleError::Empty`, plus the incapable-provider `H34` exception. | Documented every changed and new variant and the `H34` incapable-provider exception under What This Adds below and in the `0.4.0` section of `docs/migration-guide.md`. JSON stays byte-identical on capable providers. | Standing approval by `@affandar`, 2026-12-18 18:36 PST; `owned_activities_unsupported` and `H34` exception approved by lead session `cd4f6fa0`, 2026-12-18 23:30 PST. |
 
-Struct-literal `<field>: None` completion counts across existing files (169 sites across 33 files):
+Struct-literal `<field>: None` completion counts across existing files (315 sites across 55 files):
 
 | File | Sites | File | Sites |
 |---|---:|---|---:|
-| `src/provider_validation/atomicity.rs` | 8 | `tests/capability_filtering_tests.rs` | 1 |
-| `src/provider_validation/cancellation.rs` | 20 | `tests/continue_as_new_tests.rs` | 2 |
-| `src/provider_validation/deletion.rs` | 4 | `tests/handle_serde_tests.rs` | 4 |
-| `src/provider_validation/error_handling.rs` | 1 | `tests/nondeterminism_tests.rs` | 5 |
-| `src/provider_validation/handles.rs` | 3 | `tests/poison_disposition_tests.rs` | 2 |
-| `src/provider_validation/instance_locking.rs` | 8 | `tests/poison_message_tests.rs` | 2 |
-| `src/provider_validation/lock_expiration.rs` | 11 | `tests/provider_atomic_tests.rs` | 5 |
-| `src/provider_validation/management.rs` | 2 | `tests/reliability_tests.rs` | 1 |
-| `src/provider_validation/multi_execution.rs` | 4 | `tests/replay_engine/action_to_event.rs` | 4 |
-| `src/provider_validation/poison_message.rs` | 13 | `tests/replay_engine/completion_messages.rs` | 1 |
-| `src/provider_validation/queue_semantics.rs` | 13 | `tests/replay_engine/helpers.rs` | 5 |
-| `src/provider_validation/race_replay.rs` | 7 | `tests/replay_engine/history_corruption.rs` | 2 |
-| `src/provider_validation/sessions.rs` | 4 | `tests/replay_poll_rule_tests.rs` | 2 |
-| `src/provider_validation/tag_filtering.rs` | 3 | `tests/scenarios/version_replay_bug.rs` | 9 |
-| `tests/activity_admission_tests.rs` | 1 | `tests/sqlite_tests.rs` | 16 |
-| `tests/can_abandon_failure.rs` | 1 | `tests/tag_serde_tests.rs` | 4 |
-| `tests/cancellation_corner_cases.rs` | 1 | **Total** | **169** |
+| `src/provider_validation/atomicity.rs` | 14 | `tests/can_abandon_failure.rs` | 5 |
+| `src/provider_validation/bulk_deletion.rs` | 1 | `tests/cancellation_corner_cases.rs` | 1 |
+| `src/provider_validation/cancellation.rs` | 31 | `tests/capability_filtering_tests.rs` | 1 |
+| `src/provider_validation/capability_filtering.rs` | 1 | `tests/common/mod.rs` | 2 |
+| `src/provider_validation/deletion.rs` | 13 | `tests/continue_as_new_tests.rs` | 2 |
+| `src/provider_validation/error_handling.rs` | 3 | `tests/handle_rollover_tests.rs` | 3 |
+| `src/provider_validation/handles.rs` | 5 | `tests/handle_serde_tests.rs` | 5 |
+| `src/provider_validation/instance_creation.rs` | 5 | `tests/handle_tests.rs` | 1 |
+| `src/provider_validation/instance_locking.rs` | 8 | `tests/invocation_cleanup_tests.rs` | 1 |
+| `src/provider_validation/kv_store.rs` | 2 | `tests/nondeterminism_tests.rs` | 5 |
+| `src/provider_validation/lock_expiration.rs` | 13 | `tests/parent_execution_id_serde_tests.rs` | 1 |
+| `src/provider_validation/management.rs` | 8 | `tests/poison_disposition_tests.rs` | 3 |
+| `src/provider_validation/mod.rs` | 1 | `tests/poison_message_tests.rs` | 2 |
+| `src/provider_validation/multi_execution.rs` | 10 | `tests/provider_atomic_tests.rs` | 7 |
+| `src/provider_validation/poison_message.rs` | 15 | `tests/races_tests.rs` | 1 |
+| `src/provider_validation/prune.rs` | 2 | `tests/reliability_tests.rs` | 1 |
+| `src/provider_validation/queue_semantics.rs` | 15 | `tests/replay_engine/action_to_event.rs` | 4 |
+| `src/provider_validation/race_replay.rs` | 16 | `tests/replay_engine/completion_messages.rs` | 1 |
+| `src/provider_validation/sessions.rs` | 4 | `tests/replay_engine/handles.rs` | 1 |
+| `src/provider_validation/tag_filtering.rs` | 4 | `tests/replay_engine/helpers.rs` | 6 |
+| `src/providers/sqlite.rs` (`#[cfg(test)]`) | 16 | `tests/replay_engine/history_corruption.rs` | 2 |
+| `src/runtime/execution.rs` (`#[cfg(test)]`) | 1 | `tests/replay_poll_rule_tests.rs` | 3 |
+| `src/runtime/handles.rs` (`#[cfg(test)]`) | 1 | `tests/runtime_version_warnings.rs` | 1 |
+| `src/runtime/invocation_scope.rs` (`#[cfg(test)]`) | 1 | `tests/scenarios/replay_versioning.rs` | 1 |
+| `src/runtime/replay_engine.rs` (`#[cfg(test)]`) | 1 | `tests/scenarios/suborch_id_collision.rs` | 3 |
+| `src/runtime/state_helpers.rs` (`#[cfg(test)]`) | 18 | `tests/scenarios/version_replay_bug.rs` | 15 |
+| `tests/activity_admission_tests.rs` | 1 | `tests/sqlite_tests.rs` | 23 |
+| | | `tests/tag_serde_tests.rs` | 4 |
+| **Total** | | **55 files** | **315** |
 
 ---
 
@@ -170,13 +185,15 @@ Struct-literal `<field>: None` completion counts across existing files (169 site
 | Public API (`src/lib.rs`) | `OrchestrationContext::wait_on_any(&self, handles: &[DurableHandle]) -> DurableHandleAnyWait` | Ordered snapshot list wait (`H43`–`H46`). |
 | Public API (`src/lib.rs`) | `pub struct DurableHandleAnyWait` (`Future<Output = Result<(usize, DurableHandleClaim), DurableHandleError>>`, `Send`) | Exported at crate root. |
 | Public enum variants (`src/lib.rs`) | `DurableHandleError::Empty`, `HandleKind::Activity` | Both enums are `#[non_exhaustive]`. |
-| Changed `EventKind` field (`src/lib.rs`) | `EventKind::ActivityScheduled { .., handle: Option<String> }` | Omitted from JSON when `None`. |
+| Changed `EventKind` fields (`src/lib.rs`) | `EventKind::ActivityScheduled.handle: Option<String>`, `EventKind::OrchestrationStarted.owned_activities_unsupported: Option<bool>` | Omitted from JSON when `None`; `owned_activities_unsupported` is `Some(true)` only on incapable `0.4.0+` providers (`H34` exception). |
 | Changed struct field (`src/lib.rs`) | `CarriedHandle { .., schedule_id: Option<u64> }` | Omitted from JSON when `None`. |
-| New provider types (`src/providers/mod.rs`) | `OwnedActivityMetadata`, `OwnedActivityCancel` | Exported from `duroxide::providers`. |
+| New provider types (`src/providers/mod.rs` & crate root `src/lib.rs`) | `OwnedActivityMetadata`, `OwnedActivityCancel` | Exported from `duroxide::providers` and re-exported at crate root `duroxide`. |
 | Changed `WorkItem` fields (`src/providers/mod.rs`) | `WorkItem::ActivityExecute.owned: Option<OwnedActivityMetadata>`, `WorkItem::ActivityCompleted.handle: Option<String>`, `WorkItem::ActivityFailed.handle: Option<String>` | All omitted from JSON when `None`. |
-| Additive `Provider` methods (`src/providers/mod.rs`) | `Provider::supports_owned_activities(&self) -> bool` (default `false`), `Provider::ack_orchestration_item_with_owned_cancels(...)` | Default forwards to `ack_orchestration_item` when empty; `SqliteProvider` and `InstrumentedProvider` override. |
-| Formal models (`docs/formal/activity-handles/`) | `ActivityDetach.tla`, `WaitAnyReplay.tla`, 27 `.cfg` cases, `ActivityCases.tsv`, `AnyCases.tsv`, `check.sh`, `cases.py`, `README.md`, `SOURCE-MAP.md` | All 27 directed TLC cases verified. |
-| Documentation (`docs/migration-guide.md`) | `0.4.0` owned-activity source break and rollout facts (`03-runtime-design.md` §10.1) | Added to existing `0.4.0` section. |
+| Additive `Provider` methods (`src/providers/mod.rs`) | `Provider::supports_owned_activities(&self) -> bool` (default `false`), `Provider::ack_orchestration_item_with_owned_cancels(...)` | Default forwards to `ack_orchestration_item` when empty; `SqliteProvider`, `InstrumentedProvider`, and `TestProvider` override. |
+| Public replay getter (`src/runtime/replay_engine.rs`) | `ReplayEngine::unmatched_activity_replies(&self) -> u64` | Counts dropped unmatched owned-activity replies (`H26`). |
+| Provider validation exports (`src/provider_validation/handles.rs`) | `test_owned_activity_round_trip_and_prune`, `test_owned_activity_cancel_vs_completion_race` | Re-exported under `duroxide::provider_validations::handles` and registered in `tests/sqlite_provider_validations.rs`. |
+| Formal models (`docs/formal/activity-handles/`) | `ActivityDetach.tla`, `WaitAnyReplay.tla`, 30 `.cfg` cases (27 baseline + `ActivityCapPin`, `ActivityCapWitness`, `ActivityLiveCap`), `ActivityCases.tsv`, `AnyCases.tsv`, `check.sh`, `cases.py`, `README.md`, `SOURCE-MAP.md` | All 30 directed TLC cases verified. |
+| Documentation (`docs/migration-guide.md`) | `0.4.0` owned-activity source break, `H34` incapable-provider exception, and rollout facts (`03-runtime-design.md` §10.1) | Added to existing `0.4.0` section. |
 | Stored columns / SQL migrations | None | Tables and columns stay unchanged. |
 
 ---

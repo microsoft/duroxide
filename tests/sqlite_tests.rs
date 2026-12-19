@@ -443,6 +443,7 @@ async fn test_sqlite_provider_basic() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -822,6 +823,7 @@ async fn test_sqlite_file_concurrent_access() {
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],
@@ -981,6 +983,7 @@ async fn test_sqlite_provider_transactional() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1154,6 +1157,7 @@ async fn test_sqlite_provider_timer_queue() {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],
@@ -1212,6 +1216,7 @@ async fn test_execution_status_running() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1293,6 +1298,7 @@ async fn test_execution_output_captured_on_continue_as_new() {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1392,6 +1398,7 @@ async fn test_instrumented_provider_semantic_equivalence() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     )];
 

@@ -386,6 +386,7 @@ async fn create_completed_instance_with_parent(
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],

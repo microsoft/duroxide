@@ -208,6 +208,7 @@ async fn race_event_vs_timer_event_wins_with(store: StdArc<dyn Provider>) {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             event(2, EventKind::ExternalSubscribed { name: "Race".into() }),

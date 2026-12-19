@@ -465,22 +465,35 @@ async fn prune_origin_then_redeliver_and_cancel() {
         )
         .await
         .unwrap();
+    client
+        .start_orchestration(
+            "prune-owner-bulk",
+            "PruneOwner",
+            serde_json::to_string(&State::Start).unwrap(),
+        )
+        .await
+        .unwrap();
 
-    // Wait until E2 has started and parked on schedule_wait("go").
+    // Wait until E2 has started and parked on schedule_wait("go") for BOTH instances.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let execs = store.list_executions("prune-owner").await.unwrap();
-        if execs.contains(&2) {
-            let h2 = store.read_with_execution("prune-owner", 2).await.unwrap();
-            if h2
-                .iter()
-                .any(|e| matches!(e.kind, EventKind::ExternalSubscribed { ref name } if name == "go"))
-            {
-                break;
+    for inst in ["prune-owner", "prune-owner-bulk"] {
+        loop {
+            let execs = store.list_executions(inst).await.unwrap();
+            if execs.contains(&2) {
+                let h2 = store.read_with_execution(inst, 2).await.unwrap();
+                if h2
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::ExternalSubscribed { ref name } if name == "go"))
+                {
+                    break;
+                }
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for E2 of {inst}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for E2");
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     // Verify E1 has NO ActivityCancelRequested breadcrumbs for owned activities.
@@ -491,7 +504,7 @@ async fn prune_origin_then_redeliver_and_cancel() {
         "owned activities must be excluded from rollover cancellation scan: {h1:?}"
     );
 
-    // Prune E1 using prune_executions! E1's history is now completely gone.
+    // Prune E1 of `prune-owner` using single-instance `prune_executions`.
     let prune_res = store
         .prune_executions(
             "prune-owner",
@@ -505,8 +518,8 @@ async fn prune_origin_then_redeliver_and_cancel() {
     assert_eq!(prune_res.executions_deleted, 1);
     assert!(store.read_with_execution("prune-owner", 1).await.unwrap().is_empty());
 
-    // Also test bulk prune on a second instance carrying an owned activity.
-    let _bulk = store
+    // Prune E1 of `prune-owner-bulk` using `prune_executions_bulk` and assert deletion!
+    let bulk = store
         .prune_executions_bulk(
             InstanceFilter::default(),
             PruneOptions {
@@ -516,6 +529,18 @@ async fn prune_origin_then_redeliver_and_cancel() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        bulk.executions_deleted, 1,
+        "bulk prune must delete E1 of prune-owner-bulk"
+    );
+    assert!(
+        store
+            .read_with_execution("prune-owner-bulk", 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "prune-owner-bulk E1 history must be pruned"
+    );
 
     rt1.shutdown(None).await;
 
@@ -524,38 +549,49 @@ async fn prune_origin_then_redeliver_and_cancel() {
     full_opts.worker_tag_filter = TagFilter::default_and(["gpu"]);
     let rt2 = runtime::Runtime::start_with_options(store.clone(), activities, orchestrations, full_opts).await;
 
-    // Wait for Export to finish (reply queued while E2 is still parked on "go"), then wake E2.
+    // Wait for BOTH Export activities (one per instance) to finish while both E2s remain parked on "go".
     let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-    while runs.load(Ordering::SeqCst) == 0 {
-        assert!(tokio::time::Instant::now() < deadline2, "Export never ran");
+    while runs.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "both Export activities never ran"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     client.raise_event("prune-owner", "go", "1").await.unwrap();
+    client.raise_event("prune-owner-bulk", "go", "1").await.unwrap();
 
     let st = client
         .wait_for_orchestration("prune-owner", Duration::from_secs(10))
         .await
         .unwrap();
+    let st_bulk = client
+        .wait_for_orchestration("prune-owner-bulk", Duration::from_secs(10))
+        .await
+        .unwrap();
     rt2.shutdown(None).await;
 
     assert_eq!(completed_output(st), "exported:job-1|cancelled:prune-cancel");
+    assert_eq!(completed_output(st_bulk), "exported:job-1|cancelled:prune-cancel");
     assert_eq!(
         runs.load(Ordering::SeqCst),
-        1,
-        "activity must not be reissued on rollover"
+        2,
+        "each instance's activity must run exactly once (no rollover reissue)"
     );
     let obs = observed.lock().unwrap();
-    assert_eq!(
-        obs.as_slice(),
-        &[(
-            "PruneOwner".to_string(),
-            "1.0.0".to_string(),
-            1u64,
-            Some("s9".to_string()),
-            Some("gpu".to_string()),
-        )]
-    );
+    assert_eq!(obs.len(), 2);
+    for entry in obs.iter() {
+        assert_eq!(
+            entry,
+            &(
+                "PruneOwner".to_string(),
+                "1.0.0".to_string(),
+                1u64,
+                Some("s9".to_string()),
+                Some("gpu".to_string()),
+            )
+        );
+    }
 }
 
 /// Rule H40: completion vs cancellation race in both orders, same-turn detach+cancel,
@@ -649,18 +685,271 @@ async fn cancel_and_ack_choose_one_reply() {
     assert_eq!(completed_output(st_c), "released");
     assert_eq!(same_turn_runs.load(Ordering::SeqCst), 0);
 
-    // Case A: Completion wins before cancel.
-    client
-        .start_orchestration("h40-comp-wins", "CompletionWins", "")
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    client.raise_event("h40-comp-wins", "after-worker", "1").await.unwrap();
-    let st_a = client
-        .wait_for_orchestration("h40-comp-wins", Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(st_a), "done:win");
+    // Case A: Deterministic race — worker commits `ActivityCompleted` while owner holds its turn
+    // lock executing `cancel_handle`. The cancel transaction sees 0 rows and enqueues nothing;
+    // the queued, unread success settles the handle on the next turn (zero sleeps, H40).
+    {
+        struct RaceWorkerBeforeCancelProvider {
+            inner: Arc<SqliteProvider>,
+            raced: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Provider for RaceWorkerBeforeCancelProvider {
+            fn supports_owned_activities(&self) -> bool {
+                self.inner.supports_owned_activities()
+            }
+            async fn fetch_orchestration_item(
+                &self,
+                lock_timeout: Duration,
+                poll_timeout: Duration,
+                filter: Option<&DispatcherCapabilityFilter>,
+            ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
+                self.inner
+                    .fetch_orchestration_item(lock_timeout, poll_timeout, filter)
+                    .await
+            }
+            async fn ack_orchestration_item(
+                &self,
+                lock_token: &str,
+                execution_id: u64,
+                history_delta: Vec<Event>,
+                worker_items: Vec<WorkItem>,
+                orchestrator_items: Vec<WorkItem>,
+                metadata: ExecutionMetadata,
+                cancelled_activities: Vec<ScheduledActivityIdentifier>,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .ack_orchestration_item(
+                        lock_token,
+                        execution_id,
+                        history_delta,
+                        worker_items,
+                        orchestrator_items,
+                        metadata,
+                        cancelled_activities,
+                    )
+                    .await
+            }
+            async fn ack_orchestration_item_with_owned_cancels(
+                &self,
+                lock_token: &str,
+                execution_id: u64,
+                history_delta: Vec<Event>,
+                worker_items: Vec<WorkItem>,
+                orchestrator_items: Vec<WorkItem>,
+                metadata: ExecutionMetadata,
+                cancelled_activities: Vec<ScheduledActivityIdentifier>,
+                owned_activity_cancels: Vec<OwnedActivityCancel>,
+            ) -> Result<(), ProviderError> {
+                // Right before committing the owner's `cancel_handle`, let a worker fetch and
+                // commit `ActivityCompleted` first so the success is queued unread when cancel runs!
+                if !owned_activity_cancels.is_empty() && self.raced.swap(false, Ordering::SeqCst) {
+                    let (work, wtok, _) = self
+                        .inner
+                        .fetch_work_item(Duration::from_secs(5), Duration::ZERO, None, &TagFilter::Any)
+                        .await?
+                        .expect("queued owned activity for race");
+                    let (inst, exec_id, act_id, handle) = match work {
+                        WorkItem::ActivityExecute {
+                            instance,
+                            execution_id,
+                            id,
+                            owned: Some(meta),
+                            ..
+                        } => (instance, execution_id, id, meta.handle),
+                        other => panic!("expected owned ActivityExecute, got {other:?}"),
+                    };
+                    self.inner
+                        .ack_work_item(
+                            &wtok,
+                            Some(WorkItem::ActivityCompleted {
+                                instance: inst,
+                                execution_id: exec_id,
+                                id: act_id,
+                                result: "done:win".to_string(),
+                                handle: Some(handle),
+                            }),
+                        )
+                        .await?;
+                }
+                self.inner
+                    .ack_orchestration_item_with_owned_cancels(
+                        lock_token,
+                        execution_id,
+                        history_delta,
+                        worker_items,
+                        orchestrator_items,
+                        metadata,
+                        cancelled_activities,
+                        owned_activity_cancels,
+                    )
+                    .await
+            }
+            async fn abandon_orchestration_item(
+                &self,
+                lock_token: &str,
+                delay: Option<Duration>,
+                ignore_attempt: bool,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .abandon_orchestration_item(lock_token, delay, ignore_attempt)
+                    .await
+            }
+            async fn read(&self, instance: &str) -> Result<Vec<Event>, ProviderError> {
+                self.inner.read(instance).await
+            }
+            async fn read_with_execution(
+                &self,
+                instance: &str,
+                execution_id: u64,
+            ) -> Result<Vec<Event>, ProviderError> {
+                self.inner.read_with_execution(instance, execution_id).await
+            }
+            async fn append_with_execution(
+                &self,
+                instance: &str,
+                execution_id: u64,
+                new_events: Vec<Event>,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .append_with_execution(instance, execution_id, new_events)
+                    .await
+            }
+            async fn enqueue_for_worker(&self, item: WorkItem) -> Result<(), ProviderError> {
+                self.inner.enqueue_for_worker(item).await
+            }
+            async fn fetch_work_item(
+                &self,
+                lock_timeout: Duration,
+                poll_timeout: Duration,
+                session: Option<&SessionFetchConfig>,
+                tag_filter: &TagFilter,
+            ) -> Result<Option<(WorkItem, String, u32)>, ProviderError> {
+                self.inner
+                    .fetch_work_item(lock_timeout, poll_timeout, session, tag_filter)
+                    .await
+            }
+            async fn ack_work_item(&self, token: &str, completion: Option<WorkItem>) -> Result<(), ProviderError> {
+                self.inner.ack_work_item(token, completion).await
+            }
+            async fn renew_work_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError> {
+                self.inner.renew_work_item_lock(token, extend_for).await
+            }
+            async fn abandon_work_item(
+                &self,
+                token: &str,
+                delay: Option<Duration>,
+                ignore_attempt: bool,
+            ) -> Result<(), ProviderError> {
+                self.inner.abandon_work_item(token, delay, ignore_attempt).await
+            }
+            async fn renew_orchestration_item_lock(
+                &self,
+                token: &str,
+                extend_for: Duration,
+            ) -> Result<(), ProviderError> {
+                self.inner.renew_orchestration_item_lock(token, extend_for).await
+            }
+            async fn enqueue_for_orchestrator(
+                &self,
+                item: WorkItem,
+                delay: Option<Duration>,
+            ) -> Result<(), ProviderError> {
+                self.inner.enqueue_for_orchestrator(item, delay).await
+            }
+            async fn renew_session_lock(
+                &self,
+                owner_ids: &[&str],
+                extend_for: Duration,
+                idle_timeout: Duration,
+            ) -> Result<usize, ProviderError> {
+                self.inner.renew_session_lock(owner_ids, extend_for, idle_timeout).await
+            }
+            async fn cleanup_orphaned_sessions(&self, idle_timeout: Duration) -> Result<usize, ProviderError> {
+                self.inner.cleanup_orphaned_sessions(idle_timeout).await
+            }
+            fn as_management_capability(&self) -> Option<&dyn ProviderAdmin> {
+                self.inner.as_management_capability()
+            }
+            async fn get_custom_status(
+                &self,
+                instance: &str,
+                last_seen_version: u64,
+            ) -> Result<Option<(Option<String>, u64)>, ProviderError> {
+                self.inner.get_custom_status(instance, last_seen_version).await
+            }
+            async fn get_kv_value(&self, instance: &str, key: &str) -> Result<Option<String>, ProviderError> {
+                self.inner.get_kv_value(instance, key).await
+            }
+            async fn get_kv_all_values(
+                &self,
+                instance: &str,
+            ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
+                self.inner.get_kv_all_values(instance).await
+            }
+            async fn get_instance_stats(&self, instance: &str) -> Result<Option<duroxide::SystemStats>, ProviderError> {
+                self.inner.get_instance_stats(instance).await
+            }
+        }
+
+        let race_inner = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+        let race_store = Arc::new(RaceWorkerBeforeCancelProvider {
+            inner: race_inner.clone(),
+            raced: AtomicBool::new(true),
+        });
+        let race_orchs = OrchestrationRegistry::builder()
+            .register("CompletionWins", |ctx: OrchestrationContext, _| async move {
+                let h = ctx.schedule_activity("FastOk", "win").detach_handle()?;
+                let _ = ctx.schedule_wait("trigger-cancel").await;
+                ctx.cancel_handle(&h, "too-late")?;
+                let out = ctx.wait_on(&h).await?.take()?;
+                Ok(out)
+            })
+            .build();
+        let mut opts = fast_options();
+        opts.worker_concurrency = 0; // Worker commit is driven deterministically inside the race hook.
+        let race_rt = runtime::Runtime::start_with_options(
+            race_store.clone(),
+            ActivityRegistry::builder().build(),
+            race_orchs,
+            opts,
+        )
+        .await;
+        let race_client = Client::new(race_store.clone());
+        race_client
+            .start_orchestration("h40-comp-wins", "CompletionWins", "")
+            .await
+            .unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if race_inner.get_queue_depths().await.unwrap().worker_queue == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < dl, "timed out waiting for activity row");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        race_client
+            .raise_event("h40-comp-wins", "trigger-cancel", "1")
+            .await
+            .unwrap();
+        let st_a = race_client
+            .wait_for_orchestration("h40-comp-wins", Duration::from_secs(5))
+            .await
+            .unwrap();
+        race_rt.shutdown(None).await;
+        assert_eq!(completed_output(st_a), "done:win");
+        assert!(!race_store.raced.load(Ordering::SeqCst), "race hook must have fired");
+        // Verify HandleCancelRequested WAS written (so cancel_handle ran against a Running record)
+        // AND HandleSettled holds the winning completion (never replaced by Cancelled).
+        let hist_a = race_inner.read("h40-comp-wins").await.unwrap();
+        assert!(
+            hist_a
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::HandleCancelRequested { .. })),
+            "cancel_handle must have committed against Running record before seeing completion"
+        );
+    }
 
     // Case D: Owner completes while owned activity runs -> deletes worker row.
     client
@@ -1034,6 +1323,694 @@ async fn expired_lease_does_not_lose_or_duplicate_result() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
+/// Rules H22, H23, H40: every remaining owner-end path cancels running owned activities
+/// (silently deleting their worker_queue rows):
+/// - Failed (application error)
+/// - Cancelled (client cancel_instance)
+/// - Cap-exceeded ContinueAsNew (>256 records)
+/// - Size-limit failure (fail_orchestration_for_limit, including after same-turn release)
+/// - Fallback commit (permanent ack failure)
+/// - Poison (fail_orchestration_as_poison on E1 and on E2 with carried owned activity)
+#[tokio::test]
+async fn owner_end_cancels_running_owned_activities_on_all_paths() {
+    let wait_for_worker_rows = |store: Arc<SqliteProvider>, expected: usize| async move {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if store.get_queue_depths().await.unwrap().worker_queue == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "timed out waiting for worker_queue == {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+
+    // 1. Failed + Cancelled + Cap-exceeded CAN + Size-limit failure (with same-turn release).
+    {
+        let store = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+        let orchs = OrchestrationRegistry::builder()
+            .register("FailOwner", |ctx: OrchestrationContext, _| async move {
+                let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("end").await;
+                Err("owner-failed".to_string())
+            })
+            .register("CancelOwner", |ctx: OrchestrationContext, _| async move {
+                let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("forever").await;
+                Ok("never".to_string())
+            })
+            .register("CapOwner", |ctx: OrchestrationContext, _| async move {
+                let _a = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("overflow").await;
+                for i in 0..256 {
+                    let _ = ctx.schedule_activity("Hold", format!("x{i}")).detach_handle()?;
+                }
+                ctx.continue_as_new("next").await
+            })
+            .register("LimitOwner", |ctx: OrchestrationContext, _| async move {
+                let h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("boom").await;
+                // Release in the same turn before triggering custom-status limit failure (H15 + H23).
+                ctx.release_handle(&h)?;
+                ctx.set_custom_status("x".repeat(300 * 1024));
+                Ok("never".to_string())
+            })
+            .build();
+
+        let mut opts = fast_options();
+        opts.worker_concurrency = 0; // Keep work rows in worker_queue so owner-end deletion is directly observable.
+        let rt =
+            runtime::Runtime::start_with_options(store.clone(), ActivityRegistry::builder().build(), orchs, opts).await;
+        let client = Client::new(store.clone());
+
+        // (a) Application failure
+        client.start_orchestration("end-fail", "FailOwner", "").await.unwrap();
+        wait_for_worker_rows(store.clone(), 1).await;
+        client.raise_event("end-fail", "end", "1").await.unwrap();
+        let st = client
+            .wait_for_orchestration("end-fail", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        assert_eq!(store.get_queue_depths().await.unwrap().worker_queue, 0);
+
+        // (b) Client cancellation
+        client
+            .start_orchestration("end-cancel", "CancelOwner", "")
+            .await
+            .unwrap();
+        wait_for_worker_rows(store.clone(), 1).await;
+        client.cancel_instance("end-cancel", "user-stop").await.unwrap();
+        let st = client
+            .wait_for_orchestration("end-cancel", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        assert_eq!(store.get_queue_depths().await.unwrap().worker_queue, 0);
+
+        // (c) Carry cap failure (>256 records)
+        client.start_orchestration("end-cap", "CapOwner", "").await.unwrap();
+        wait_for_worker_rows(store.clone(), 1).await;
+        client.raise_event("end-cap", "overflow", "1").await.unwrap();
+        let st = client
+            .wait_for_orchestration("end-cap", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        assert_eq!(store.get_queue_depths().await.unwrap().worker_queue, 0);
+
+        // (d) Size-limit failure after same-turn release (H15 + H23)
+        client.start_orchestration("end-limit", "LimitOwner", "").await.unwrap();
+        wait_for_worker_rows(store.clone(), 1).await;
+        client.raise_event("end-limit", "boom", "1").await.unwrap();
+        let st = client
+            .wait_for_orchestration("end-limit", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        assert_eq!(store.get_queue_depths().await.unwrap().worker_queue, 0);
+
+        rt.shutdown(None).await;
+    }
+
+    // 2. Fallback commit after permanent ack error cancels running owned activity.
+    {
+        struct FallbackActProvider {
+            inner: Arc<SqliteProvider>,
+            fail_once: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Provider for FallbackActProvider {
+            fn supports_owned_activities(&self) -> bool {
+                self.inner.supports_owned_activities()
+            }
+            async fn fetch_orchestration_item(
+                &self,
+                lock_timeout: Duration,
+                poll_timeout: Duration,
+                filter: Option<&DispatcherCapabilityFilter>,
+            ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
+                self.inner
+                    .fetch_orchestration_item(lock_timeout, poll_timeout, filter)
+                    .await
+            }
+            async fn ack_orchestration_item(
+                &self,
+                lock_token: &str,
+                execution_id: u64,
+                history_delta: Vec<Event>,
+                worker_items: Vec<WorkItem>,
+                orchestrator_items: Vec<WorkItem>,
+                metadata: ExecutionMetadata,
+                cancelled_activities: Vec<ScheduledActivityIdentifier>,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .ack_orchestration_item(
+                        lock_token,
+                        execution_id,
+                        history_delta,
+                        worker_items,
+                        orchestrator_items,
+                        metadata,
+                        cancelled_activities,
+                    )
+                    .await
+            }
+            async fn ack_orchestration_item_with_owned_cancels(
+                &self,
+                lock_token: &str,
+                execution_id: u64,
+                history_delta: Vec<Event>,
+                worker_items: Vec<WorkItem>,
+                orchestrator_items: Vec<WorkItem>,
+                metadata: ExecutionMetadata,
+                cancelled_activities: Vec<ScheduledActivityIdentifier>,
+                owned_activity_cancels: Vec<OwnedActivityCancel>,
+            ) -> Result<(), ProviderError> {
+                let is_second_turn = history_delta
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::ExternalEvent { .. }))
+                    && !history_delta
+                        .iter()
+                        .any(|e| matches!(e.kind, EventKind::OrchestrationFailed { .. }));
+                if is_second_turn && self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(ProviderError::permanent(
+                        "ack_orchestration_item_with_owned_cancels",
+                        "injected permanent ack error",
+                    ));
+                }
+                self.inner
+                    .ack_orchestration_item_with_owned_cancels(
+                        lock_token,
+                        execution_id,
+                        history_delta,
+                        worker_items,
+                        orchestrator_items,
+                        metadata,
+                        cancelled_activities,
+                        owned_activity_cancels,
+                    )
+                    .await
+            }
+            async fn abandon_orchestration_item(
+                &self,
+                lock_token: &str,
+                delay: Option<Duration>,
+                ignore_attempt: bool,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .abandon_orchestration_item(lock_token, delay, ignore_attempt)
+                    .await
+            }
+            async fn read(&self, instance: &str) -> Result<Vec<Event>, ProviderError> {
+                self.inner.read(instance).await
+            }
+            async fn read_with_execution(
+                &self,
+                instance: &str,
+                execution_id: u64,
+            ) -> Result<Vec<Event>, ProviderError> {
+                self.inner.read_with_execution(instance, execution_id).await
+            }
+            async fn append_with_execution(
+                &self,
+                instance: &str,
+                execution_id: u64,
+                new_events: Vec<Event>,
+            ) -> Result<(), ProviderError> {
+                self.inner
+                    .append_with_execution(instance, execution_id, new_events)
+                    .await
+            }
+            async fn enqueue_for_worker(&self, item: WorkItem) -> Result<(), ProviderError> {
+                self.inner.enqueue_for_worker(item).await
+            }
+            async fn fetch_work_item(
+                &self,
+                lock_timeout: Duration,
+                poll_timeout: Duration,
+                session: Option<&SessionFetchConfig>,
+                tag_filter: &TagFilter,
+            ) -> Result<Option<(WorkItem, String, u32)>, ProviderError> {
+                self.inner
+                    .fetch_work_item(lock_timeout, poll_timeout, session, tag_filter)
+                    .await
+            }
+            async fn ack_work_item(&self, token: &str, completion: Option<WorkItem>) -> Result<(), ProviderError> {
+                self.inner.ack_work_item(token, completion).await
+            }
+            async fn renew_work_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError> {
+                self.inner.renew_work_item_lock(token, extend_for).await
+            }
+            async fn abandon_work_item(
+                &self,
+                token: &str,
+                delay: Option<Duration>,
+                ignore_attempt: bool,
+            ) -> Result<(), ProviderError> {
+                self.inner.abandon_work_item(token, delay, ignore_attempt).await
+            }
+            async fn renew_orchestration_item_lock(
+                &self,
+                token: &str,
+                extend_for: Duration,
+            ) -> Result<(), ProviderError> {
+                self.inner.renew_orchestration_item_lock(token, extend_for).await
+            }
+            async fn enqueue_for_orchestrator(
+                &self,
+                item: WorkItem,
+                delay: Option<Duration>,
+            ) -> Result<(), ProviderError> {
+                self.inner.enqueue_for_orchestrator(item, delay).await
+            }
+            async fn renew_session_lock(
+                &self,
+                owner_ids: &[&str],
+                extend_for: Duration,
+                idle_timeout: Duration,
+            ) -> Result<usize, ProviderError> {
+                self.inner.renew_session_lock(owner_ids, extend_for, idle_timeout).await
+            }
+            async fn cleanup_orphaned_sessions(&self, idle_timeout: Duration) -> Result<usize, ProviderError> {
+                self.inner.cleanup_orphaned_sessions(idle_timeout).await
+            }
+            fn as_management_capability(&self) -> Option<&dyn ProviderAdmin> {
+                self.inner.as_management_capability()
+            }
+            async fn get_custom_status(
+                &self,
+                instance: &str,
+                last_seen_version: u64,
+            ) -> Result<Option<(Option<String>, u64)>, ProviderError> {
+                self.inner.get_custom_status(instance, last_seen_version).await
+            }
+            async fn get_kv_value(&self, instance: &str, key: &str) -> Result<Option<String>, ProviderError> {
+                self.inner.get_kv_value(instance, key).await
+            }
+            async fn get_kv_all_values(
+                &self,
+                instance: &str,
+            ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
+                self.inner.get_kv_all_values(instance).await
+            }
+            async fn get_instance_stats(&self, instance: &str) -> Result<Option<duroxide::SystemStats>, ProviderError> {
+                self.inner.get_instance_stats(instance).await
+            }
+        }
+
+        let inner = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+        let store = Arc::new(FallbackActProvider {
+            inner: inner.clone(),
+            fail_once: AtomicBool::new(true),
+        });
+        let orchs = OrchestrationRegistry::builder()
+            .register("FallbackOwner", |ctx: OrchestrationContext, _| async move {
+                let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("poke").await;
+                let _ = ctx.schedule_wait("more").await;
+                Ok("never".to_string())
+            })
+            .build();
+        let mut opts = fast_options();
+        opts.worker_concurrency = 0;
+        let rt =
+            runtime::Runtime::start_with_options(store.clone(), ActivityRegistry::builder().build(), orchs, opts).await;
+        let client = Client::new(store.clone());
+        client
+            .start_orchestration("end-fallback", "FallbackOwner", "")
+            .await
+            .unwrap();
+        wait_for_worker_rows(inner.clone(), 1).await;
+        client.raise_event("end-fallback", "poke", "1").await.unwrap();
+        let st = client
+            .wait_for_orchestration("end-fallback", Duration::from_secs(5))
+            .await
+            .unwrap();
+        rt.shutdown(None).await;
+        assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        assert_eq!(inner.get_queue_depths().await.unwrap().worker_queue, 0);
+    }
+
+    // 3. Poison on running E1 AND poison on E2 (carried owned activity) both delete the work row.
+    {
+        let store = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+        let orchs = OrchestrationRegistry::builder()
+            .register("PoisonE1", |ctx: OrchestrationContext, _| async move {
+                let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                let _ = ctx.schedule_wait("never").await;
+                Ok("x".to_string())
+            })
+            .register("PoisonE2", |ctx: OrchestrationContext, inp: String| async move {
+                if inp == "e1" {
+                    let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                    ctx.continue_as_new("e2").await
+                } else {
+                    Ok("never".to_string())
+                }
+            })
+            .build();
+
+        // Phase 1: seed both instances (PoisonE1 parked in E1; PoisonE2 rolls over into E2).
+        let mut opts = fast_options();
+        opts.worker_concurrency = 0;
+        let rt1 = runtime::Runtime::start_with_options(
+            store.clone(),
+            ActivityRegistry::builder().build(),
+            orchs,
+            opts.clone(),
+        )
+        .await;
+        let client = Client::new(store.clone());
+        client
+            .start_orchestration("poison-act-e1", "PoisonE1", "")
+            .await
+            .unwrap();
+        wait_for_worker_rows(store.clone(), 1).await;
+        rt1.shutdown(None).await;
+
+        // Start a runtime WITHOUT "PoisonE1" registered (max_attempts = 1) and wake it -> poisons E1!
+        let mut poison_opts = fast_options();
+        poison_opts.worker_concurrency = 0;
+        poison_opts.max_attempts = 1;
+        poison_opts.unregistered_backoff = duroxide::runtime::UnregisteredBackoffConfig {
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+        };
+        client.raise_event("poison-act-e1", "never", "1").await.unwrap();
+        let rt_poison = runtime::Runtime::start_with_options(
+            store.clone(),
+            ActivityRegistry::builder().build(),
+            OrchestrationRegistry::builder().build(),
+            poison_opts.clone(),
+        )
+        .await;
+        let st_p1 = client
+            .wait_for_orchestration("poison-act-e1", Duration::from_secs(5))
+            .await
+            .unwrap();
+        rt_poison.shutdown(None).await;
+        assert!(matches!(st_p1, OrchestrationStatus::Failed { .. }));
+        assert_eq!(
+            store.get_queue_depths().await.unwrap().worker_queue,
+            0,
+            "poison on E1 must cancel running owned activity"
+        );
+
+        // Now test poison on E2 with carried owned activity (unregistered version on E2).
+        let store2 = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+        let orchs2 = OrchestrationRegistry::builder()
+            .register("PoisonE2", |ctx: OrchestrationContext, _| async move {
+                let _h = ctx.schedule_activity("Hold", "1").detach_handle()?;
+                ctx.continue_as_new_versioned("e2", "9.9.9").await
+            })
+            .build();
+        let rt2 = runtime::Runtime::start_with_options(
+            store2.clone(),
+            ActivityRegistry::builder().build(),
+            orchs2,
+            poison_opts,
+        )
+        .await;
+        let client2 = Client::new(store2.clone());
+        client2
+            .start_orchestration("poison-act-e2", "PoisonE2", "e1")
+            .await
+            .unwrap();
+        let st_p2 = client2
+            .wait_for_orchestration("poison-act-e2", Duration::from_secs(5))
+            .await
+            .unwrap();
+        rt2.shutdown(None).await;
+        assert!(matches!(st_p2, OrchestrationStatus::Failed { .. }));
+        assert_eq!(
+            store2.get_queue_depths().await.unwrap().worker_queue,
+            0,
+            "poison on E2 must cancel carried owned activity"
+        );
+    }
+}
+
+/// Rule H40: a lost commit response (transaction commits on storage, then caller receives a
+/// transient error) neither loses nor duplicates the single activity outcome for either
+/// `ack_orchestration_item_with_owned_cancels` (cancel) or `ack_work_item` (completion).
+#[tokio::test]
+async fn lost_commit_response_preserves_single_activity_outcome() {
+    struct LostCommitResponseProvider {
+        inner: Arc<SqliteProvider>,
+        lose_orch_cancel_ack: AtomicBool,
+        lose_work_ack: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Provider for LostCommitResponseProvider {
+        fn supports_owned_activities(&self) -> bool {
+            self.inner.supports_owned_activities()
+        }
+        async fn fetch_orchestration_item(
+            &self,
+            lock_timeout: Duration,
+            poll_timeout: Duration,
+            filter: Option<&DispatcherCapabilityFilter>,
+        ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
+            self.inner
+                .fetch_orchestration_item(lock_timeout, poll_timeout, filter)
+                .await
+        }
+        async fn ack_orchestration_item(
+            &self,
+            lock_token: &str,
+            execution_id: u64,
+            history_delta: Vec<Event>,
+            worker_items: Vec<WorkItem>,
+            orchestrator_items: Vec<WorkItem>,
+            metadata: ExecutionMetadata,
+            cancelled_activities: Vec<ScheduledActivityIdentifier>,
+        ) -> Result<(), ProviderError> {
+            self.inner
+                .ack_orchestration_item(
+                    lock_token,
+                    execution_id,
+                    history_delta,
+                    worker_items,
+                    orchestrator_items,
+                    metadata,
+                    cancelled_activities,
+                )
+                .await
+        }
+        async fn ack_orchestration_item_with_owned_cancels(
+            &self,
+            lock_token: &str,
+            execution_id: u64,
+            history_delta: Vec<Event>,
+            worker_items: Vec<WorkItem>,
+            orchestrator_items: Vec<WorkItem>,
+            metadata: ExecutionMetadata,
+            cancelled_activities: Vec<ScheduledActivityIdentifier>,
+            owned_activity_cancels: Vec<OwnedActivityCancel>,
+        ) -> Result<(), ProviderError> {
+            let has_cancel = !owned_activity_cancels.is_empty();
+            self.inner
+                .ack_orchestration_item_with_owned_cancels(
+                    lock_token,
+                    execution_id,
+                    history_delta,
+                    worker_items,
+                    orchestrator_items,
+                    metadata,
+                    cancelled_activities,
+                    owned_activity_cancels,
+                )
+                .await?;
+            if has_cancel && self.lose_orch_cancel_ack.swap(false, Ordering::SeqCst) {
+                return Err(ProviderError::retryable(
+                    "ack_orchestration_item_with_owned_cancels",
+                    "simulated lost commit response after commit",
+                ));
+            }
+            Ok(())
+        }
+        async fn abandon_orchestration_item(
+            &self,
+            lock_token: &str,
+            delay: Option<Duration>,
+            ignore_attempt: bool,
+        ) -> Result<(), ProviderError> {
+            self.inner
+                .abandon_orchestration_item(lock_token, delay, ignore_attempt)
+                .await
+        }
+        async fn read(&self, instance: &str) -> Result<Vec<Event>, ProviderError> {
+            self.inner.read(instance).await
+        }
+        async fn read_with_execution(&self, instance: &str, execution_id: u64) -> Result<Vec<Event>, ProviderError> {
+            self.inner.read_with_execution(instance, execution_id).await
+        }
+        async fn append_with_execution(
+            &self,
+            instance: &str,
+            execution_id: u64,
+            new_events: Vec<Event>,
+        ) -> Result<(), ProviderError> {
+            self.inner
+                .append_with_execution(instance, execution_id, new_events)
+                .await
+        }
+        async fn enqueue_for_worker(&self, item: WorkItem) -> Result<(), ProviderError> {
+            self.inner.enqueue_for_worker(item).await
+        }
+        async fn fetch_work_item(
+            &self,
+            lock_timeout: Duration,
+            poll_timeout: Duration,
+            session: Option<&SessionFetchConfig>,
+            tag_filter: &TagFilter,
+        ) -> Result<Option<(WorkItem, String, u32)>, ProviderError> {
+            self.inner
+                .fetch_work_item(lock_timeout, poll_timeout, session, tag_filter)
+                .await
+        }
+        async fn ack_work_item(&self, token: &str, completion: Option<WorkItem>) -> Result<(), ProviderError> {
+            self.inner.ack_work_item(token, completion).await?;
+            if self.lose_work_ack.swap(false, Ordering::SeqCst) {
+                return Err(ProviderError::retryable(
+                    "ack_work_item",
+                    "simulated lost commit response after commit",
+                ));
+            }
+            Ok(())
+        }
+        async fn renew_work_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError> {
+            self.inner.renew_work_item_lock(token, extend_for).await
+        }
+        async fn abandon_work_item(
+            &self,
+            token: &str,
+            delay: Option<Duration>,
+            ignore_attempt: bool,
+        ) -> Result<(), ProviderError> {
+            self.inner.abandon_work_item(token, delay, ignore_attempt).await
+        }
+        async fn renew_orchestration_item_lock(&self, token: &str, extend_for: Duration) -> Result<(), ProviderError> {
+            self.inner.renew_orchestration_item_lock(token, extend_for).await
+        }
+        async fn enqueue_for_orchestrator(&self, item: WorkItem, delay: Option<Duration>) -> Result<(), ProviderError> {
+            self.inner.enqueue_for_orchestrator(item, delay).await
+        }
+        async fn renew_session_lock(
+            &self,
+            owner_ids: &[&str],
+            extend_for: Duration,
+            idle_timeout: Duration,
+        ) -> Result<usize, ProviderError> {
+            self.inner.renew_session_lock(owner_ids, extend_for, idle_timeout).await
+        }
+        async fn cleanup_orphaned_sessions(&self, idle_timeout: Duration) -> Result<usize, ProviderError> {
+            self.inner.cleanup_orphaned_sessions(idle_timeout).await
+        }
+        fn as_management_capability(&self) -> Option<&dyn ProviderAdmin> {
+            self.inner.as_management_capability()
+        }
+        async fn get_custom_status(
+            &self,
+            instance: &str,
+            last_seen_version: u64,
+        ) -> Result<Option<(Option<String>, u64)>, ProviderError> {
+            self.inner.get_custom_status(instance, last_seen_version).await
+        }
+        async fn get_kv_value(&self, instance: &str, key: &str) -> Result<Option<String>, ProviderError> {
+            self.inner.get_kv_value(instance, key).await
+        }
+        async fn get_kv_all_values(
+            &self,
+            instance: &str,
+        ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
+            self.inner.get_kv_all_values(instance).await
+        }
+        async fn get_instance_stats(&self, instance: &str) -> Result<Option<duroxide::SystemStats>, ProviderError> {
+            self.inner.get_instance_stats(instance).await
+        }
+    }
+
+    // Part A: Lost commit response on `ack_work_item` (worker commits completion, response is lost).
+    let inner_a = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+    let store_a = Arc::new(LostCommitResponseProvider {
+        inner: inner_a.clone(),
+        lose_orch_cancel_ack: AtomicBool::new(false),
+        lose_work_ack: AtomicBool::new(true),
+    });
+    let acts = ActivityRegistry::builder()
+        .register("Echo", |_ctx: ActivityContext, inp: String| async move {
+            Ok(format!("echo:{inp}"))
+        })
+        .build();
+    let orchs = OrchestrationRegistry::builder()
+        .register("WorkLost", |ctx: OrchestrationContext, _| async move {
+            let h = ctx.schedule_activity("Echo", "once").detach_handle()?;
+            let out = ctx.wait_on(&h).await?.take()?;
+            Ok(out)
+        })
+        .register("CancelLost", |ctx: OrchestrationContext, _| async move {
+            let h = ctx.schedule_activity("Echo", "never").detach_handle()?;
+            ctx.cancel_handle(&h, "lost-resp")?;
+            match ctx.wait_on(&h).await?.take() {
+                Err(DurableHandleError::Failed(ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { reason },
+                    ..
+                })) => Ok(format!("cancelled:{reason}")),
+                other => panic!("expected Cancelled, got {other:?}"),
+            }
+        })
+        .build();
+
+    let rt_a = runtime::Runtime::start_with_options(store_a.clone(), acts.clone(), orchs.clone(), fast_options()).await;
+    let client_a = Client::new(store_a.clone());
+    client_a
+        .start_orchestration("lost-work-ack", "WorkLost", "")
+        .await
+        .unwrap();
+    let st_a = client_a
+        .wait_for_orchestration("lost-work-ack", Duration::from_secs(5))
+        .await
+        .unwrap();
+    rt_a.shutdown(None).await;
+    assert_eq!(completed_output(st_a), "echo:once");
+    assert!(!store_a.lose_work_ack.load(Ordering::SeqCst));
+
+    // Part B: Lost commit response on `ack_orchestration_item_with_owned_cancels`.
+    let inner_b = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+    let store_b = Arc::new(LostCommitResponseProvider {
+        inner: inner_b.clone(),
+        lose_orch_cancel_ack: AtomicBool::new(true),
+        lose_work_ack: AtomicBool::new(false),
+    });
+    let rt_b = runtime::Runtime::start_with_options(store_b.clone(), acts, orchs, fast_options()).await;
+    let client_b = Client::new(store_b.clone());
+    client_b
+        .start_orchestration("lost-cancel-ack", "CancelLost", "")
+        .await
+        .unwrap();
+    let st_b = client_b
+        .wait_for_orchestration("lost-cancel-ack", Duration::from_secs(5))
+        .await
+        .unwrap();
+    rt_b.shutdown(None).await;
+    assert_eq!(completed_output(st_b), "cancelled:lost-resp");
+    assert!(!store_b.lose_orch_cancel_ack.load(Ordering::SeqCst));
+    let settled_count = inner_b
+        .read("lost-cancel-ack")
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::HandleSettled { .. }))
+        .count();
+    assert_eq!(settled_count, 1, "exactly one HandleSettled event must be recorded");
+}
+
 /// Rule H42: unsupported provider or pre-0.4.0 execution returns Unsupported before any start,
 /// while child handles still work; rollback to an incapable provider with marked activity
 /// history refuses to run the execution.
@@ -1128,6 +2105,7 @@ async fn unsupported_activity_provider_rejects_before_start() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     old_start.duroxide_version = "0.3.0".to_string();
@@ -1208,4 +2186,190 @@ async fn unsupported_activity_provider_rejects_before_start() {
         "incapable provider must refuse to run execution with owned activity history: {hist_rb:?}"
     );
     rt3.shutdown(None).await;
+
+    // 4. Mid-execution capability upgrade (05-plan.md H42, "capability changes on replay"):
+    // Start a 0.4.0 execution on an incapable provider -> detach_handle returns Unsupported ->
+    // user code falls back to ordinary schedule_activity (writing ActivityScheduled { handle: None }).
+    // Then upgrade the provider mid-execution (supported = true): replay MUST read the pinned
+    // `owned_activities_unsupported: Some(true)` from OrchestrationStarted (zero Nondeterminism!),
+    // complete the fallback, and after continue_as_new E2 records fresh capability (None) so
+    // activity detach_handle() succeeds in E2!
+    let inner_upg = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+    let sup_upg = Arc::new(AtomicBool::new(false));
+    let prov_upg = Arc::new(CapabilityToggleProvider {
+        inner: inner_upg.clone(),
+        supported: sup_upg.clone(),
+    });
+    let upg_acts = ActivityRegistry::builder()
+        .register("Work", |_ctx: ActivityContext, inp: String| async move {
+            Ok(format!("work:{inp}"))
+        })
+        .build();
+    let upg_orchs = OrchestrationRegistry::builder()
+        .register("UpgradeOwner", |ctx: OrchestrationContext, stage: String| async move {
+            let res = match ctx.schedule_activity("Work", &stage).detach_handle() {
+                Ok(h) => {
+                    let v = ctx.wait_on(&h).await?.take()?;
+                    format!("owned:{v}")
+                }
+                Err(DurableHandleError::Unsupported) => {
+                    // Fallback to ordinary activity when pinned unsupported.
+                    let _ = ctx.schedule_wait("proceed").await;
+                    let v = ctx.schedule_activity("Work", &stage).await?;
+                    format!("fallback:{v}")
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if stage == "e1" {
+                ctx.continue_as_new(format!("e2:{res}")).await
+            } else {
+                Ok(format!("{stage}|{res}"))
+            }
+        })
+        .build();
+
+    let rt_u1 =
+        runtime::Runtime::start_with_options(prov_upg.clone(), upg_acts.clone(), upg_orchs.clone(), fast_options())
+            .await;
+    let client_u = Client::new(prov_upg.clone());
+    client_u
+        .start_orchestration("h42-mid-upgrade", "UpgradeOwner", "e1")
+        .await
+        .unwrap();
+    // Wait until E1 commits OrchestrationStarted { owned_activities_unsupported: Some(true) } + ExternalSubscribed.
+    let dl_u = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let h = inner_upg.read_with_execution("h42-mid-upgrade", 1).await.unwrap();
+        if h.iter()
+            .any(|e| matches!(e.kind, EventKind::ExternalSubscribed { ref name } if name == "proceed"))
+        {
+            assert!(
+                matches!(
+                    &h[0].kind,
+                    EventKind::OrchestrationStarted {
+                        owned_activities_unsupported: Some(true),
+                        ..
+                    }
+                ),
+                "E1 started on incapable provider must record owned_activities_unsupported: Some(true), got {:?}",
+                h[0].kind
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl_u, "timed out waiting for E1 park");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    rt_u1.shutdown(None).await;
+
+    // Upgrade provider mid-execution BEFORE waking E1!
+    sup_upg.store(true, Ordering::SeqCst);
+    client_u.raise_event("h42-mid-upgrade", "proceed", "1").await.unwrap();
+
+    let rt_u2 = runtime::Runtime::start_with_options(prov_upg.clone(), upg_acts, upg_orchs, fast_options()).await;
+    let st_u = client_u
+        .wait_for_orchestration("h42-mid-upgrade", Duration::from_secs(10))
+        .await
+        .unwrap();
+    rt_u2.shutdown(None).await;
+
+    // E1 replayed pinned Unsupported (no Nondeterminism!) and rolled over; E2 recorded capable (None) and detached!
+    assert_eq!(
+        completed_output(st_u),
+        "e2:fallback:work:e1|owned:work:e2:fallback:work:e1"
+    );
+    let h_e2 = inner_upg.read_with_execution("h42-mid-upgrade", 2).await.unwrap();
+    assert!(
+        matches!(
+            &h_e2[0].kind,
+            EventKind::OrchestrationStarted {
+                owned_activities_unsupported: None,
+                ..
+            }
+        ),
+        "E2 started after provider upgrade must record owned_activities_unsupported: None, got {:?}",
+        h_e2[0].kind
+    );
+
+    // 5. Lost capability BEFORE first owned activity detach:
+    // E1 starts on a capable provider (owned_activities_unsupported: None) and parks BEFORE
+    // detaching any activity. Provider then loses capability. Turn 2 attempts to detach an
+    // activity -> runtime refuses and abandons the turn (no ActivityScheduled written, instance
+    // stays Running). When capability is restored, the instance completes cleanly!
+    let inner_lost = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+    let sup_lost = Arc::new(AtomicBool::new(true));
+    let prov_lost = Arc::new(CapabilityToggleProvider {
+        inner: inner_lost.clone(),
+        supported: sup_lost.clone(),
+    });
+    let lost_acts = ActivityRegistry::builder()
+        .register("LaterWork", |_ctx: ActivityContext, inp: String| async move {
+            Ok(format!("later:{inp}"))
+        })
+        .build();
+    let lost_orchs = OrchestrationRegistry::builder()
+        .register("LostCapOwner", |ctx: OrchestrationContext, _| async move {
+            let _ = ctx.schedule_wait("begin").await;
+            let h = ctx.schedule_activity("LaterWork", "ok").detach_handle()?;
+            let out = ctx.wait_on(&h).await?.take()?;
+            Ok(out)
+        })
+        .build();
+
+    let rt_l1 =
+        runtime::Runtime::start_with_options(prov_lost.clone(), lost_acts.clone(), lost_orchs.clone(), fast_options())
+            .await;
+    let client_l = Client::new(prov_lost.clone());
+    client_l
+        .start_orchestration("h42-lost-before-detach", "LostCapOwner", "")
+        .await
+        .unwrap();
+    let dl_l = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let h = inner_lost.read("h42-lost-before-detach").await.unwrap();
+        if h.iter()
+            .any(|e| matches!(e.kind, EventKind::ExternalSubscribed { ref name } if name == "begin"))
+        {
+            assert!(matches!(
+                &h[0].kind,
+                EventKind::OrchestrationStarted {
+                    owned_activities_unsupported: None,
+                    ..
+                }
+            ));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl_l, "timed out waiting for E1 park");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    rt_l1.shutdown(None).await;
+
+    // Provider loses capability, then "begin" arrives so Turn 2 tries to detach an owned activity.
+    sup_lost.store(false, Ordering::SeqCst);
+    client_l
+        .raise_event("h42-lost-before-detach", "begin", "1")
+        .await
+        .unwrap();
+
+    let rt_l2 =
+        runtime::Runtime::start_with_options(prov_lost.clone(), lost_acts.clone(), lost_orchs.clone(), fast_options())
+            .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let hist_lost = inner_lost.read("h42-lost-before-detach").await.unwrap();
+    assert!(
+        !hist_lost.iter().any(|e| matches!(
+            e.kind,
+            EventKind::ActivityScheduled { .. } | EventKind::OrchestrationFailed { .. }
+        )),
+        "lost-capability provider must refuse and abandon without writing ActivityScheduled or failing: {hist_lost:?}"
+    );
+    assert_eq!(inner_lost.get_queue_depths().await.unwrap().worker_queue, 0);
+
+    // Restore capability -> the abandoned turn retries and succeeds!
+    sup_lost.store(true, Ordering::SeqCst);
+    let st_l = client_l
+        .wait_for_orchestration("h42-lost-before-detach", Duration::from_secs(10))
+        .await
+        .unwrap();
+    rt_l2.shutdown(None).await;
+    assert_eq!(completed_output(st_l), "later:ok");
 }

@@ -36,6 +36,7 @@ fn started_event_040(event_id: u64, execution_id: u64) -> Event {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     e.duroxide_version = "0.4.0".into();
@@ -1288,6 +1289,7 @@ fn wait_on_any_replays_same_first_poll_winner_with_two_replies_in_one_batch() {
                     state: duroxide::CarriedState::Running,
                 },
             ]),
+            owned_activities_unsupported: None,
         },
     );
     started.duroxide_version = "0.4.0".to_string();
@@ -1336,4 +1338,144 @@ fn wait_on_any_replays_same_first_poll_winner_with_two_replies_in_one_batch() {
     let mut engine2 = duroxide::runtime::replay_engine::ReplayEngine::new(TEST_INSTANCE.to_string(), 2, full_hist);
     let r2 = execute(&mut engine2, make_handler());
     assert_completed(&r2, "idx=1:act-first");
+}
+
+/// Blocker #1 / H29 / HandleReplay.tla EarlyReconcile:
+/// Returning early while a persisted marked `ActivityScheduled { handle: Some(_) }` remains
+/// unmatched must fail replay with a nondeterminism error (matching child handle behavior).
+#[test]
+fn early_return_with_unmatched_owned_activity_fails_replay() {
+    let h_act = format!("{TEST_INSTANCE}::act::h{TEST_SEED:016x}_1_1");
+    let history = vec![
+        started_event_040(1, 1),
+        Event::with_event_id(
+            2,
+            TEST_INSTANCE,
+            1,
+            None,
+            EventKind::ActivityScheduled {
+                name: "Export".to_string(),
+                input: "42".to_string(),
+                session_id: None,
+                tag: None,
+                handle: Some(h_act),
+            },
+        ),
+    ];
+
+    // Changed code returns immediately without emitting the recorded activity detach.
+    let mut engine = create_engine(history.clone());
+    let r = execute(
+        &mut engine,
+        fn_handler(|_ctx, _| async move { Ok("early".to_string()) }),
+    );
+    assert_nondeterminism(&r);
+
+    // Changed code emits an ordinary (non-detached) activity and returns early -> mismatch.
+    let mut engine2 = create_engine(history);
+    let r2 = execute(
+        &mut engine2,
+        fn_handler(|ctx, _| async move {
+            drop(ctx.schedule_activity("Export", "42"));
+            Ok("early-ordinary".to_string())
+        }),
+    );
+    assert_nondeterminism(&r2);
+}
+
+/// Rule H29 / 03-runtime-design §9.1:
+/// Changing an owned activity's detach mark, name, input, session, or tag on replay fails
+/// with a nondeterminism error.
+#[test]
+fn changed_owned_activity_schedule_fails_replay() {
+    let h_act = format!("{TEST_INSTANCE}::act::h{TEST_SEED:016x}_1_1");
+    let history = vec![
+        started_event_040(1, 1),
+        Event::with_event_id(
+            2,
+            TEST_INSTANCE,
+            1,
+            None,
+            EventKind::ActivityScheduled {
+                name: "Export".to_string(),
+                input: "42".to_string(),
+                session_id: Some("s1".to_string()),
+                tag: Some("gpu".to_string()),
+                handle: Some(h_act),
+            },
+        ),
+        timer_created(3, 1000),
+    ];
+
+    // 1. Removed detach (ordinary schedule instead of owned) -> nondeterminism.
+    let mut e1 = create_engine(history.clone());
+    let r1 = execute(
+        &mut e1,
+        fn_handler(|ctx, _| async move {
+            let _f = ctx.schedule_activity_on_session("Export", "42", "s1").with_tag("gpu");
+            ctx.schedule_timer(Duration::from_secs(1)).await;
+            Ok("x".to_string())
+        }),
+    );
+    assert_nondeterminism(&r1);
+
+    // 2. Changed tag -> nondeterminism.
+    let mut e2 = create_engine(history.clone());
+    let r2 = execute(
+        &mut e2,
+        fn_handler(|ctx, _| async move {
+            let _h = ctx
+                .schedule_activity_on_session("Export", "42", "s1")
+                .with_tag("cpu")
+                .detach_handle()?;
+            ctx.schedule_timer(Duration::from_secs(1)).await;
+            Ok("x".to_string())
+        }),
+    );
+    assert_nondeterminism(&r2);
+
+    // 3. Changed session -> nondeterminism.
+    let mut e3 = create_engine(history.clone());
+    let r3 = execute(
+        &mut e3,
+        fn_handler(|ctx, _| async move {
+            let _h = ctx
+                .schedule_activity_on_session("Export", "42", "s2")
+                .with_tag("gpu")
+                .detach_handle()?;
+            ctx.schedule_timer(Duration::from_secs(1)).await;
+            Ok("x".to_string())
+        }),
+    );
+    assert_nondeterminism(&r3);
+
+    // 4. Changed input -> nondeterminism.
+    let mut e4 = create_engine(history.clone());
+    let r4 = execute(
+        &mut e4,
+        fn_handler(|ctx, _| async move {
+            let _h = ctx
+                .schedule_activity_on_session("Export", "99", "s1")
+                .with_tag("gpu")
+                .detach_handle()?;
+            ctx.schedule_timer(Duration::from_secs(1)).await;
+            Ok("x".to_string())
+        }),
+    );
+    assert_nondeterminism(&r4);
+
+    // 5. Unchanged schedule -> replays cleanly and parks on timer.
+    let mut e5 = create_engine(history);
+    let r5 = execute(
+        &mut e5,
+        fn_handler(|ctx, _| async move {
+            let _h = ctx
+                .schedule_activity_on_session("Export", "42", "s1")
+                .with_tag("gpu")
+                .detach_handle()?;
+            ctx.schedule_timer(Duration::from_secs(1)).await;
+            Ok("x".to_string())
+        }),
+    );
+    assert_continue(&r5);
 }

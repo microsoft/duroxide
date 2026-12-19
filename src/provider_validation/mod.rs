@@ -110,6 +110,7 @@ pub(crate) async fn create_instance(provider: &dyn crate::providers::Provider, i
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],

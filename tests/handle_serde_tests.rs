@@ -158,6 +158,7 @@ async fn new_fields_round_trip_with_todays_shapes() {
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     )];
     delta.push(Event::with_event_id(2, instance, 1, None, owned_sched));
@@ -404,6 +405,7 @@ fn carried_handles_round_trip_and_omit_when_empty() {
         carry_forward_events: None,
         initial_custom_status: None,
         carried_handles: Some(carried.clone()),
+        owned_activities_unsupported: None,
     };
     let rt_started: EventKind = serde_json::from_str(&serde_json::to_string(&started_with_carried).unwrap()).unwrap();
     assert_eq!(rt_started, started_with_carried);
@@ -557,5 +559,45 @@ fn activity_handle_fields_round_trip_and_omit_when_none() {
     assert!(
         !serde_json::to_string(&carried_sub).unwrap().contains("schedule_id"),
         "None schedule_id must be omitted from child CarriedHandle JSON"
+    );
+
+    // 3. OrchestrationStarted.owned_activities_unsupported: omitted when None (capable provider, H34),
+    // round-trips when Some(true) (incapable 0.4.0+ provider, H42), and pre-0.4.0 JSON decodes to None.
+    let legacy_started = r#"{"type":"OrchestrationStarted","name":"Orch","version":"1.0.0","input":"hi","parent_instance":null,"parent_id":null}"#;
+    let dec_started: EventKind = serde_json::from_str(legacy_started).expect("legacy OrchestrationStarted");
+    assert!(matches!(
+        dec_started,
+        EventKind::OrchestrationStarted {
+            owned_activities_unsupported: None,
+            ..
+        }
+    ));
+    let reenc_started = serde_json::to_string(&dec_started).unwrap();
+    assert!(
+        !reenc_started.contains("owned_activities_unsupported"),
+        "None owned_activities_unsupported must be omitted from OrchestrationStarted JSON: {reenc_started}"
+    );
+    assert_eq!(reenc_started, legacy_started);
+
+    let pinned_unsupported = EventKind::OrchestrationStarted {
+        name: "Orch".to_string(),
+        version: "1.0.0".to_string(),
+        input: "hi".to_string(),
+        parent_instance: None,
+        parent_id: None,
+        parent_execution_id: None,
+        carry_forward_events: None,
+        initial_custom_status: None,
+        carried_handles: None,
+        owned_activities_unsupported: Some(true),
+    };
+    let pinned_json = serde_json::to_string(&pinned_unsupported).unwrap();
+    assert!(
+        pinned_json.contains(r#""owned_activities_unsupported":true"#),
+        "{pinned_json}"
+    );
+    assert_eq!(
+        serde_json::from_str::<EventKind>(&pinned_json).unwrap(),
+        pinned_unsupported
     );
 }

@@ -121,6 +121,7 @@ pub async fn test_new_events_and_fields_round_trip<F: ProviderFactory>(factory: 
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -252,6 +253,7 @@ pub async fn test_new_events_and_fields_round_trip<F: ProviderFactory>(factory: 
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: Some(carried.clone()),
+            owned_activities_unsupported: None,
         },
     );
     let e2_done = Event::with_event_id(
@@ -558,6 +560,7 @@ pub async fn test_owned_activity_round_trip_and_prune<F: ProviderFactory>(factor
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 ),
                 Event::with_event_id(
@@ -650,6 +653,7 @@ pub async fn test_owned_activity_round_trip_and_prune<F: ProviderFactory>(factor
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: Some(carried.clone()),
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],
@@ -796,6 +800,7 @@ pub async fn test_owned_activity_cancel_vs_completion_race<F: ProviderFactory>(f
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![WorkItem::ActivityExecute {
@@ -969,6 +974,7 @@ pub async fn test_owned_activity_cancel_vs_completion_race<F: ProviderFactory>(f
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![WorkItem::ActivityExecute {
@@ -1063,5 +1069,182 @@ pub async fn test_owned_activity_cancel_vs_completion_race<F: ProviderFactory>(f
         .unwrap()
         .unwrap();
     assert_eq!(item_after_win.messages, vec![worker_ok]);
-    provider.abandon_orchestration_item(&tok_c, None, true).await.unwrap();
+    provider
+        .ack_orchestration_item(&tok_c, 1, vec![], vec![], vec![], ExecutionMetadata::default(), vec![])
+        .await
+        .unwrap();
+
+    // --- Order 3: Silent delete (`cancel_reply: None`, used by release_handle and owner end) ---
+    let inst3 = "pv-race-silent-delete";
+    let h3 = format!("{inst3}::act::h5f3a61c2d4e5b7a8_1_1");
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: inst3.to_string(),
+                orchestration: "Race".to_string(),
+                input: String::new(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: INITIAL_EXECUTION_ID,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (_i3, tok_s1, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok_s1,
+            1,
+            vec![Event::with_event_id(
+                1,
+                inst3,
+                1,
+                None,
+                EventKind::OrchestrationStarted {
+                    name: "Race".to_string(),
+                    version: "1.0.0".to_string(),
+                    input: String::new(),
+                    parent_instance: None,
+                    parent_id: None,
+                    parent_execution_id: None,
+                    carry_forward_events: None,
+                    initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
+                },
+            )],
+            vec![WorkItem::ActivityExecute {
+                instance: inst3.to_string(),
+                execution_id: 1,
+                id: 7,
+                name: "Work".to_string(),
+                input: "silent".to_string(),
+                session_id: None,
+                tag: None,
+                owned: Some(OwnedActivityMetadata {
+                    handle: h3.clone(),
+                    orchestration_name: "Race".to_string(),
+                    orchestration_version: "1.0.0".to_string(),
+                }),
+            }],
+            vec![WorkItem::ExternalRaised {
+                instance: inst3.to_string(),
+                name: "release-now".to_string(),
+                data: String::new(),
+            }],
+            ExecutionMetadata {
+                status: Some("Running".to_string()),
+                orchestration_name: Some("Race".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // --- Order 4: Lock-token rollback leaves worker_queue intact and enqueues NO cancel reply ---
+    let (_i3_b, tok_s2, _) = provider
+        .fetch_orchestration_item(Duration::from_millis(60), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rollback_err = provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok_s2,
+            1,
+            vec![],
+            vec![],
+            vec![],
+            ExecutionMetadata::default(),
+            vec![],
+            vec![OwnedActivityCancel {
+                instance: inst3.to_string(),
+                execution_id: 1,
+                activity_id: 7,
+                handle: h3.clone(),
+                cancel_reply: Some(WorkItem::ActivityFailed {
+                    instance: inst3.to_string(),
+                    execution_id: 1,
+                    id: 7,
+                    details: ErrorDetails::Application {
+                        kind: AppErrorKind::Cancelled {
+                            reason: "must-rollback".to_string(),
+                        },
+                        message: String::new(),
+                        retryable: false,
+                    },
+                    handle: Some(h3.clone()),
+                }),
+            }],
+        )
+        .await;
+    assert!(
+        rollback_err.is_err(),
+        "expired lock token must fail and roll back owned activity cancel transaction"
+    );
+
+    // After rollback: worker_queue still holds the row (not deleted), and orchestrator_queue holds
+    // ONLY the original ExternalRaised message (no cancel reply was committed).
+    let (item_after_rb, tok_s3, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !item_after_rb
+            .messages
+            .iter()
+            .any(|m| matches!(m, WorkItem::ActivityFailed { .. })),
+        "rolled-back cancel must not enqueue ActivityFailed: {:?}",
+        item_after_rb.messages
+    );
+
+    // Now commit the silent delete (`cancel_reply: None`) under the valid lock token `tok_s3`.
+    provider
+        .ack_orchestration_item_with_owned_cancels(
+            &tok_s3,
+            1,
+            vec![],
+            vec![],
+            vec![],
+            ExecutionMetadata::default(),
+            vec![],
+            vec![OwnedActivityCancel {
+                instance: inst3.to_string(),
+                execution_id: 1,
+                activity_id: 7,
+                handle: h3,
+                cancel_reply: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Both worker_queue (deleted) and orchestrator_queue (silent, no reply) must be empty.
+    assert!(
+        provider
+            .fetch_work_item(Duration::from_secs(5), Duration::ZERO, None, &TagFilter::Any)
+            .await
+            .unwrap()
+            .is_none(),
+        "silent delete must remove the matching worker_queue row"
+    );
+    assert!(
+        provider
+            .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+            .await
+            .unwrap()
+            .is_none(),
+        "silent delete (cancel_reply: None) must enqueue no reply"
+    );
 }

@@ -20,7 +20,6 @@ use tracing::{debug, warn};
 
 use super::handles::{
     HANDLE_WIRE_BASE, HandleKind, HandleKindSpec, HandleTable, SettleDisposition, SubOrchestrationKind,
-    history_requires_owned_activities,
 };
 use super::task_safety::{UserOperation, dispose_user_payload};
 
@@ -124,9 +123,6 @@ pub struct ReplayEngine {
     /// Number of unmatched activity handle replies dropped during `prep_completions` (rule H26).
     unmatched_activity_replies: u64,
 
-    /// Whether the provider supports owned activity handles (rule H42).
-    owned_activities_supported: bool,
-
     /// Total number of commands converted during this turn (including handle commands),
     /// used by `run_quiescence_loop` to detect whether the last poll emitted new work.
     converted_commands_count: usize,
@@ -155,15 +151,8 @@ impl ReplayEngine {
             handle_cancels: Vec::new(),
             unmatched_handle_replies: 0,
             unmatched_activity_replies: 0,
-            owned_activities_supported: true,
             converted_commands_count: 0,
         }
-    }
-
-    /// Configure whether the backing provider supports owned activity handles (rule H42).
-    pub fn with_owned_activities_supported(mut self, supported: bool) -> Self {
-        self.owned_activities_supported = supported;
-        self
     }
 
     /// Set the number of events in baseline_history that were actually persisted.
@@ -414,9 +403,9 @@ impl ReplayEngine {
                         continue;
                     }
                     match &e.kind {
-                        EventKind::ActivityScheduled { handle: None, .. } => return Some("activity"),
+                        EventKind::ActivityScheduled { .. } => return Some("activity"),
                         EventKind::TimerCreated { .. } => return Some("timer"),
-                        EventKind::SubOrchestrationScheduled { handle: None, .. } => return Some("suborchestration"),
+                        EventKind::SubOrchestrationScheduled { .. } => return Some("suborchestration"),
                         _ => {}
                     }
                 }
@@ -849,16 +838,21 @@ impl ReplayEngine {
             _ => ReplayPollPolicy::Legacy,
         };
         let handles_enabled = matches!(&pinned_version, Some(version) if *version >= DURABLE_HANDLES_SINCE);
-        if !self.owned_activities_supported && history_requires_owned_activities(&working_history) {
-            return TurnResult::Failed(crate::ErrorDetails::Infrastructure {
-                operation: "owned_activities_capability".to_string(),
-                message: "execution requires owned activity support, which the provider does not support".to_string(),
-                retryable: false,
-            });
-        }
+        // Rule H42 (03-runtime-design.md §10.1): read owned-activity capability strictly from the
+        // execution's OrchestrationStarted event, never from the live provider, so a mid-execution
+        // provider upgrade never changes replay behavior.
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla DetachIncapableFallback, ReplayAfterUpgrade
+        let recorded_owned_activities_supported = handles_enabled
+            && !matches!(
+                &working_history[0].kind,
+                EventKind::OrchestrationStarted {
+                    owned_activities_unsupported: Some(true),
+                    ..
+                }
+            );
         ctx.set_race_cancellation_policy(race_cancellation_policy);
         ctx.set_handles_enabled(handles_enabled);
-        ctx.set_owned_activities_enabled(handles_enabled && self.owned_activities_supported);
+        ctx.set_owned_activities_enabled(recorded_owned_activities_supported);
         // TLA+: docs/formal/durable-handles/HandleReplay.tla HistorySeed, LoadedSeed
         ctx.set_handle_seed(HandleTable::first_seed_in_history(working_history.iter()));
 
@@ -1058,8 +1052,9 @@ impl ReplayEngine {
     ///
     /// Called only for `handles_enabled` (`>= 0.4.0`) executions and only when `remaining_persisted`
     /// contains at least one recorded handle command (`SubOrchestrationScheduled { handle: Some(_) }`,
-    /// `HandleCancelRequested`, or `HandleReleased`). Ordinary executions and pre-`0.4.0` executions
-    /// skip this check completely so their early-return behavior is unchanged (rule H34 / G10).
+    /// `ActivityScheduled { handle: Some(_) }`, `HandleCancelRequested`, or `HandleReleased`).
+    /// Ordinary executions and pre-`0.4.0` executions skip this check completely so their
+    /// early-return behavior is unchanged (rule H34 / G10).
     // TLA+: docs/formal/durable-handles/HandleReplay.tla EarlyReconcile, Iter
     fn reconcile_early_return(
         remaining_persisted: &[Event],
@@ -1069,6 +1064,7 @@ impl ReplayEngine {
             matches!(
                 &ev.kind,
                 EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
+                    | EventKind::ActivityScheduled { handle: Some(_), .. }
                     | EventKind::HandleCancelRequested { .. }
                     | EventKind::HandleReleased { .. }
             )
@@ -1080,6 +1076,7 @@ impl ReplayEngine {
         for ev in remaining_persisted {
             match &ev.kind {
                 EventKind::SubOrchestrationScheduled { handle: Some(_), .. }
+                | EventKind::ActivityScheduled { handle: Some(_), .. }
                 | EventKind::HandleCancelRequested { .. }
                 | EventKind::HandleReleased { .. } => {
                     let Some((_, cmd)) = emitted_actions.pop_front() else {
@@ -1109,7 +1106,7 @@ impl ReplayEngine {
                         emitted_actions.remove(index);
                     }
                 }
-                EventKind::ActivityScheduled { .. }
+                EventKind::ActivityScheduled { handle: None, .. }
                 | EventKind::TimerCreated { .. }
                 | EventKind::ExternalSubscribed { .. }
                 | EventKind::QueueSubscribed { .. }
@@ -2763,6 +2760,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
         );

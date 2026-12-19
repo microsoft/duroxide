@@ -603,6 +603,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -660,6 +661,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )]);
         let reader = WorkItemReader::from_messages(
@@ -700,6 +702,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             );
             start.duroxide_version = stamp.into();
@@ -756,6 +759,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -786,6 +790,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -823,6 +828,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -864,6 +870,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -890,6 +897,7 @@ mod tests {
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
         ];
@@ -918,6 +926,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -1044,6 +1053,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -1089,6 +1099,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -1173,6 +1184,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1215,6 +1227,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1237,6 +1250,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ));
         assert!(!mgr.is_full_history_empty());
@@ -1259,6 +1273,7 @@ mod tests {
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mut mgr = HistoryManager::from_history(&history);

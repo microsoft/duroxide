@@ -45,6 +45,7 @@ pub async fn test_duplicate_start_preserves_pinned_handler<F: ProviderFactory>(f
                             carry_forward_events: None,
                             initial_custom_status: None,
                             carried_handles: None,
+                            owned_activities_unsupported: None,
                         },
                     ),
                     Event::with_event_id(
@@ -162,6 +163,7 @@ pub async fn test_continue_as_new_unregistered_backoff<F: ProviderFactory>(facto
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 ),
                 Event::with_event_id(
@@ -332,6 +334,7 @@ pub async fn test_continue_as_new_poisoned_successor_is_own_execution<F: Provide
                         carry_forward_events: None,
                         initial_custom_status: None,
                         carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 ),
                 Event::with_event_id(
@@ -485,6 +488,7 @@ pub async fn test_continue_as_new_duplicate_start<F: ProviderFactory>(factory: &
                     carry_forward_events: None,
                     initial_custom_status: None,
                     carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             );
             event.duroxide_version = stamp.into();
@@ -651,6 +655,7 @@ pub async fn test_continue_as_new_transition_delivery<F: ProviderFactory>(factor
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         );
         start.duroxide_version = stamp.into();
@@ -1003,6 +1008,7 @@ pub async fn test_queue_race_cancellation_replay<F: ProviderFactory>(factory: &F
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         );
         start.duroxide_version = "0.1.31".into();
@@ -1223,6 +1229,7 @@ pub async fn test_continue_as_new_queue_race_replay<F: ProviderFactory>(factory:
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         );
         start.duroxide_version = "0.1.31".into();
@@ -1349,6 +1356,7 @@ pub async fn test_queue_replay_version_stamp_roundtrip<F: ProviderFactory>(facto
             carry_forward_events: None,
             initial_custom_status: None,
             carried_handles: None,
+            owned_activities_unsupported: None,
         },
     );
     event.duroxide_version = "0.1.30".into();
@@ -1563,6 +1571,7 @@ pub async fn test_legacy_queue_race_decision_preserved<F: ProviderFactory>(facto
                 carry_forward_events: None,
                 initial_custom_status: None,
                 carried_handles: None,
+                owned_activities_unsupported: None,
             },
         );
         start.duroxide_version = stamp.into();
