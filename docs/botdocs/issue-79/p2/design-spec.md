@@ -30,19 +30,19 @@ The orchestration dispatcher calls the engine on every turn to replay past event
 
 ## (c) Repro
 
-Orchestration `"Case1Orch"` waits on a 2-second timer while queue messages `"A"="va"` and `"B"="vb"` arrive.
+Orchestration `"Case1Orch"` waits on a 2-second timer while queue messages `"A"="va"` and `"B"="vb"` arrive before the timer fires.
 After the timer fires, it creates `b = dequeue_event("B")`, then `a = dequeue_event("A")`, and runs `select2(a, b)`.
-On the live turn, `"A"` wins and schedules activity `"GotA"`.
+On the live turn, `"A"` wins, schedules activity `"GotA"`, and records a cancellation breadcrumb for the dropped `"B"` future.
 When `"GotA"` completes on the next turn, the caller observes `Failed(Nondeterminism)` with a schedule mismatch (`GotB` vs `GotA`).
 
 | Step | What happens | `emitted_actions` and state after step |
 |---:|---|---|
-| Live 1 | Timer fires (`#5`). Poll emits `Dequeue("B")` then `Dequeue("A")`. | Group `[Dequeue("B"), Dequeue("A")]` is recorded as `#6`, `#7`. |
-| Live 2 | Engine binds both `#6 QueueSubscribed("B")` and `#7 QueueSubscribed("A")`, then polls again. | Both queues are bound and ready. `select2(a, b)` polls `a` first. `"A"` wins. `#8 ActivityScheduled("GotA")` commits. |
+| Live 1 | Timer fires (`#5`) after `#3 QueueEventDelivered("A")` and `#4 QueueEventDelivered("B")`. Poll emits `Dequeue("B")` then `Dequeue("A")`. | Group `[Dequeue("B"), Dequeue("A")]` is recorded as `#6`, `#7`. |
+| Live 2 | Engine binds both `#6 QueueSubscribed("B")` and `#7 QueueSubscribed("A")`, then polls again. | Both queues are bound and ready. `select2(a, b)` polls `a` first. `"A"` wins. `#8 ActivityScheduled("GotA")` and `#9 QueueSubscriptionCancelled(src=6, "dropped_future")` commit. |
 | Replay 1 | Turn 2 starts with `#10 ActivityCompleted(src=8, "a")`. After `#5 TimerFired`, replay polls user code. | `emitted_actions = [Dequeue("B"), Dequeue("A")]`. `must_poll = false`. |
 | Replay 2 | Replay applies `#6 QueueSubscribed("B")`, binds `"B"`, and sets `must_poll = true`. | `emitted_actions = [Dequeue("A")]`. `"B"` is bound; `"A"` is not bound. |
 | Replay 3 | Before `#7 QueueSubscribed("A")`, replay polls because `must_poll` is true. | Only `"B"` is ready. `select2(a, b)` picks `"B"` and emits `CallActivity("GotB")`. |
-| Replay 4 | Replay matches `#7` (`Dequeue("A")`), then compares `#8 ActivityScheduled("GotA")` against `CallActivity("GotB")`. | Engine returns `Failed(Nondeterminism)` (wrong). |
+| Replay 4 | Replay matches `#7` (`Dequeue("A")`), then compares `#8 ActivityScheduled("GotA")` against `CallActivity("GotB")` (before `#9` and `#10`). | Engine returns `Failed(Nondeterminism)` (wrong). |
 
 In a second variant (`SilentFlag`), branch 1 of `join2` awaits `"B"` and sets an in-memory flag, while branch 2 awaits `"A"` and reads it.
 The live turn returns `"seen=true"`.
@@ -80,7 +80,7 @@ Completion events still set `must_poll = true`, and cancellation breadcrumbs sti
 | Replay 1 | Turn 2 starts with `#10 ActivityCompleted(src=8, "a")`. After `#5 TimerFired`, replay polls user code. | `emitted_actions = [Dequeue("B"), Dequeue("A")]`. `must_poll = false`. |
 | Replay 2 | **Differs:** Replay applies `#6 QueueSubscribed("B")` and binds `"B"`. Because `emitted_actions` is not empty, `must_poll` stays `false`. | `emitted_actions = [Dequeue("A")]`. `must_poll = false`. |
 | Replay 3 | **Differs:** Replay skips polling and applies `#7 QueueSubscribed("A")`, binding `"A"`. Now `emitted_actions` is empty, so `must_poll` becomes `true`. | `emitted_actions = []`. Both `"A"` and `"B"` are bound. `must_poll = true`. |
-| Replay 4 | Before `#8 ActivityScheduled("GotA")`, replay polls user code. `select2(a, b)` polls `a` first; `"A"` wins and emits `CallActivity("GotA")`. | `#8` matches `CallActivity("GotA")`. `#10` delivers `"a"`. Execution returns `Completed("a")` (right). |
+| Replay 4 | Before `#8 ActivityScheduled("GotA")`, replay polls user code. `select2(a, b)` polls `a` first; `"A"` wins and emits `CallActivity("GotA")`. | `#8` matches `CallActivity("GotA")`. `#9 QueueSubscriptionCancelled(src=6)` leaves `must_poll` false. `#10` delivers `"a"`. Execution returns `Completed("a")` (right). |
 
 ### Version Switch Trace (Legacy Execution)
 
@@ -88,9 +88,9 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 
 | Step | What happens | Policy and result |
 |---:|---|---|
-| 1 | Engine parses `working_history[0].duroxide_version` (`"0.3.0"`). | `0.3.0 < 0.4.0` selects `ReplayPollPolicy::Legacy`. |
+| 1 | Engine parses `working_history[0].duroxide_version` (`"0.2.1"` or `"0.3.0"`). | Version `< 0.4.0` selects `ReplayPollPolicy::Legacy`. |
 | 2 | Replay applies `#6 QueueSubscribed("B")` with `Dequeue("A")` still in `emitted_actions`. | `Legacy` sets `must_poll = true` immediately, matching pre-`0.4.0` poll points. |
-| 3 | Invalid or prerelease stamps (`""`, `"bad"`, `"0.4.0-rc.1"`) also select `Legacy` (with a warning for invalid semver). | Existing recorded histories replay identically. |
+| 3 | Invalid or prerelease stamps (`""`, `"not-semver"`, `"0.4.0-rc.1"`) also select `Legacy` (with a warning for invalid semver). | Existing recorded histories replay identically. |
 
 ### Group-Boundary Poll Flow
 
@@ -158,8 +158,10 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 
 - **Version pin:** `REPLAY_POLL_GROUP_SINCE` is `0.4.0`. `Cargo.toml` bumps from `0.3.0` to `0.4.0` so the full test suite exercises rule `H30`.
 - **Release policy:** `RELEASE_POLICY.md` reserves `0.4.0` for this cutover, following the `0.1.31` precedent. No tag, release, or `CHANGELOG.md` edit is made here; the `0.3.x` fix release from part `p1` must be tagged before part `p2` merges.
+- **SQLx upgrade CI fixture:** `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` pins the checkout version (`^0.3.0`), which rejects `0.4.0` during Cargo resolution. `workload.rs` already accepts minor `>= 3`, so updating only the candidate pin (and its README row) under the owner relaxation restores CI.
+- **Warning log compatibility:** The invalid-version warning retains the exact prefix `"Invalid pinned version; retaining legacy race cancellation semantics"`.
 - **No wire or API changes:** No event variant, serialized field, public trait, or configuration flag changes.
-- **Risk:** An existing test could rely on legacy mid-group polling. Running the full test suite at `0.4.0` verifies whether any existing test fails.
+- **Extra replay polls:** Sequential histories execute one extra replay poll per matched group, matching first-run quiescence polls. Stress tests measure the overhead.
 - **Skipped carry-forward status/KV events:** A `CustomStatusUpdated` or `KeyValue*` event can appear when `emitted_actions` is already empty.
   Nothing is popped, so no group finishes and `must_poll` stays `false`, matching `HandleReplay.tla`'s `skip` branch.
 
@@ -167,7 +169,9 @@ An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (su
 
 ## (i) Rules Relaxed for This Change
 
-None.
+| Rule | Why needed | Exact files and lines touched | Owner approval |
+|---|---|---|---|
+| `existing-test-edit` | Bumping root `Cargo.toml` to `0.4.0` for `REPLAY_POLL_GROUP_SINCE` breaks Cargo path-dependency resolution (`^0.3.0` rejects `0.4.0`) in the CI `sqlx-upgrade` fixture step. | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml` line 11 (`"0.3.0"` -> `"0.4.0"`); `tests/fixtures/sqlx-upgrade/README.md` line 10 candidate table row (`0.3.0` -> `0.4.0`; line 3 kept unchanged). | Affan Dar (`@affandar`), 2026-12-18 16:32 PST (`"Allow it"`), part `p2` only. |
 
 ---
 
@@ -178,8 +182,9 @@ None.
 | Internal constant | `REPLAY_POLL_GROUP_SINCE` (`0.4.0`) in `src/runtime/replay_engine.rs` | `pub(crate)` |
 | Internal enum | `ReplayPollPolicy` (`Legacy`, `GroupBoundary`) in `src/runtime/replay_engine.rs` | Private to `replay_engine` |
 | Crate version & policy | `Cargo.toml` version `0.3.0` -> `0.4.0`; reservation note in `RELEASE_POLICY.md` | Package metadata and release policy |
+| Documentation | Updated replay poll-point invariant and pseudocode in `docs/durable-futures-internals.md` | Internals documentation |
 | Formal correspondence | `docs/formal/durable-handles/SOURCE-MAP.md`, `TLA+:` annotations, and updated `README.md` run counts | Formal verification artifacts |
-| Tests | `tests/replay_poll_rule_tests.rs` | New integration and replay-engine tests |
+| Tests & fixtures | `tests/replay_poll_rule_tests.rs`, real `0.2.1` recording `tests/fixtures/replay_poll_rule_0_2_1.json`, and relaxed `0.4.0` pin in `tests/fixtures/sqlx-upgrade/candidate` | Integration, replay-engine, and CI upgrade tests |
 
 No new public API, event variant, wire field, CLI flag, runtime option, or stored column is added.
 
@@ -198,3 +203,5 @@ No new public API, event variant, wire field, CLI flag, runtime option, or store
 | Formal model poll rules (`Legacy` vs `GroupBoundary`) | `docs/formal/durable-handles/HandleReplay.tla:697-781` |
 | Release version reservation precedent | `RELEASE_POLICY.md:11-17` |
 | Fixture replay test style | `tests/queue_race_upgrade.rs:276-360` |
+| SQLx upgrade CI fixture pin | `tests/fixtures/sqlx-upgrade/candidate/Cargo.toml:11`, `tests/fixtures/sqlx-upgrade/README.md:10` |
+| Replay internals poll invariant | `docs/durable-futures-internals.md:473-540` |
