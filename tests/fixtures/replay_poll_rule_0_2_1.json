@@ -1,0 +1,202 @@
+{
+  "recorded_by": "duroxide 0.2.1 (crates.io published release, SqliteProvider)",
+  "silent_flag_history_before_completion": [
+    {
+      "event_id": 1,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640636247,
+      "duroxide_version": "0.2.1",
+      "type": "OrchestrationStarted",
+      "name": "SilentFlag",
+      "version": "1.0.0",
+      "input": "",
+      "parent_instance": null,
+      "parent_id": null
+    },
+    {
+      "event_id": 2,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640636247,
+      "duroxide_version": "0.2.1",
+      "type": "TimerCreated",
+      "fire_at_ms": 1797640638247
+    },
+    {
+      "event_id": 3,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640636257,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalEventPersistent",
+      "name": "A",
+      "data": "va"
+    },
+    {
+      "event_id": 4,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640636257,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalEventPersistent",
+      "name": "B",
+      "data": "vb"
+    },
+    {
+      "event_id": 5,
+      "source_event_id": 2,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638256,
+      "duroxide_version": "0.2.1",
+      "type": "TimerFired",
+      "fire_at_ms": 1797640638247
+    },
+    {
+      "event_id": 6,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638256,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalSubscribedPersistent",
+      "name": "A"
+    },
+    {
+      "event_id": 7,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638256,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalSubscribedPersistent",
+      "name": "B"
+    },
+    {
+      "event_id": 8,
+      "source_event_id": null,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638256,
+      "duroxide_version": "0.2.1",
+      "type": "TimerCreated",
+      "fire_at_ms": 1797640638406
+    },
+    {
+      "event_id": 9,
+      "source_event_id": 8,
+      "instance_id": "rec-021-silent-flag",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638412,
+      "duroxide_version": "0.2.1",
+      "type": "TimerFired",
+      "fire_at_ms": 1797640638406
+    }
+  ],
+  "silent_flag_021_status": "Completed { output: \"seen=false\", custom_status: None, custom_status_version: 0 }",
+  "reverse_select2_history_before_activity_completion": [
+    {
+      "event_id": 1,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638463,
+      "duroxide_version": "0.2.1",
+      "type": "OrchestrationStarted",
+      "name": "Case1Orch",
+      "version": "1.0.0",
+      "input": "",
+      "parent_instance": null,
+      "parent_id": null
+    },
+    {
+      "event_id": 2,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638463,
+      "duroxide_version": "0.2.1",
+      "type": "TimerCreated",
+      "fire_at_ms": 1797640640463
+    },
+    {
+      "event_id": 3,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638474,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalEventPersistent",
+      "name": "A",
+      "data": "va"
+    },
+    {
+      "event_id": 4,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640638474,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalEventPersistent",
+      "name": "B",
+      "data": "vb"
+    },
+    {
+      "event_id": 5,
+      "source_event_id": 2,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640640465,
+      "duroxide_version": "0.2.1",
+      "type": "TimerFired",
+      "fire_at_ms": 1797640640463
+    },
+    {
+      "event_id": 6,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640640465,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalSubscribedPersistent",
+      "name": "B"
+    },
+    {
+      "event_id": 7,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640640465,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalSubscribedPersistent",
+      "name": "A"
+    },
+    {
+      "event_id": 8,
+      "source_event_id": null,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640640465,
+      "duroxide_version": "0.2.1",
+      "type": "ActivityScheduled",
+      "name": "GotA",
+      "input": ""
+    },
+    {
+      "event_id": 9,
+      "source_event_id": 6,
+      "instance_id": "rec-021-case1",
+      "execution_id": 1,
+      "timestamp_ms": 1797640640465,
+      "duroxide_version": "0.2.1",
+      "type": "ExternalSubscribedPersistentCancelled",
+      "reason": "dropped_future"
+    }
+  ],
+  "reverse_select2_021_status": "Failed { details: Configuration { kind: Nondeterminism, resource: \"\", message: Some(\"schedule mismatch: action=CallActivity { scheduling_event_id: 0, name: \\\"GotB\\\", input: \\\"\\\", session_id: None, tag: None } vs event=ActivityScheduled { name: \\\"GotA\\\", input: \\\"\\\", session_id: None, tag: None }\") }, custom_status: None, custom_status_version: 0 }"
+}

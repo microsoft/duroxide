@@ -34,6 +34,13 @@ With Java 21 and the pinned `tla2tools.jar`:
 
 ```bash
 cd docs/formal/durable-handles
+TLA2TOOLS_JAR=/path/to/tla2tools.jar bash check.sh Protocol Replay Control Review
+```
+
+To run only the part `p2` directed subset (`Replay` and `Control`, 57 cases):
+
+```bash
+cd docs/formal/durable-handles
 TLA2TOOLS_JAR=/path/to/tla2tools.jar bash check.sh Replay Control
 ```
 

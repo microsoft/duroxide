@@ -597,7 +597,7 @@ impl ReplayEngine {
                     instance = %self.instance,
                     version = %working_history[0].duroxide_version,
                     %error,
-                    "Invalid pinned version; retaining legacy replay and race cancellation semantics"
+                    "Invalid pinned version; retaining legacy race cancellation semantics (and legacy replay poll policy)"
                 );
                 None
             }

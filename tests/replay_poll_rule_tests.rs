@@ -19,6 +19,7 @@ use duroxide::{
     ActivityContext, Client, Either2, Event, EventKind, OrchestrationContext, OrchestrationHandler,
     OrchestrationRegistry, OrchestrationStatus,
 };
+use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -48,6 +49,31 @@ where
     }
 }
 
+fn assert_queues_delivered_before_first_timer_fired(history: &[Event], instance: &str) {
+    let first_timer_fired_idx = history
+        .iter()
+        .position(|e| matches!(e.kind, EventKind::TimerFired { .. }))
+        .unwrap_or_else(|| panic!("{instance}: missing precondition — no TimerFired event found in recorded history"));
+    let delivered_a_idx = history
+        .iter()
+        .position(|e| matches!(&e.kind, EventKind::QueueEventDelivered { name, .. } if name == "A"))
+        .unwrap_or_else(|| {
+            panic!("{instance}: missing precondition — QueueEventDelivered(\"A\") never appeared in recorded history")
+        });
+    let delivered_b_idx = history
+        .iter()
+        .position(|e| matches!(&e.kind, EventKind::QueueEventDelivered { name, .. } if name == "B"))
+        .unwrap_or_else(|| {
+            panic!("{instance}: missing precondition — QueueEventDelivered(\"B\") never appeared in recorded history")
+        });
+    assert!(
+        delivered_a_idx < first_timer_fired_idx && delivered_b_idx < first_timer_fired_idx,
+        "{instance}: missing precondition — both QueueEventDelivered(\"A\") (idx={delivered_a_idx}) \
+         and QueueEventDelivered(\"B\") (idx={delivered_b_idx}) must precede the first TimerFired \
+         (idx={first_timer_fired_idx}) so both queue messages are buffered before dequeue"
+    );
+}
+
 // ============================================================================
 // 1. Two-queue select2 with reversed creation order (port of case1_replay_poll_order_red)
 // ============================================================================
@@ -70,7 +96,7 @@ async fn run_select2_queue_order(reverse_creation_order: bool, instance: &str) {
         .register("Case1Orch", move |ctx: OrchestrationContext, _input: String| {
             let winners = Arc::clone(&winners_for_orch);
             async move {
-                ctx.schedule_timer(Duration::from_millis(500)).await;
+                ctx.schedule_timer(Duration::from_secs(2)).await;
                 let which = if reverse_creation_order {
                     let b = ctx.dequeue_event("B");
                     let a = ctx.dequeue_event("A");
@@ -116,7 +142,10 @@ async fn run_select2_queue_order(reverse_creation_order: bool, instance: &str) {
         .await
         .unwrap();
 
+    let history = store.read(instance).await.unwrap();
     rt.shutdown(None).await;
+
+    assert_queues_delivered_before_first_timer_fired(&history, instance);
 
     match status {
         OrchestrationStatus::Completed { output, .. } => {
@@ -157,7 +186,7 @@ async fn run_silent_flag(input: &str, instance: &str) {
         .register("SilentFlag", move |ctx: OrchestrationContext, input: String| {
             let observed = Arc::clone(&flags_for_orch);
             async move {
-                ctx.schedule_timer(Duration::from_millis(500)).await;
+                ctx.schedule_timer(Duration::from_secs(2)).await;
 
                 let a_first = input.contains("a_first");
                 let (a, b) = if a_first {
@@ -223,7 +252,10 @@ async fn run_silent_flag(input: &str, instance: &str) {
         .await
         .unwrap();
 
+    let history = store.read(instance).await.unwrap();
     rt.shutdown(None).await;
+
+    assert_queues_delivered_before_first_timer_fired(&history, instance);
 
     match status {
         OrchestrationStatus::Completed { output, .. } => {
@@ -426,15 +458,52 @@ async fn replay_inmemory_wake_between_matched_actions() {
 
 // ============================================================================
 // 4. Version switch: pre-0.4.0 executions keep legacy poll points,
-//    0.4.0+ executions use rule H30 (style of tests/queue_race_upgrade.rs)
+//    0.4.0+ executions use rule H30 (real duroxide 0.2.1 recordings + stamp matrix,
+//    in the style of tests/queue_race_upgrade.rs)
 // ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct Recorded021Fixture {
+    recorded_by: String,
+    silent_flag_history_before_completion: Vec<Event>,
+    silent_flag_021_status: String,
+    reverse_select2_history_before_activity_completion: Vec<Event>,
+    reverse_select2_021_status: String,
+}
+
+fn read_021_fixture() -> Recorded021Fixture {
+    let fixture: Recorded021Fixture =
+        serde_json::from_str(include_str!("fixtures/replay_poll_rule_0_2_1.json")).unwrap();
+    assert!(
+        fixture.recorded_by.contains("0.2.1"),
+        "expected fixture recorded by duroxide 0.2.1, got {:?}",
+        fixture.recorded_by
+    );
+    assert!(
+        fixture
+            .silent_flag_history_before_completion
+            .iter()
+            .all(|e| e.duroxide_version == "0.2.1"),
+        "every SilentFlag recorded event must carry duroxide_version 0.2.1"
+    );
+    assert!(
+        fixture
+            .reverse_select2_history_before_activity_completion
+            .iter()
+            .all(|e| e.duroxide_version == "0.2.1"),
+        "every Case1Orch recorded event must carry duroxide_version 0.2.1"
+    );
+    assert!(fixture.silent_flag_021_status.contains("seen=false"));
+    assert!(fixture.reverse_select2_021_status.contains("GotB") && fixture.reverse_select2_021_status.contains("GotA"));
+    fixture
+}
 
 struct SilentFlagHandler;
 
 #[async_trait]
 impl OrchestrationHandler for SilentFlagHandler {
     async fn invoke(&self, ctx: OrchestrationContext, _input: String) -> Result<String, String> {
-        ctx.schedule_timer(Duration::from_millis(500)).await;
+        ctx.schedule_timer(Duration::from_secs(2)).await;
         let a = ctx.dequeue_event("A");
         let b = ctx.dequeue_event("B");
         let flag = Arc::new(AtomicBool::new(false));
@@ -461,7 +530,7 @@ struct ReverseSelect2Handler;
 #[async_trait]
 impl OrchestrationHandler for ReverseSelect2Handler {
     async fn invoke(&self, ctx: OrchestrationContext, _input: String) -> Result<String, String> {
-        ctx.schedule_timer(Duration::from_millis(500)).await;
+        ctx.schedule_timer(Duration::from_secs(2)).await;
         let b = ctx.dequeue_event("B");
         let a = ctx.dequeue_event("A");
         let which = match ctx.select2(a, b).await {
@@ -493,153 +562,66 @@ fn stamped_start(version: &str, name: &str, initial_custom_status: Option<String
     ev
 }
 
-fn build_silent_flag_history(start_version: &str) -> Vec<Event> {
-    vec![
-        stamped_start(start_version, "SilentFlag", None),
-        Event::with_event_id(
-            2,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::TimerCreated { fire_at_ms: 1000 },
-        ),
-        Event::with_event_id(
-            3,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueEventDelivered {
-                name: "A".into(),
-                data: "va".into(),
-            },
-        ),
-        Event::with_event_id(
-            4,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueEventDelivered {
-                name: "B".into(),
-                data: "vb".into(),
-            },
-        ),
-        Event::with_event_id(
-            5,
-            "ver-switch-inst",
-            1,
-            Some(2),
-            EventKind::TimerFired { fire_at_ms: 1000 },
-        ),
-        Event::with_event_id(
-            6,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueSubscribed { name: "A".into() },
-        ),
-        Event::with_event_id(
-            7,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueSubscribed { name: "B".into() },
-        ),
-        Event::with_event_id(
-            8,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::TimerCreated { fire_at_ms: 1150 },
-        ),
-        Event::with_event_id(
-            9,
-            "ver-switch-inst",
-            1,
-            Some(8),
-            EventKind::TimerFired { fire_at_ms: 1150 },
-        ),
-    ]
-}
-
-fn build_reverse_select2_history(start_version: &str) -> Vec<Event> {
-    vec![
-        stamped_start(start_version, "Case1Orch", None),
-        Event::with_event_id(
-            2,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::TimerCreated { fire_at_ms: 1000 },
-        ),
-        Event::with_event_id(
-            3,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueEventDelivered {
-                name: "A".into(),
-                data: "va".into(),
-            },
-        ),
-        Event::with_event_id(
-            4,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueEventDelivered {
-                name: "B".into(),
-                data: "vb".into(),
-            },
-        ),
-        Event::with_event_id(
-            5,
-            "ver-switch-inst",
-            1,
-            Some(2),
-            EventKind::TimerFired { fire_at_ms: 1000 },
-        ),
-        Event::with_event_id(
-            6,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueSubscribed { name: "B".into() },
-        ),
-        Event::with_event_id(
-            7,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::QueueSubscribed { name: "A".into() },
-        ),
-        Event::with_event_id(
-            8,
-            "ver-switch-inst",
-            1,
-            None,
-            EventKind::ActivityScheduled {
-                name: "GotA".into(),
-                input: String::new(),
-                session_id: None,
-                tag: None,
-            },
-        ),
-        Event::with_event_id(
-            9,
-            "ver-switch-inst",
-            1,
-            Some(6),
-            EventKind::QueueSubscriptionCancelled {
-                reason: "dropped_future".into(),
-            },
-        ),
-    ]
-}
-
 #[test]
 fn old_execution_keeps_todays_poll_points() {
+    let fixture = read_021_fixture();
     let (logs, _guard) = common::tracing_capture::install_tracing_capture();
 
+    let silent_handler: Arc<dyn OrchestrationHandler> = Arc::new(SilentFlagHandler);
+    let select_handler: Arc<dyn OrchestrationHandler> = Arc::new(ReverseSelect2Handler);
+
+    // 0. Unmodified real duroxide 0.2.1 recordings replay with the exact legacy 0.2.1 outcomes.
+    let silent_inst = fixture.silent_flag_history_before_completion[0].instance_id.clone();
+    let mut engine = ReplayEngine::new(silent_inst, 1, fixture.silent_flag_history_before_completion.clone());
+    match engine.execute_orchestration(
+        silent_handler.clone(),
+        String::new(),
+        "SilentFlag".into(),
+        "1.0.0".into(),
+        "test-worker",
+    ) {
+        TurnResult::Completed(output) => assert_eq!(
+            output, "seen=false",
+            "unmodified 0.2.1 SilentFlag recording must preserve legacy result"
+        ),
+        other => panic!("expected Completed(\"seen=false\") for real 0.2.1 recording, got {other:?}"),
+    }
+
+    let select_inst = fixture.reverse_select2_history_before_activity_completion[0]
+        .instance_id
+        .clone();
+    let mut engine = ReplayEngine::new(
+        select_inst.clone(),
+        1,
+        fixture.reverse_select2_history_before_activity_completion.clone(),
+    );
+    engine.prep_completions(vec![WorkItem::ActivityCompleted {
+        instance: select_inst,
+        execution_id: 1,
+        id: 8,
+        result: "a".into(),
+    }]);
+    match engine.execute_orchestration(
+        select_handler.clone(),
+        String::new(),
+        "Case1Orch".into(),
+        "1.0.0".into(),
+        "test-worker",
+    ) {
+        TurnResult::Failed(duroxide::ErrorDetails::Configuration {
+            kind: duroxide::ConfigErrorKind::Nondeterminism,
+            message: Some(msg),
+            ..
+        }) => {
+            assert!(
+                msg.contains("GotB") && msg.contains("GotA"),
+                "unmodified 0.2.1 Case1Orch recording must preserve legacy mismatch, got {msg:?}"
+            );
+        }
+        other => panic!("expected legacy Nondeterminism for real 0.2.1 recording, got {other:?}"),
+    }
+
+    // Version-stamp boundary matrix applied to the real 0.2.1 recorded group layouts.
     let cases: &[(&str, bool, bool)] = &[
         // (start_version, expect_group_boundary, expect_invalid_warn)
         ("", false, true),
@@ -655,14 +637,14 @@ fn old_execution_keeps_todays_poll_points() {
         ("0.5.0", true, false),
     ];
 
-    let silent_handler: Arc<dyn OrchestrationHandler> = Arc::new(SilentFlagHandler);
-    let select_handler: Arc<dyn OrchestrationHandler> = Arc::new(ReverseSelect2Handler);
-
     for &(stamp, expect_group_boundary, expect_invalid_warn) in cases {
         logs.lock().unwrap().clear();
 
-        // 1. SilentFlag history: legacy stamps replay "seen=false", 0.4.0+ replay "seen=true".
-        let mut engine = ReplayEngine::new("ver-switch-inst".into(), 1, build_silent_flag_history(stamp));
+        // 1. SilentFlag recorded history: legacy stamps replay "seen=false", 0.4.0+ replay "seen=true".
+        let mut silent_hist = fixture.silent_flag_history_before_completion.clone();
+        silent_hist[0].duroxide_version = stamp.to_string();
+        let silent_inst = silent_hist[0].instance_id.clone();
+        let mut engine = ReplayEngine::new(silent_inst, 1, silent_hist);
         let res = engine.execute_orchestration(
             silent_handler.clone(),
             String::new(),
@@ -685,21 +667,25 @@ fn old_execution_keeps_todays_poll_points() {
             other => panic!("stamp={stamp:?}: expected Completed({expected_flag:?}), got {other:?}"),
         }
 
-        let warned = logs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|ev| ev.level == tracing::Level::WARN && ev.message.contains("Invalid pinned version"));
+        let warned = logs.lock().unwrap().iter().any(|ev| {
+            ev.level == tracing::Level::WARN
+                && ev
+                    .message
+                    .contains("Invalid pinned version; retaining legacy race cancellation semantics")
+        });
         assert_eq!(
             warned, expect_invalid_warn,
             "stamp={stamp:?}: unexpected Invalid pinned version warning state"
         );
 
-        // 2. ReverseSelect2 history with ActivityCompleted(src=8, "a"):
+        // 2. ReverseSelect2 recorded history with ActivityCompleted(src=8, "a"):
         //    legacy stamps hit the pre-0.4.0 mid-group nondeterminism; 0.4.0+ complete with "a".
-        let mut engine = ReplayEngine::new("ver-switch-inst".into(), 1, build_reverse_select2_history(stamp));
+        let mut select_hist = fixture.reverse_select2_history_before_activity_completion.clone();
+        select_hist[0].duroxide_version = stamp.to_string();
+        let select_inst = select_hist[0].instance_id.clone();
+        let mut engine = ReplayEngine::new(select_inst.clone(), 1, select_hist);
         engine.prep_completions(vec![WorkItem::ActivityCompleted {
-            instance: "ver-switch-inst".into(),
+            instance: select_inst,
             execution_id: 1,
             id: 8,
             result: "a".into(),
