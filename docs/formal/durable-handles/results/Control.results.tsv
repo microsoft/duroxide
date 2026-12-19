@@ -1,0 +1,9 @@
+WITNESS-W1	DurableHandles	diagnostic	Wit_W1	Wit_W1	163	12
+WITNESS-W3	DurableHandles	diagnostic	Wit_W3	Wit_W3	366	12
+WITNESS-W8	DurableHandles	diagnostic	Wit_W8	Wit_W8	14	12
+WITNESS-W12	DurableHandles	diagnostic	Wit_W12	Wit_W12	159	12
+WITNESS-W17	DurableHandles	diagnostic	Wit_W17	Wit_W17	6658	12
+REPLAY-shape-dq-group	HandleReplay	comparison	PASS	PASS	508	0
+REPLAY-shape-wake-group	HandleReplay	comparison	PASS	PASS	77	0
+REPLAY-shape-rb2-group-keep	HandleReplay	comparison	PASS	PASS	113	0
+REPLAY-group-spawn-wake	HandleReplay	comparison	PASS	PASS	215952	0

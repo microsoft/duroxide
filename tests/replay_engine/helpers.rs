@@ -156,6 +156,7 @@ pub fn sub_orch_scheduled(event_id: u64, name: &str, instance: &str, input: &str
             name: name.to_string(),
             instance: instance.to_string(),
             input: input.to_string(),
+            handle: None,
         },
     )
 }

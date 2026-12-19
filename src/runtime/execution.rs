@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use tracing::debug;
 
+use super::handles::{HandleKindSpec, SubOrchestrationKind};
 use super::replay_engine::{ReplayEngine, TurnResult};
 use crate::{
     Event, EventKind,
@@ -225,17 +226,20 @@ impl Runtime {
                             input,
                         } => {
                             let child_full = crate::build_child_instance_id(instance, sub_instance);
+                            // TLA+: docs/formal/durable-handles/DurableHandles.tla LinkFields, OpStart
+                            let (parent_execution_id, parent_id) = turn
+                                .owned_start_wire_ids(*scheduling_event_id)
+                                .unwrap_or((execution_id, *scheduling_event_id));
                             orchestrator_items.push(WorkItem::StartOrchestration {
                                 instance: child_full,
                                 orchestration: name.clone(),
                                 input: input.clone(),
                                 version: version.clone(),
                                 parent_instance: Some(instance.to_string()),
-                                parent_id: Some(*scheduling_event_id),
-                                // Stamp the scheduling parent execution so the child's
-                                // completion/failure routes back to this exact execution,
-                                // even across continue-as-new, restarts, or other nodes.
-                                parent_execution_id: Some(execution_id),
+                                parent_id: Some(parent_id),
+                                // Stamp the scheduling parent execution (or handle seed for owned
+                                // sub-orchestrations) so the child's reply routes cleanly.
+                                parent_execution_id: Some(parent_execution_id),
                                 execution_id: crate::INITIAL_EXECUTION_ID,
                             });
                         }
@@ -261,11 +265,30 @@ impl Runtime {
                     }
                 }
 
+                // Starts precede cancels in orchestrator_items (03-runtime-design.md §4, rule H16).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpCancel
+                for (handle_id, reason) in turn.handle_cancels() {
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                }
+
                 Ok(String::new())
             }
             TurnResult::Completed(output) => {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
+
+                // Rule H4 & H16: owned starts detached in a terminal turn are not sent, and
+                // cancels are only sent for already-started, unsettled handles (p3b extends this
+                // path to full EndCancel owner-end cleanup of all running handles).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                for (handle_id, reason) in turn.handle_cancels() {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
+                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                    }
+                }
 
                 // Emit cancellation breadcrumbs BEFORE the terminal event.
                 // Terminal events (Completed/Failed/CAN) must be the last event in history.
@@ -301,6 +324,18 @@ impl Runtime {
             TurnResult::Failed(details) => {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
+
+                // Rule H4 & H16: send explicit handle cancels only for already-started, unsettled
+                // handles (p3b extends this path to full EndCancel owner-end cleanup).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                for (handle_id, reason) in turn.handle_cancels() {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
+                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                    }
+                }
 
                 // Record error metric
                 match &details {
@@ -396,6 +431,36 @@ impl Runtime {
                     None => (None, None, None),
                 };
 
+                // Rule H3: send starts of owned operations detached in a rollover turn,
+                // followed by any explicit handle cancels (rule H16). Ordinary schedules
+                // remain unsent on ContinueAsNew (rule H34).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, OpCancel
+                for action in turn.pending_actions() {
+                    if let crate::Action::StartSubOrchestration {
+                        scheduling_event_id,
+                        name,
+                        version,
+                        instance: sub_instance,
+                        input: child_input,
+                    } = action
+                        && let Some((parent_execution_id, parent_id)) = turn.owned_start_wire_ids(*scheduling_event_id)
+                    {
+                        orchestrator_items.push(WorkItem::StartOrchestration {
+                            instance: crate::build_child_instance_id(instance, sub_instance),
+                            orchestration: name.clone(),
+                            input: child_input.clone(),
+                            version: version.clone(),
+                            parent_instance: Some(instance.to_string()),
+                            parent_id: Some(parent_id),
+                            parent_execution_id: Some(parent_execution_id),
+                            execution_id: crate::INITIAL_EXECUTION_ID,
+                        });
+                    }
+                }
+                for (handle_id, reason) in turn.handle_cancels() {
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                }
+
                 orchestrator_items.push(WorkItem::ContinueAsNew {
                     instance: instance.to_string(),
                     orchestration: orchestration_name.to_string(),
@@ -429,6 +494,19 @@ impl Runtime {
                         instance: crate::build_child_instance_id(instance, child_suffix),
                         reason: "parent canceled".to_string(),
                     });
+                }
+
+                // Rule H4 & H16: send explicit handle cancels only for already-started, unsettled
+                // handles (p3b extends this path to full EndCancel owner-end cleanup).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                for (handle_id, cancel_reason) in turn.handle_cancels() {
+                    let settled_in_history = history_mgr
+                        .full_history_iter()
+                        .any(|e| matches!(&e.kind, EventKind::HandleSettled { handle, .. } if handle == handle_id));
+                    if !turn.was_handle_detached_this_turn(handle_id) && !settled_in_history {
+                        orchestrator_items
+                            .push(SubOrchestrationKind.build_cancel_work_item(handle_id, cancel_reason.clone()));
+                    }
                 }
 
                 // Notify parent if this is a sub-orchestration
@@ -560,7 +638,9 @@ impl Runtime {
     ///
     /// This is used to emit `*CancelRequested` / `*Cancelled` breadcrumbs when an
     /// orchestration reaches a terminal state (Completed, Failed, ContinueAsNew, Cancelled).
-    fn get_outstanding_schedule_ids<'a>(history: impl Iterator<Item = &'a Event>) -> OutstandingSchedules {
+    pub(in crate::runtime) fn get_outstanding_schedule_ids<'a>(
+        history: impl Iterator<Item = &'a Event>,
+    ) -> OutstandingSchedules {
         use std::collections::{HashMap, HashSet};
 
         let mut scheduled_activities: Vec<u64> = Vec::new();
@@ -601,8 +681,12 @@ impl Runtime {
                     }
                 }
 
-                // Sub-orchestrations
-                EventKind::SubOrchestrationScheduled { instance: child, .. } => {
+                // Sub-orchestrations (ordinary only; owned handles are excluded from ordinary cleanup, 03-runtime-design.md §3.3)
+                EventKind::SubOrchestrationScheduled {
+                    instance: child,
+                    handle: None,
+                    ..
+                } => {
                     scheduled_sub_orchs.push((e.event_id(), child.clone()));
                 }
                 EventKind::SubOrchestrationCompleted { .. } | EventKind::SubOrchestrationFailed { .. } => {
@@ -743,14 +827,14 @@ impl Runtime {
 }
 
 /// Outstanding schedule IDs at an orchestration terminal state.
-struct OutstandingSchedules {
+pub(in crate::runtime) struct OutstandingSchedules {
     /// Activity schedule IDs that are unresolved and uncancelled.
     /// Not used for breadcrumb emission (dispatcher handles via lock-stealing),
     /// but computed for completeness and potential future use.
     #[allow(dead_code)]
-    activities: Vec<u64>,
+    pub(in crate::runtime) activities: Vec<u64>,
     /// Sub-orchestration schedule IDs (with child suffix) that are unresolved and uncancelled.
-    sub_orchestrations: Vec<(u64, String)>,
+    pub(in crate::runtime) sub_orchestrations: Vec<(u64, String)>,
     /// Positional subscription schedule IDs that are unresolved and uncancelled.
     positional_subscriptions: Vec<u64>,
     /// Persistent subscription schedule IDs that are unresolved and uncancelled.
@@ -1064,6 +1148,7 @@ mod tests {
                 name: "child".to_string(),
                 instance: child.to_string(),
                 input: "{}".to_string(),
+                handle: None,
             },
         )
     }

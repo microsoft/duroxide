@@ -185,6 +185,21 @@ impl HistoryManager {
         ));
     }
 
+    /// Remove any trailing terminal event in this turn's delta so callers can append
+    /// cleanup breadcrumbs followed by a single replacement terminal event with contiguous IDs.
+    pub fn pop_trailing_terminal(&mut self) {
+        while matches!(
+            self.delta.last().map(|e| &e.kind),
+            Some(
+                EventKind::OrchestrationCompleted { .. }
+                    | EventKind::OrchestrationFailed { .. }
+                    | EventKind::OrchestrationContinuedAsNew { .. }
+            )
+        ) {
+            self.delta.pop();
+        }
+    }
+
     /// Extend delta with multiple events
     pub fn extend(&mut self, events: Vec<Event>) {
         self.delta.extend(events);

@@ -146,6 +146,7 @@ mod tests {
         test_lock_renewal_on_ack,
         test_lock_token_uniqueness,
         test_lost_lock_token_handling,
+        test_message_for_missing_instance_blocks_no_other_instance,
         test_message_tagging_during_lock,
         test_missing_instance_metadata,
         test_multi_operation_atomic_ack,
@@ -541,6 +542,11 @@ mod tests {
     #[tokio::test]
     async fn test_sqlite_orphan_queue_messages_dropped() {
         test_orphan_queue_messages_dropped(&SqliteTestFactory).await;
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_message_for_missing_instance_blocks_no_other_instance() {
+        test_message_for_missing_instance_blocks_no_other_instance(&SqliteTestFactory).await;
     }
 
     // Management tests

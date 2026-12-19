@@ -350,6 +350,24 @@ pub struct RuntimeOptions {
     ///
     /// Default: `TagFilter::DefaultOnly` (untagged activities only)
     pub worker_tag_filter: crate::providers::TagFilter,
+
+    /// Maximum fetch attempts before dropping a `CancelInstance` targeting an
+    /// instance that has no persisted history and no start item in the batch.
+    ///
+    /// Attempts `1..(budget)` are abandoned with exponential delay (1s doubled
+    /// per attempt, capped at 60s). On attempt `budget`, the cancel is dropped
+    /// with a warning and counter increment.
+    ///
+    /// **Interaction with `max_attempts`:** attempts collected while waiting count
+    /// toward the batch `attempt_count` checked against `max_attempts` (poison
+    /// detection) once the child's history appears. The runtime clamps the effective
+    /// budget to `missing_instance_cancel_max_attempts.min(max_attempts)` so a
+    /// waiting cancel cannot exceed `max_attempts` and immediately poison the child
+    /// on arrival. Raise `max_attempts` above this value if a delayed start may also
+    /// hit transient turn failures.
+    ///
+    /// Default: 10 (9 backoff delays totaling ~4 minutes before drop)
+    pub missing_instance_cancel_max_attempts: u32,
 }
 
 impl Default for RuntimeOptions {
@@ -375,6 +393,7 @@ impl Default for RuntimeOptions {
             max_sessions_per_runtime: 10,
             worker_node_id: None,
             worker_tag_filter: crate::providers::TagFilter::default(),
+            missing_instance_cancel_max_attempts: 10,
         }
     }
 }
@@ -388,6 +407,7 @@ impl RuntimeOptions {
 }
 
 mod dispatchers;
+pub(crate) mod handles;
 pub(crate) mod invocation_scope;
 pub mod limits;
 pub mod observability;
@@ -890,6 +910,13 @@ impl Runtime {
     fn record_orchestration_poison_failed(&self) {
         if let Some(provider) = self.metrics_provider() {
             provider.record_orchestration_poison_failed();
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn record_missing_instance_cancel_dropped(&self) {
+        if let Some(provider) = self.metrics_provider() {
+            provider.record_missing_instance_cancel_dropped();
         }
     }
 

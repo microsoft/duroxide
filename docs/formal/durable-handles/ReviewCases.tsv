@@ -1,0 +1,5 @@
+ProtocolLiveReply	DurableHandles	diagnostic	Wit_LiveTrigger	A wanted reply exists before it becomes readable under the liveness bounds
+ProtocolLiveDetach	DurableHandles	diagnostic	Wit_DetachTrigger	Owned plan is active before the committing transaction
+ProtocolRefusal	DurableHandles	diagnostic	Wit_PRefusal	Reject first pending schedule and commit second schedule with ordinal one
+ProtocolBadRefusal	DurableHandles	deliberate	Inv_CommitBoundary	Publish a rejected start on commit
+ProtocolLateCrash	DurableHandles	comparison	PASS	Permit crashes before and after late refusal

@@ -1,0 +1,53 @@
+ReplayPair	HandleReplay	comparison	PASS	Child then activity; reverse detaches across status; drop, wait, take twice
+ReplayCarry	HandleReplay	comparison	PASS	Activity uses carried seed while other branch takes carried claim
+ReplayDelayed	HandleReplay	comparison	PASS	First child detach after dequeue, including first draw in a later turn
+ReplayQueuesBA	HandleReplay	comparison	PASS	BA subscriptions before two marked starts and status; compare flag read
+ReplayRaceC	HandleReplay	comparison	PASS	Child wait vs queue, lose and wait again or leave dequeue breadcrumb
+ReplayRaceA	HandleReplay	comparison	PASS	Activity wait vs queue, lose and wait again or leave dequeue breadcrumb
+ReplayReleaseA	HandleReplay	comparison	PASS	Release in same group makes pending activity wait unknown on next poll
+ReplayQuiet	HandleReplay	comparison	PASS	Drop only after queue delivery; no synthetic poll to observe set flag
+ReplayLate	HandleReplay	comparison	PASS	AlreadyStarted after drain and after queue wait; both starts ordinary
+ReplayLateIneligible	HandleReplay	comparison	PASS	Earlier eligibility errors outrank a closed detach window
+ReplayRefuse	HandleReplay	comparison	PASS	Explicit child and mapped activity rejected around status; no seed or start
+ReplayRefuseThenOwn	HandleReplay	comparison	PASS	Unsupported activity removed before child detach gets position one
+ReplayQuietClaim	HandleReplay	comparison	PASS	Drop settled activity claim after dequeue; no release, cancellation or wake
+ReplayEndpointAddChild	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: AddChild
+ReplayEndpointAddActivity	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: AddActivity
+ReplayEndpointRemoveChild	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: RemoveChild
+ReplayEndpointChangeInput	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: ChangeInput
+ReplayEndpointChangeTag	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: ChangeTag
+ReplayEndpointSwapIds	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: SwapIds
+ReplayEndpointMoveDetach	HandleReplay	diagnostic	Wit_ChangedEndpoint	Reach the predicted changed-program endpoint: MoveDetach
+ReplayG11AddChild	HandleReplay	comparison	PASS	Add child detach; fail replay at schedule
+ReplayG11AddActivity	HandleReplay	comparison	PASS	Add activity detach; fail replay at schedule
+ReplayG11RemoveChild	HandleReplay	comparison	PASS	Remove child detach; fail replay at schedule
+ReplayG11RemoveActivity	HandleReplay	comparison	PASS	Remove activity detach; fail replay at schedule
+ReplayG11ChangeInput	HandleReplay	comparison	PASS	Change child input with same handle; fail replay at schedule
+ReplayG11ChangeTag	HandleReplay	comparison	PASS	Change activity tag with same handle; fail replay at schedule
+ReplayG11SwapIds	HandleReplay	comparison	PASS	Swap detach order only, changing both ids; fail replay at schedule
+ReplayG11MoveDetach	HandleReplay	comparison	PASS	Move detach past status without changing compared fields
+ReplayG11WaitOnly	HandleReplay	comparison	PASS	Add one unrecorded pending wait and drop; observer differs, commands match
+ReplayWitnessReverse	HandleReplay	diagnostic	Wit_Reverse	Replayed reversed ids and both successful takes
+ReplayWitnessCarrySeed	HandleReplay	diagnostic	Wit_CarrySeed	Replayed activity id with seed 3 and both takes
+ReplayWitnessDropRetry	HandleReplay	diagnostic	Wit_DropRetry	Replayed queue victory then activity wait and take
+ReplayWitnessLate	HandleReplay	diagnostic	Wit_Late	Replayed two ordinary starts and two late errors
+ReplayWitnessEligibility	HandleReplay	diagnostic	Wit_Eligibility	Both rejected late operations preserve the original eligibility error
+ReplayWitnessRefuse	HandleReplay	diagnostic	Wit_Refuse	Replayed both refusals and only status and timer
+ReplayWitnessQueueGroup	HandleReplay	diagnostic	Wit_QueueGroup	Replayed flag one after both queued messages and complete group
+ReplayWitnessMismatch	HandleReplay	diagnostic	Wit_Mismatch	Actual nondeterminism at recorded marked activity, not ghost mismatch
+ReplayWitnessWaitOnly	HandleReplay	diagnostic	Wit_WaitOnly	Changed wait observation without engine error or new command
+ReplayFaultLateFirst	HandleReplay	deliberate	Inv_EligibilityFirst	Return AlreadyStarted before validating eligibility
+ReplayFaultWrongSeed	HandleReplay	deliberate	Inv_ReplayIdentity	Restore another seed before first replay poll
+ReplayFaultIgnoreMark	HandleReplay	deliberate	Inv_G11	Compare activity payload but silently accept removed mark
+ReplayFaultAppendMark	HandleReplay	deliberate	Inv_SchedulePlace	Move schedule to detach position
+ReplayFaultScheduleOrdinal	HandleReplay	deliberate	Inv_Ordinal	Use schedule order instead of successful detach order
+ReplayFaultKeepDrop	HandleReplay	deliberate	Inv_NoDropCancel	Leave consumed child future armed for cancellation
+ReplayFaultRecordAtBind	HandleReplay	deliberate	Inv_VisibleAtDetach	Delay activity record until schedule binding
+ReplayFaultDrawOnError	HandleReplay	deliberate	Inv_SeedDiscipline	Allocate seed before checking detach eligibility
+ReplayFaultKeepRefused	HandleReplay	deliberate	Inv_Refused	Retain unsupported pending activity start
+ReplayFaultMidGroup	HandleReplay	deliberate	Inv_SameValues	Legacy poll on first queue before rest of mixed group
+ReplayG11EarlyReturn	HandleReplay	comparison	PASS	Early return with unmatched persisted handle command fails replay
+ReplayEndpointEarlyReturn	HandleReplay	diagnostic	Wit_EarlyReturn	Reach early-return nondeterminism endpoint for unmatched handle command
+ReplayFaultEarlyReturn	HandleReplay	deliberate	Inv_G11EarlyReturn	Ignore unmatched handle command on early return
+ReplayOrdinaryEarlyReturn	HandleReplay	comparison	PASS	Ordinary execution returning early keeps F4 without nondeterminism (H34)
+ReplayWitnessOrdinaryEarlyReturn	HandleReplay	diagnostic	Wit_OrdinaryEarlyReturn	Reach ordinary early-return completion without nondeterminism

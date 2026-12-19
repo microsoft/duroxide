@@ -36,6 +36,7 @@ This document provides a complete reference of all metrics emitted by duroxide v
 | **Poison Message** |
 | `duroxide_orchestration_poison_total` | Counter | Poison | _(none)_ | ✅ `poison_acknowledgement_counters_are_exported` | ✅ Emitted | Confirmed poison acknowledgements, including propagated poison failures |
 | `duroxide_orchestration_poison_failed_total` | Counter | Poison | _(none)_ | ✅ `poison_acknowledgement_counters_are_exported` | ✅ Emitted | Poison acknowledgements returning an error after retry handling |
+| `duroxide_missing_instance_cancels_dropped_total` | Counter | Orchestration | _(none)_ | ✅ `cancel_for_instance_that_never_starts_is_dropped_after_budget` | ✅ Emitted | `CancelInstance` messages dropped after exhausting missing-instance retry budget (accessor: `MetricsProvider::missing_instance_cancels_dropped()`) |
 | `duroxide_activity_poison_total` | Counter | Poison | _(none)_ | ✅ `test_poison_message_metrics` | ✅ Code Review | Activity poison detections, regardless of acknowledgement outcome |
 | **Sub-Orchestration** |
 | `duroxide_suborchestration_calls_total` | Counter | Sub-Orchestration | `parent_orchestration`, `child_orchestration`, `outcome` | ✅ `test_sub_orchestration_metrics` | ❌ Not Called | Method defined in `observability.rs:701` but never called from runtime |

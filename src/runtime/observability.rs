@@ -156,6 +156,7 @@ pub struct MetricsProvider {
     orch_configuration_errors_atomic: AtomicU64,
     orch_poison_atomic: AtomicU64,
     orch_poison_failed_atomic: AtomicU64,
+    missing_instance_cancels_dropped_atomic: AtomicU64,
     activity_success_atomic: AtomicU64,
     activity_app_errors_atomic: AtomicU64,
     activity_infra_errors_atomic: AtomicU64,
@@ -197,6 +198,7 @@ impl MetricsProvider {
             orch_configuration_errors_atomic: AtomicU64::new(0),
             orch_poison_atomic: AtomicU64::new(0),
             orch_poison_failed_atomic: AtomicU64::new(0),
+            missing_instance_cancels_dropped_atomic: AtomicU64::new(0),
             activity_success_atomic: AtomicU64::new(0),
             activity_app_errors_atomic: AtomicU64::new(0),
             activity_infra_errors_atomic: AtomicU64::new(0),
@@ -508,6 +510,20 @@ impl MetricsProvider {
     pub fn record_orchestration_poison_failed(&self) {
         self.orch_poison_failed_atomic.fetch_add(1, Ordering::Relaxed);
         counter!("duroxide_orchestration_poison_failed_total").increment(1);
+    }
+
+    /// Record a `CancelInstance` dropped after exhausting retries for an instance with no history.
+    #[inline]
+    pub fn record_missing_instance_cancel_dropped(&self) {
+        self.missing_instance_cancels_dropped_atomic
+            .fetch_add(1, Ordering::Relaxed);
+        counter!("duroxide_missing_instance_cancels_dropped_total").increment(1);
+    }
+
+    /// Number of `CancelInstance` messages dropped for missing instances after exhausting retries.
+    #[inline]
+    pub fn missing_instance_cancels_dropped(&self) -> u64 {
+        self.missing_instance_cancels_dropped_atomic.load(Ordering::Relaxed)
     }
 
     #[inline]

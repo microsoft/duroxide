@@ -8,7 +8,7 @@ name = "duroxide_sqlite_stress"
 path = "src/lib.rs"
 
 [dependencies]
-duroxide = { path = "..", features = ["provider-test"] }
+duroxide = { path = "..", features = ["provider-test", "sqlite"] }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
