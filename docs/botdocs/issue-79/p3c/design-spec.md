@@ -1,0 +1,176 @@
+# Issue 79 Part 3c: Owned Activities and `wait_on_any`
+
+**Status:** Design specification (`p3c`, stacked on `waldemort/issue-79-p3b` at `9846df80`, PR #95)  
+**Issue:** `microsoft/duroxide#79` · **Branch:** `waldemort/issue-79-p3c` · **Owner:** `@affandar`
+
+---
+
+## (a) Summary
+
+Part `p3b` gave sub-orchestrations durable handles across rollovers, but activities still cancel on rollover and callers cannot wait on a list of handles.
+Part `p3c` lets orchestrations detach pending activities, keep them running across rollovers and history pruning, and wait on mixed lists with `wait_on_any`.
+It adds an atomic cancel-versus-completion transaction in SQLite, additive provider capability gating, and 27 bounded formal checks.
+
+---
+
+## (b) Background
+
+A Duroxide orchestration schedules activities onto a worker queue and sub-orchestrations onto the orchestrator queue.
+Each execution has its own event history, and `continue_as_new` starts the next execution with a fresh history.
+
+| Term | Meaning |
+|---|---|
+| Owned activity | An activity detached via `detach_handle()` with handle id `{owner}::act::h{seed}_{execution}_{position}`. |
+| Work row | One row in `worker_queue` keyed by `(instance, execution_id, activity_id)` holding `WorkItem::ActivityExecute`. |
+| Carried record (`CarriedHandle`) | An unreleased handle record moved across `continue_as_new`, carrying `schedule_id` for owned activities. |
+| List wait (`wait_on_any`) | A temporary future over an ordered handle snapshot that yields the lowest ready index and claim. |
+| Provider capability | An additive `Provider` trait check reporting whether the store implements atomic owned-activity cancellation. |
+
+---
+
+## (c) Repro (Today on `waldemort/issue-79-p3b`)
+
+### Scenario 1: Report activity and export child across rollover
+
+An orchestration wants to run a `Report` activity and an `Export` child together, take whichever finishes first, continue as new, and take the second later.
+
+| Step | What happens today on `p3b` | Durable state after step |
+|---:|---|---|
+| 1 | `E1` calls `schedule_activity("Report", "42").detach_handle()`. | Refused with `NotDetachable(KindNotSupported)`. No activity starts (wrong). |
+| 2 | Suppose `E1` schedules `Report` as an ordinary activity and detaches `Export`. | `E1` cannot call `wait_on_any` because no list wait exists (wrong). |
+| 3 | `Export` finishes first. `E1` takes `Export` and calls `continue_as_new` while `Report` still runs. | `compute_inflight_activities` deletes `Report`'s work row and cancels it at rollover (wrong). |
+| 4 | `E2` starts after `E1` is pruned. | `Report` was cancelled instead of carried. `E2` cannot collect its result without scheduling `Report` again (wrong). |
+
+The caller cannot keep an activity alive across rollover or wait on a mixed handle list.
+
+### Scenario 2: Cancel-versus-completion race on an activity
+
+Suppose `E1` detaches `Report` (event 7). The worker finishes `Report` at the same instant the owner calls `cancel_handle`.
+
+| Step | What happens without an atomic delete-and-enqueue transaction | Outcome observed by caller |
+|---:|---|---|
+| 1 | Worker commits `ActivityCompleted("ok")` and deletes row `(owner, 1, 7)` from `worker_queue`. | `orchestrator_queue` holds `"ok"`. |
+| 2 | Owner's `cancel_handle` runs before reading the queue and blindly enqueues `ActivityFailed(Cancelled)`. | Queue holds both `"ok"` and `Cancelled`. A blind enqueue can overwrite or manufacture a fake cancel (wrong). |
+
+---
+
+## (d) Why It Happens
+
+First, `detach_handle()` accepts only `SubOrchestrationKind` and refuses `ScheduleKind::Activity` as `KindNotSupported`.
+Typed activity helpers also call `.map(...)` instead of `.map_internal(..., false)`, marking built-in codecs as user transforms.
+Second, `WorkItem::ActivityExecute` has no `owned` metadata, so workers must read origin history to build `ActivityContext` and cannot tag replies with a handle id.
+Third, `compute_inflight_activities` and `get_outstanding_schedule_ids` sweep every `ActivityScheduled` event on rollover and termination, cancelling owned work.
+Fourth, `ack_orchestration_item` deletes `worker_queue` rows without verifying a handle id or conditionally enqueuing a cancellation reply.
+Fifth, `OrchestrationContext` has `wait_on` for one handle but no `wait_on_any` for an ordered slice.
+
+Evidence locations appear in the Source References table at the bottom.
+
+---
+
+## (e) The Fix on the Same Scenarios
+
+### Rule for owned activities and `wait_on_any`
+
+Detaching a pending activity marks `ActivityScheduled` with the handle id and embeds `OwnedActivityMetadata` in `WorkItem::ActivityExecute`.
+Rollover skips marked activities in ordinary cancellation scans and carries each live record with its original `schedule_id`.
+`wait_on_any(&handles)` snapshots the ordered ids, validates every member at each poll, and returns the lowest settled index and claim without writing history.
+
+| Step | What happens with `p3c` | Durable state after step |
+|---:|---|---|
+| 1 | **Differs:** `E1` detaches `Report` (`h_act`, event 2) and `Export` (`h_sub`, event 3). | `E1` records marked schedules; worker queue gets `ActivityExecute { owned: Some(...) }`; orchestrator queue gets `StartOrchestration`. |
+| 2 | **Differs:** `E1` awaits `ctx.wait_on_any(&[h_act, h_sub])`. `Export` settles first. | `wait_on_any` returns `Ok((1, claim))`. `claim.take()` returns `Export`'s result and writes `HandleReleased { reason: read }`. |
+| 3 | **Differs:** `E1` calls `continue_as_new(h_act)`. | Ordinary sweeps skip `h_act`. `ContinueAsNew` carries `CarriedHandle { id: h_act, kind: Activity, schedule_id: Some(2), state: Running }`. Neither operation restarts. |
+| 4 | **Differs:** Store prunes `E1`. A worker redelivers `Report` using `owned` metadata and replies with `handle: Some(h_act)`. | `E2` matches `h_act` first, writes `HandleSettled`, returns `claim`, and `claim.take()` returns `Report`'s result (right). |
+
+Delivery remains at least once (`H41`).
+A worker crash or lease expiry redelivers the same work row with the original key and handle, never a second schedule.
+
+### Second path: Cancel-versus-completion race
+
+Completion (`ack_work_item`) and explicit cancellation (`ack_orchestration_item_with_owned_cancels`) compete inside SQLite write transactions for the one row `(instance, orig_exec, orig_schedule_id)` matching `owned.handle`.
+Only the transaction that deletes the row enqueues a marked reply; the loser enqueues nothing.
+
+| Order for `Report` (event 2) | Winning transaction | What the caller takes |
+|---|---|---|
+| Worker commits `"ok"` first; owner cancels before reading `"ok"`. | `ack_work_item` deletes the row and enqueues `ActivityCompleted { handle: Some(h_act), result: "ok" }`. Cancel finds 0 rows and enqueues nothing. | `Ok("ok")` (queued success is never replaced). |
+| Owner cancel deletes first; worker tries to commit `"ok"`. | `ack_orchestration_item_with_owned_cancels` deletes the row and enqueues `ActivityFailed { handle: Some(h_act), details: Cancelled }`. Worker `ack_work_item` finds 0 rows and fails. | `Err(DurableHandleError::Failed(details))` with `AppErrorKind::Cancelled`. |
+
+---
+
+## (f) What This Part Does Not Cover
+
+| Out of scope | Planned part | Example |
+|---|---|---|
+| PostgreSQL provider procedures and PG validations | Step 4 (`duroxide-pg`, `duroxide-pg-opt`) | `duroxide-pg` builds unchanged and defaults `supports_owned_activities()` to `false` until Step 4 ships its migration. |
+| Node.js and Python binding APIs | Step 5 (`duroxide-node`, `duroxide-python`) | Exposing `detachHandle` on activities and `waitOnAny` in JS and Python generators. |
+| Mid-execution provider upgrade without a new start field | Rollout rule (`H42`) | Adding a capability field to `OrchestrationStarted` would violate `H34` and `input.relax`. Pre-`0.4.0` executions stay pinned via `duroxide_version`; `0.4.0` runs that lose capability are refused before execution. |
+| Exactly-once external side effects | Application idempotency (`H41`) | A worker that loses its lease after an external call may run twice; callers use idempotency keys. |
+| Mixed-fleet older activity workers | Operator rollout (`03-runtime-design.md` §10.1) | An execution version filter does not restrict activity workers; operators must upgrade all eligible workers before the first activity detach. |
+| Release tagging or `CHANGELOG.md` edits | Release PR after `p3c` merges | Changelog text goes in `implementation-report.md`. |
+
+---
+
+## (g) Rejected Alternatives
+
+| Alternative | Why rejected |
+|---|---|
+| Change `Provider::ack_orchestration_item` signature or add fields to `ScheduledActivityIdentifier` | Breaks external `Provider` implementations (`duroxide-pg`) before Step 4. Additive default methods (`supports_owned_activities` and `ack_orchestration_item_with_owned_cancels`) let other providers compile unchanged. |
+| Pack activity handle coordinates into `ActivityExecute.execution_id` and `id` like children | Workers expose `execution_id` and `activity_id` on public `ActivityContext` and must never see a 62-bit seed there. Keeping the original key plus `owned` metadata preserves public context and exact cancellation keys. |
+| Add a SQLite schema column for handle ids on `worker_queue` | Forbidden by scope (no table or column changes). Reading and matching `WorkItem::ActivityExecute.owned.handle` inside the write transaction keeps the schema untouched. |
+| Return early in `wait_on_any` on the first ready member | Violates `H44`: an invalid member after a ready member must fail the entire wait with `Unknown` without consuming any claim. |
+
+---
+
+## (h) Compatibility and Risks
+
+- **Ordinary operations (`H34`):** Orchestrations that never detach an activity write byte-identical `ActivityScheduled`, `ActivityExecute`, `ActivityCompleted`, and `ActivityFailed` JSON with no new fields.
+- **Additive provider contract (`H42`):** `Provider::supports_owned_activities()` defaults to `false`, and `Provider::ack_orchestration_item_with_owned_cancels` delegates to `ack_orchestration_item` when `owned_activity_cancels` is empty. `SqliteProvider` overrides both.
+- **Source break in `0.4.0`:** Existing struct literals for `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` gain optional fields (`None` for ordinary work). `HandleKind` and `DurableHandleError` are already `#[non_exhaustive]`.
+- **SQLite schema:** Zero table or column changes.
+- **Mixed-fleet rollout:** Unlike owned children, execution version pins do not stop an older worker from fetching `ActivityExecute`. Upgrade storage and every eligible activity and orchestration worker before enabling owned activity detaches; drain owned work before rollback.
+
+---
+
+## (i) Rules Relaxed for This Change
+
+| Relaxed rule | Why needed | Exact edits made | Approval |
+|---|---|---|---|
+| `existing-test-edit` (struct literals) | Adding optional `handle` / `owned` / `schedule_id` fields from `03-runtime-design.md` §2 to `EventKind::ActivityScheduled`, `WorkItem::ActivityExecute`, `WorkItem::ActivityCompleted`, `WorkItem::ActivityFailed`, and `CarriedHandle` causes compile errors at existing struct literals. | Added `<field>: None` only (zero assertion or behavior changes) across existing test, validation, and fixture struct literals. Exact file counts are updated after implementation. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+| `existing-test-edit` (`p3a` activity gap test) | `tests/handle_tests.rs` `detach_refuses_explicit_id_and_unsupported_kind_and_starts_nothing` explicitly tested `p3a`'s declared activity gap (`schedule_activity(...).detach_handle() == Err(KindNotSupported)`). | Updated that one call to `schedule_activity("SideEffect", "in").map(\|r\| r.map(\|s\| s.len())).detach_handle() == Err(NotDetachable(Mapped))`, keeping all existing assertions (`activity_runs == 0`, zero history events). | Extended approval by `@affandar`, 2026-12-18 20:51 PST ("Allow it and extend the approval"). |
+| `documented-limit` | `0.4.0` minor source break for literal builders of the changed `EventKind`, `WorkItem`, and `CarriedHandle` variants, plus additive `HandleKind::Activity` and `DurableHandleError::Empty`. | Documented every changed and new variant under What This Adds below and in the `0.4.0` section of `docs/migration-guide.md`. JSON stays byte-identical when fields are `None`. | Standing approval by `@affandar`, 2026-12-18 18:36 PST ("standing approval given") for parts `p3a`, `p3b`, and `p3c` of `#79`. |
+
+---
+
+## What This Adds (Gate F6)
+
+| Category | Symbol / Field | Notes |
+|---|---|---|
+| Public API (`src/lib.rs`) | `OrchestrationContext::wait_on_any(&self, handles: &[DurableHandle]) -> DurableHandleAnyWait` | Ordered snapshot list wait (`H43`–`H46`). |
+| Public API (`src/lib.rs`) | `pub struct DurableHandleAnyWait` (`Future<Output = Result<(usize, DurableHandleClaim), DurableHandleError>>`, `Send`) | Exported at crate root. |
+| Public enum variants (`src/lib.rs`) | `DurableHandleError::Empty`, `HandleKind::Activity` | Both enums are `#[non_exhaustive]`. |
+| Changed `EventKind` field (`src/lib.rs`) | `EventKind::ActivityScheduled { .., handle: Option<String> }` | Omitted from JSON when `None`. |
+| Changed struct field (`src/lib.rs`) | `CarriedHandle { .., schedule_id: Option<u64> }` | Omitted from JSON when `None`. |
+| New provider types (`src/providers/mod.rs`) | `OwnedActivityMetadata`, `OwnedActivityCancel` | Exported from `duroxide::providers`. |
+| Changed `WorkItem` fields (`src/providers/mod.rs`) | `WorkItem::ActivityExecute.owned: Option<OwnedActivityMetadata>`, `WorkItem::ActivityCompleted.handle: Option<String>`, `WorkItem::ActivityFailed.handle: Option<String>` | All omitted from JSON when `None`. |
+| Additive `Provider` methods (`src/providers/mod.rs`) | `Provider::supports_owned_activities(&self) -> bool` (default `false`), `Provider::ack_orchestration_item_with_owned_cancels(...)` | Default forwards to `ack_orchestration_item` when empty; `SqliteProvider` and `InstrumentedProvider` override. |
+| Formal models (`docs/formal/activity-handles/`) | `ActivityDetach.tla`, `WaitAnyReplay.tla`, 27 `.cfg` cases, `ActivityCases.tsv`, `AnyCases.tsv`, `check.sh`, `cases.py`, `README.md`, `SOURCE-MAP.md` | All 27 directed TLC cases verified. |
+| Documentation (`docs/migration-guide.md`) | `0.4.0` owned-activity source break and rollout facts (`03-runtime-design.md` §10.1) | Added to existing `0.4.0` section. |
+| Stored columns / SQL migrations | None | Tables and columns stay unchanged. |
+
+---
+
+## Source References
+
+| Claim | Pinned file and lines (`duroxide` `9846df80`) |
+|---|---|
+| `DurableFuture::detach_handle`, `with_tag`, `map_internal` | `src/lib.rs:549-830` |
+| `HandleKind`, `CarriedHandle`, `DurableHandleWait`, `DurableHandleError` | `src/lib.rs:862-1125` |
+| `EventKind::ActivityScheduled` and `schedule_activity*` | `src/lib.rs:1606-1630`, `src/lib.rs:4263-4390` |
+| `HandleKindSpec`, `HandleTable`, `plan_owner_end` | `src/runtime/handles.rs:35-680` |
+| `WorkItem::Activity*`, `ScheduledActivityIdentifier`, `Provider` trait | `src/providers/mod.rs:198-210`, `src/providers/mod.rs:457-495`, `src/providers/mod.rs:1507-1520` |
+| `SqliteProvider::ack_orchestration_item`, `ack_work_item`, `prune_executions` | `src/providers/sqlite.rs:1158-1635`, `src/providers/sqlite.rs:1985-2065`, `src/providers/sqlite.rs:3285-3360` |
+| Worker metadata lookup, reply creation, renewal, poison | `src/runtime/dispatchers/worker.rs:350-715`, `src/runtime/dispatchers/worker.rs:890-990`, `src/runtime/dispatchers/worker.rs:1055-1260` |
+| Replay engine reply routing, schedule matching, command conversion | `src/runtime/replay_engine.rs:155-435`, `src/runtime/replay_engine.rs:730-755`, `src/runtime/replay_engine.rs:1115-1240`, `src/runtime/replay_engine.rs:1530-1635`, `src/runtime/replay_engine.rs:2235-2480` |
+| Execution turn commit, rollover, `get_outstanding_schedule_ids` | `src/runtime/execution.rs:150-675`, `src/runtime/execution.rs:770-895` |
+| Ordinary inflight scan, limit failure, fallback commit, poison | `src/runtime/state_helpers.rs:315-380`, `src/runtime/dispatchers/orchestration.rs:251-370`, `src/runtime/dispatchers/orchestration.rs:1170-1375`, `src/runtime/dispatchers/orchestration.rs:1830-1920` |
+| `p3a` declared activity gap test | `tests/handle_tests.rs:420-425` |
