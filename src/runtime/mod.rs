@@ -955,9 +955,12 @@ impl Runtime {
         let provider = self.metrics_provider();
 
         // Per-event counters from the confirmed delta only (replay never records).
+        // Rule H4/§15: `duroxide_handle_detached_total` counts owned starts that actually leave
+        // the commit (non-terminal Continue / ContinueAsNew turns where `owner_end` is None).
+        let sends_owned_starts = telemetry.owner_end.is_none();
         for event in committed_delta {
             match &event.kind {
-                crate::EventKind::SubOrchestrationScheduled { handle: Some(_), .. } => {
+                crate::EventKind::SubOrchestrationScheduled { handle: Some(_), .. } if sends_owned_starts => {
                     if let Some(p) = provider {
                         p.record_handle_detached(orchestration_name, crate::HandleKind::SubOrchestration.as_str(), 1);
                     }

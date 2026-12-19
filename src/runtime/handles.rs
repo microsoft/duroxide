@@ -13,8 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::HandleKind as PublicHandleKind;
 use crate::providers::WorkItem;
-use crate::{CarriedHandle, CarriedState, Event, EventKind, HandleKind, HandleOutcome, NotDetachable, ScheduleKind};
+use crate::{CarriedHandle, CarriedState, Event, EventKind, HandleOutcome, NotDetachable, ScheduleKind};
 
 /// Lower bound for the random handle id seed (`2^62`).
 pub(crate) const HANDLE_SEED_MIN: u64 = 1u64 << 62;
@@ -36,46 +37,46 @@ pub(crate) const MAX_HANDLE_EXECUTION: u64 = (1u64 << 32) - 1;
 /// Internal kind discriminator for owned operations (includes a test-only kind
 /// to prove kind isolation without polluting public [`HandleKind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum RecordKind {
+pub(crate) enum HandleKind {
     SubOrchestration,
     #[cfg(test)]
     TestOther,
 }
 
-impl From<HandleKind> for RecordKind {
-    fn from(kind: HandleKind) -> Self {
+impl From<PublicHandleKind> for HandleKind {
+    fn from(kind: PublicHandleKind) -> Self {
         match kind {
-            HandleKind::SubOrchestration => RecordKind::SubOrchestration,
+            PublicHandleKind::SubOrchestration => HandleKind::SubOrchestration,
         }
     }
 }
 
-impl RecordKind {
+impl HandleKind {
     /// Short tag embedded between `::` delimiters in the handle id.
     pub(crate) const fn tag(self) -> &'static str {
         match self {
-            RecordKind::SubOrchestration => "sub",
+            HandleKind::SubOrchestration => "sub",
             #[cfg(test)]
-            RecordKind::TestOther => "oth",
+            HandleKind::TestOther => "oth",
         }
     }
 
     /// Parse a tag embedded in a handle id.
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         match tag {
-            "sub" => Some(RecordKind::SubOrchestration),
+            "sub" => Some(HandleKind::SubOrchestration),
             #[cfg(test)]
-            "oth" => Some(RecordKind::TestOther),
+            "oth" => Some(HandleKind::TestOther),
             _ => None,
         }
     }
 
     /// Convert to the public [`HandleKind`] when representable.
-    pub(crate) fn to_public(self) -> Option<HandleKind> {
+    pub(crate) fn to_public(self) -> Option<PublicHandleKind> {
         match self {
-            RecordKind::SubOrchestration => Some(HandleKind::SubOrchestration),
+            HandleKind::SubOrchestration => Some(PublicHandleKind::SubOrchestration),
             #[cfg(test)]
-            RecordKind::TestOther => None,
+            HandleKind::TestOther => None,
         }
     }
 }
@@ -84,7 +85,7 @@ impl RecordKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHandleId {
     pub(crate) owner: String,
-    pub(crate) kind: RecordKind,
+    pub(crate) kind: HandleKind,
     pub(crate) seed: u64,
     pub(crate) execution: u64,
     pub(crate) position: u64,
@@ -104,7 +105,7 @@ pub(crate) struct DecodedChildWire {
 /// interacts with each operation kind solely through this trait.
 pub(crate) trait HandleKindSpec {
     /// Which operation kind this implementation represents.
-    fn kind(&self) -> RecordKind;
+    fn kind(&self) -> HandleKind;
 
     /// Validate kind-specific detach eligibility for a scheduled future.
     fn check_detach(
@@ -133,8 +134,8 @@ pub(crate) trait HandleKindSpec {
 pub(crate) struct SubOrchestrationKind;
 
 impl HandleKindSpec for SubOrchestrationKind {
-    fn kind(&self) -> RecordKind {
-        RecordKind::SubOrchestration
+    fn kind(&self) -> HandleKind {
+        HandleKind::SubOrchestration
     }
 
     fn check_detach(
@@ -163,7 +164,7 @@ impl HandleKindSpec for SubOrchestrationKind {
         let decoded = decode_child_wire_ids(wire_exec, wire_id)?;
         Some(format_handle_id(
             owner,
-            RecordKind::SubOrchestration,
+            HandleKind::SubOrchestration,
             decoded.seed,
             decoded.execution,
             decoded.position,
@@ -192,7 +193,7 @@ pub(crate) fn draw_handle_seed() -> u64 {
 }
 
 /// Format a handle id: `{owner}::{tag}::h{seed:016x}_{execution}_{position}`.
-pub(crate) fn format_handle_id(owner: &str, kind: RecordKind, seed: u64, execution: u64, position: u64) -> String {
+pub(crate) fn format_handle_id(owner: &str, kind: HandleKind, seed: u64, execution: u64, position: u64) -> String {
     format!("{owner}::{}::h{seed:016x}_{execution}_{position}", kind.tag())
 }
 
@@ -241,7 +242,7 @@ pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
     if owner.is_empty() {
         return None;
     }
-    let kind = RecordKind::from_tag(tag)?;
+    let kind = HandleKind::from_tag(tag)?;
     let (seed, execution, position) = parse_handle_suffix(suffix)?;
 
     Some(ParsedHandleId {
@@ -255,6 +256,7 @@ pub(crate) fn parse_handle_id(id: &str) -> Option<ParsedHandleId> {
 
 /// Returns `true` if `instance` has the reserved handle id form after its last `::sub::`
 /// (rule H33, 03-runtime-design.md §3.1).
+// TLA+: docs/formal/durable-handles/DurableHandles.tla Route
 pub(crate) fn is_reserved_handle_instance_id(instance: &str) -> bool {
     let Some((_prefix, suffix)) = instance.rsplit_once("::sub::") else {
         return false;
@@ -345,7 +347,7 @@ impl HandleRecordState {
 /// In-memory record of an owned operation, rebuilt by folding history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandleRecord {
-    pub(crate) kind: RecordKind,
+    pub(crate) kind: HandleKind,
     pub(crate) state: HandleRecordState,
 }
 
@@ -427,7 +429,7 @@ impl HandleTable {
     pub(crate) fn seed_carried_handles(&mut self, carried: &[CarriedHandle]) {
         for entry in carried {
             let incoming = HandleRecordState::from_carried(&entry.state);
-            let kind = RecordKind::from(entry.kind);
+            let kind = HandleKind::from(entry.kind);
             match self.records.get_mut(&entry.id) {
                 Some(existing) => {
                     if incoming.rank() > existing.state.rank() {
@@ -443,7 +445,7 @@ impl HandleTable {
     }
 
     /// Insert a newly detached record as `Running` if not already present.
-    pub(crate) fn insert_running(&mut self, handle_id: String, kind: RecordKind) {
+    pub(crate) fn insert_running(&mut self, handle_id: String, kind: HandleKind) {
         self.records.entry(handle_id).or_insert(HandleRecord {
             kind,
             state: HandleRecordState::Running,
@@ -490,7 +492,7 @@ impl HandleTable {
                 handle: Some(handle_id),
                 ..
             } => {
-                self.insert_running(handle_id.clone(), RecordKind::SubOrchestration);
+                self.insert_running(handle_id.clone(), HandleKind::SubOrchestration);
             }
             EventKind::HandleCancelRequested { handle, .. } => {
                 self.mark_cancel_requested(handle);
@@ -533,7 +535,7 @@ impl HandleTable {
 
     /// Classify an incoming reply for `handle_id` and `expected_kind` against the routing view.
     // TLA+: docs/formal/durable-handles/DurableHandles.tla Route, DispAt
-    pub(crate) fn settle_disposition(&self, handle_id: &str, expected_kind: RecordKind) -> SettleDisposition {
+    pub(crate) fn settle_disposition(&self, handle_id: &str, expected_kind: HandleKind) -> SettleDisposition {
         match self.records.get(handle_id) {
             Some(rec) if rec.kind == expected_kind => match rec.state {
                 HandleRecordState::Running | HandleRecordState::CancelRequested => SettleDisposition::Settle,
@@ -556,6 +558,23 @@ impl HandleTable {
 /// On a non-first turn (`persisted_history` non-empty), folds `persisted_history`.
 /// On a first turn (`persisted_history` empty, such as E2 started by `ContinueAsNew`),
 /// folds only the `OrchestrationStarted` event at `delta[0]` (carrying `carried_handles`).
+/// Zero-clone pre-turn durable `HandleTable` from a `HistoryManager` whose `persisted_len`
+/// prefix has not been mutated.
+pub(crate) fn pre_turn_handle_table_from_mgr(
+    history_mgr: &crate::runtime::state_helpers::HistoryManager,
+    persisted_len: usize,
+) -> HandleTable {
+    if persisted_len > 0 {
+        HandleTable::fold_history(history_mgr.full_history_iter().take(persisted_len))
+    } else if let Some(first) = history_mgr.delta().first()
+        && matches!(first.kind, EventKind::OrchestrationStarted { .. })
+    {
+        HandleTable::fold_history(std::iter::once(first))
+    } else {
+        HandleTable::new()
+    }
+}
+
 pub(crate) fn pre_turn_handle_table(persisted_history: &[Event], delta: &[Event]) -> HandleTable {
     if !persisted_history.is_empty() {
         HandleTable::fold_history(persisted_history.iter())
@@ -584,11 +603,11 @@ pub(crate) fn settled_handles_in_delta(delta: &[Event]) -> HashSet<String> {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct OwnerEndPlan {
     /// Deterministic list of `(handle_id, kind)` that must receive a `CancelInstance`.
-    pub(crate) cancels: Vec<(String, HandleKind)>,
+    pub(crate) cancels: Vec<(String, PublicHandleKind)>,
     /// Counts of untaken `Settled` results dropped at owner end, grouped by kind.
-    pub(crate) untaken_by_kind: Vec<(HandleKind, u64)>,
+    pub(crate) untaken_by_kind: Vec<(PublicHandleKind, u64)>,
     /// Counts of owner-end cancels sent, grouped by kind.
-    pub(crate) cancels_by_kind: Vec<(HandleKind, u64)>,
+    pub(crate) cancels_by_kind: Vec<(PublicHandleKind, u64)>,
 }
 
 impl OwnerEndPlan {
@@ -615,7 +634,7 @@ pub(crate) fn plan_owner_end(
     final_table: &HandleTable,
     settled_in_delta: &HashSet<String>,
 ) -> OwnerEndPlan {
-    let mut cancels: Vec<(String, HandleKind)> = pre_turn
+    let mut cancels: Vec<(String, PublicHandleKind)> = pre_turn
         .records
         .iter()
         .filter_map(|(id, rec)| {
@@ -629,12 +648,12 @@ pub(crate) fn plan_owner_end(
         .collect();
     cancels.sort_by(|a, b| handle_sort_key(&a.0).cmp(&handle_sort_key(&b.0)));
 
-    let mut cancel_counts: HashMap<HandleKind, u64> = HashMap::new();
+    let mut cancel_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
     for (_, kind) in &cancels {
         *cancel_counts.entry(*kind).or_insert(0) += 1;
     }
 
-    let mut untaken_counts: HashMap<HandleKind, u64> = HashMap::new();
+    let mut untaken_counts: HashMap<PublicHandleKind, u64> = HashMap::new();
     for rec in final_table.records.values() {
         if matches!(rec.state, HandleRecordState::Settled(_))
             && let Some(kind) = rec.kind.to_public()
@@ -643,10 +662,10 @@ pub(crate) fn plan_owner_end(
         }
     }
 
-    let mut cancels_by_kind: Vec<(HandleKind, u64)> = cancel_counts.into_iter().collect();
+    let mut cancels_by_kind: Vec<(PublicHandleKind, u64)> = cancel_counts.into_iter().collect();
     cancels_by_kind.sort_by_key(|(k, _)| k.as_str());
 
-    let mut untaken_by_kind: Vec<(HandleKind, u64)> = untaken_counts.into_iter().collect();
+    let mut untaken_by_kind: Vec<(PublicHandleKind, u64)> = untaken_counts.into_iter().collect();
     untaken_by_kind.sort_by_key(|(k, _)| k.as_str());
 
     OwnerEndPlan {
@@ -739,8 +758,8 @@ mod tests {
     struct FakeOtherKind;
 
     impl HandleKindSpec for FakeOtherKind {
-        fn kind(&self) -> RecordKind {
-            RecordKind::TestOther
+        fn kind(&self) -> HandleKind {
+            HandleKind::TestOther
         }
 
         fn check_detach(
@@ -760,7 +779,7 @@ mod tests {
             let decoded = decode_child_wire_ids(wire_exec, wire_id)?;
             Some(format_handle_id(
                 owner,
-                RecordKind::TestOther,
+                HandleKind::TestOther,
                 decoded.seed,
                 decoded.execution,
                 decoded.position,
@@ -778,12 +797,12 @@ mod tests {
     #[test]
     fn handle_id_and_wire_round_trip() {
         let seed = 0x5f3a_61c2_d4e5_b7a8;
-        let id = format_handle_id("wf-run-42", RecordKind::SubOrchestration, seed, 1, 1);
+        let id = format_handle_id("wf-run-42", HandleKind::SubOrchestration, seed, 1, 1);
         assert_eq!(id, "wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1");
 
         let parsed = parse_handle_id(&id).expect("valid handle id");
         assert_eq!(parsed.owner, "wf-run-42");
-        assert_eq!(parsed.kind, RecordKind::SubOrchestration);
+        assert_eq!(parsed.kind, HandleKind::SubOrchestration);
         assert_eq!(parsed.seed, seed);
         assert_eq!(parsed.execution, 1);
         assert_eq!(parsed.position, 1);
@@ -797,7 +816,7 @@ mod tests {
         assert_eq!(decoded.position, 1);
 
         // Grandchild owner containing `::sub::` parses cleanly from the right.
-        let grand = format_handle_id("root::sub::2", RecordKind::SubOrchestration, seed, 3, 7);
+        let grand = format_handle_id("root::sub::2", HandleKind::SubOrchestration, seed, 3, 7);
         let parsed_grand = parse_handle_id(&grand).expect("valid grandchild handle id");
         assert_eq!(parsed_grand.owner, "root::sub::2");
         assert_eq!(parsed_grand.execution, 3);
@@ -857,7 +876,7 @@ mod tests {
         assert_ne!(sub_id, other_id);
 
         let mut table = HandleTable::new();
-        table.insert_running(sub_id.clone(), RecordKind::SubOrchestration);
+        table.insert_running(sub_id.clone(), HandleKind::SubOrchestration);
 
         // Same owner, seed, execution, and position, but decoded as another kind: must not settle.
         let (wire_exec, wire_id) = encode_child_wire_ids(seed, 1, 1);
@@ -865,13 +884,13 @@ mod tests {
             .decode_reply_wire(owner, wire_exec, wire_id)
             .expect("decodes other kind");
         assert_eq!(
-            table.settle_disposition(&other_reply_id, RecordKind::TestOther),
+            table.settle_disposition(&other_reply_id, HandleKind::TestOther),
             SettleDisposition::UnmatchedMissing
         );
 
         // Even if the exact sub handle id string is probed with the wrong kind, it must not settle.
         assert_eq!(
-            table.settle_disposition(&sub_id, RecordKind::TestOther),
+            table.settle_disposition(&sub_id, HandleKind::TestOther),
             SettleDisposition::UnmatchedMissing
         );
 
@@ -880,7 +899,7 @@ mod tests {
             .decode_reply_wire(owner, seed ^ 1, wire_id)
             .expect("decodes stale seed");
         assert_eq!(
-            table.settle_disposition(&stale_reply_id, RecordKind::SubOrchestration),
+            table.settle_disposition(&stale_reply_id, HandleKind::SubOrchestration),
             SettleDisposition::UnmatchedMissing
         );
 
@@ -890,7 +909,7 @@ mod tests {
             .expect("decodes matching");
         assert_eq!(matching_reply_id, sub_id);
         assert_eq!(
-            table.settle_disposition(&matching_reply_id, RecordKind::SubOrchestration),
+            table.settle_disposition(&matching_reply_id, HandleKind::SubOrchestration),
             SettleDisposition::Settle
         );
     }
@@ -917,18 +936,18 @@ mod tests {
     #[test]
     fn carried_handles_order_seed_and_owner_end_plan() {
         let seed = 0x5f3a_61c2_d4e5_b7a8;
-        let h1 = format_handle_id("o", RecordKind::SubOrchestration, seed, 1, 1);
-        let h2 = format_handle_id("o", RecordKind::SubOrchestration, seed, 1, 2);
-        let h3 = format_handle_id("o", RecordKind::SubOrchestration, seed, 2, 1);
-        let h4 = format_handle_id("o", RecordKind::SubOrchestration, seed, 2, 2);
+        let h1 = format_handle_id("o", HandleKind::SubOrchestration, seed, 1, 1);
+        let h2 = format_handle_id("o", HandleKind::SubOrchestration, seed, 1, 2);
+        let h3 = format_handle_id("o", HandleKind::SubOrchestration, seed, 2, 1);
+        let h4 = format_handle_id("o", HandleKind::SubOrchestration, seed, 2, 2);
 
         let mut pre = HandleTable::new();
-        pre.insert_running(h1.clone(), RecordKind::SubOrchestration);
-        pre.insert_running(h2.clone(), RecordKind::SubOrchestration);
+        pre.insert_running(h1.clone(), HandleKind::SubOrchestration);
+        pre.insert_running(h2.clone(), HandleKind::SubOrchestration);
         pre.mark_cancel_requested(&h2);
-        pre.insert_running(h3.clone(), RecordKind::SubOrchestration);
+        pre.insert_running(h3.clone(), HandleKind::SubOrchestration);
         pre.mark_settled(&h3, HandleOutcome::Completed { result: "r3".into() });
-        pre.insert_running(h4.clone(), RecordKind::SubOrchestration);
+        pre.insert_running(h4.clone(), HandleKind::SubOrchestration);
 
         let carried = pre.to_carried_handles();
         assert_eq!(carried.len(), 4);
@@ -967,7 +986,7 @@ mod tests {
 
         let plan = plan_owner_end(&pre, &final_table, &settled_delta);
         // Only h1 was pre-turn Running and not settled in delta (h2 was CancelRequested, h3/h4 Settled).
-        assert_eq!(plan.cancels, vec![(h1.clone(), HandleKind::SubOrchestration)]);
+        assert_eq!(plan.cancels, vec![(h1.clone(), PublicHandleKind::SubOrchestration)]);
         assert_eq!(plan.total_cancels(), 1);
         assert_eq!(plan.total_untaken(), 2);
 

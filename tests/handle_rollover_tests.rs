@@ -215,31 +215,34 @@ async fn rollover_carries_every_live_record() {
 
 #[tokio::test]
 async fn reply_in_rollover_batch_is_carried_settled() {
-    // Reply arrives in the SAME batch that triggers rollover, and user code returns continue_as_new
-    // without ever polling wait_on(&h). Rule H19: runtime computes carry from history, so E2 sees Settled.
+    // Rule H19: A child reply arrives in the EXACT SAME batch as the event that triggers
+    // continue_as_new, and user code returns continue_as_new without ever polling wait_on(&h).
+    // Stop the runtime after E1 turn 1 commits so both messages land together in one batch.
     let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
-    let orchestrations = OrchestrationRegistry::builder()
-        .register("Child", |ctx: OrchestrationContext, input: String| async move {
-            ctx.schedule_wait("finish").await;
-            Ok(format!("done:{input}"))
-        })
-        .register("Owner", |ctx: OrchestrationContext, input: String| async move {
-            if input == "start" {
-                let h = ctx.schedule_sub_orchestration("Child", "42").detach_handle()?;
-                // Wait only on external "roll" event; never wait on `h` in E1.
-                ctx.schedule_wait("roll").await;
-                return ctx.continue_as_new_typed(&h).await;
-            }
-            let h: DurableHandle = serde_json::from_str(&input).unwrap();
-            let val = ctx.wait_on(&h).await?.take()?;
-            Ok(val)
-        })
-        .build();
+    let make_orchestrations = || {
+        OrchestrationRegistry::builder()
+            .register("Child", |ctx: OrchestrationContext, _input: String| async move {
+                ctx.schedule_wait("never").await;
+                Ok("unused".to_string())
+            })
+            .register("Owner", |ctx: OrchestrationContext, input: String| async move {
+                if input == "start" {
+                    let h = ctx.schedule_sub_orchestration("Child", "42").detach_handle()?;
+                    // Wait only on external "roll" event; never wait on `h` in E1.
+                    ctx.schedule_wait("roll").await;
+                    return ctx.continue_as_new_typed(&h).await;
+                }
+                let h: DurableHandle = serde_json::from_str(&input).unwrap();
+                Ok(ctx.wait_on(&h).await?.take()?)
+            })
+            .build()
+    };
 
-    let rt = runtime::Runtime::start_with_options(
+    // Phase 1: start Owner E1 and let turn 1 commit (SubOrchestrationScheduled + ExternalSubscribed).
+    let rt1 = runtime::Runtime::start_with_options(
         store.clone(),
         ActivityRegistry::builder().build(),
-        orchestrations,
+        make_orchestrations(),
         fast_options(),
     )
     .await;
@@ -250,30 +253,72 @@ async fn reply_in_rollover_batch_is_carried_settled() {
         .unwrap();
 
     let child_id = find_scheduled_handle(&store, "rollover-batch", 1, "Child").await;
-    // Wait until Child is parked, then finish Child so its reply sits in Owner's history/batch,
-    // then immediately trigger rollover. Even if Child's reply lands in the rollover batch or just
-    // before it, user code in E1 NEVER polls wait_on(&h).
     wait_for_history(
         &store,
-        &child_id,
+        "rollover-batch",
         1,
         |h| h.iter().any(|e| matches!(e.kind, EventKind::ExternalSubscribed { .. })),
         Duration::from_secs(5),
     )
     .await;
-    client.raise_event(&child_id, "finish", "ok").await.unwrap();
-    let _ = client
-        .wait_for_orchestration(&child_id, Duration::from_secs(5))
+    let e1_turn1_len = store.read_with_execution("rollover-batch", 1).await.unwrap().len();
+    assert_eq!(
+        e1_turn1_len, 3,
+        "E1 turn 1 must commit Started, SubOrchScheduled, ExternalSubscribed"
+    );
+
+    // Shut down runtime so no worker polls while we enqueue BOTH messages into one batch.
+    rt1.shutdown(None).await;
+
+    let seed_hex = child_id.rsplit_once("::h").unwrap().1.split('_').next().unwrap();
+    let seed = u64::from_str_radix(seed_hex, 16).unwrap();
+    let wire_id = (1u64 << 52) + (1u64 << 20) + 1;
+
+    store
+        .enqueue_for_orchestrator(
+            WorkItem::SubOrchCompleted {
+                parent_instance: "rollover-batch".to_string(),
+                parent_execution_id: seed,
+                parent_id: wire_id,
+                result: "done:42".to_string(),
+            },
+            None,
+        )
         .await
         .unwrap();
     client.raise_event("rollover-batch", "roll", "now").await.unwrap();
 
+    // Phase 2: restart runtime; E1 turn 2 fetches SubOrchCompleted and ExternalRaised("roll")
+    // in ONE batch, appends HandleSettled + ExternalEvent + OrchestrationContinuedAsNew in the
+    // same turn, and carries the handle as Settled into E2.
+    let rt2 = runtime::Runtime::start_with_options(
+        store.clone(),
+        ActivityRegistry::builder().build(),
+        make_orchestrations(),
+        fast_options(),
+    )
+    .await;
     let status = client
         .wait_for_orchestration("rollover-batch", Duration::from_secs(5))
         .await
         .unwrap();
-    rt.shutdown(None).await;
+    rt2.shutdown(None).await;
     assert_eq!(completed_output(status), "done:42");
+
+    // Verify E1 committed HandleSettled, ExternalEvent("roll"), and OrchestrationContinuedAsNew
+    // as the exact 3 delta events of turn 2 (event_ids 4, 5, 6 with no intermediate events).
+    let e1_hist = store.read_with_execution("rollover-batch", 1).await.unwrap();
+    assert_eq!(
+        e1_hist.len(),
+        6,
+        "E1 must have 3 turn-1 events + 3 turn-2 events: {e1_hist:?}"
+    );
+    assert!(matches!(e1_hist[3].kind, EventKind::HandleSettled { .. }));
+    assert!(matches!(
+        &e1_hist[4].kind,
+        EventKind::ExternalEvent { name, .. } if name == "roll"
+    ));
+    assert!(matches!(e1_hist[5].kind, EventKind::OrchestrationContinuedAsNew { .. }));
 
     // Confirm E2 started with the handle ALREADY Settled in carried_handles.
     let e2_hist = store.read_with_execution("rollover-batch", 2).await.unwrap();
@@ -961,10 +1006,103 @@ async fn owner_as_child_replies_on_fallback_commit() {
 
 #[tokio::test]
 async fn poisoned_owner_cancels_running_owned_children() {
-    // Test BOTH:
-    // (a) poisoned running E1 cancels its running owned child;
+    // Test BOTH (rule H23):
+    // (a) poisoned running E1 (readable history) cancels its running owned child;
     // (b) poisoned first turn of E2 with ContinueAsNew cancels its carried running child AND pins version.
     let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
+    let fast_poison_opts = RuntimeOptions {
+        dispatcher_min_poll_interval: Duration::from_millis(10),
+        max_attempts: 2,
+        unregistered_backoff: runtime::UnregisteredBackoffConfig {
+            base_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+        },
+        ..Default::default()
+    };
+
+    // --- Case (a): ordinary running owner E1 poisoned on a subsequent batch ---
+    let orch_a1 = OrchestrationRegistry::builder()
+        .register("WaitChild", |ctx: OrchestrationContext, _input: String| async move {
+            ctx.schedule_wait("never").await;
+            Ok("ok".to_string())
+        })
+        .register("RunningOwner", |ctx: OrchestrationContext, _input: String| async move {
+            let _h = ctx.schedule_sub_orchestration("WaitChild", "1").detach_handle()?;
+            ctx.schedule_wait("poke").await;
+            Ok("unreachable".to_string())
+        })
+        .build();
+    let rt_a1 = runtime::Runtime::start_with_options(
+        store.clone(),
+        ActivityRegistry::builder().build(),
+        orch_a1,
+        fast_poison_opts.clone(),
+    )
+    .await;
+    let client = Client::new(store.clone());
+    client
+        .start_orchestration("poison-e1-running", "RunningOwner", "")
+        .await
+        .unwrap();
+    let child_a_id = find_scheduled_handle(&store, "poison-e1-running", 1, "WaitChild").await;
+    wait_for_history(
+        &store,
+        "poison-e1-running",
+        1,
+        |h| h.iter().any(|e| matches!(e.kind, EventKind::ExternalSubscribed { .. })),
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_history(
+        &store,
+        &child_a_id,
+        1,
+        |h| h.iter().any(|e| matches!(e.kind, EventKind::ExternalSubscribed { .. })),
+        Duration::from_secs(5),
+    )
+    .await;
+    rt_a1.shutdown(None).await;
+
+    // Restart without RunningOwner registered so raising "poke" exceeds max_attempts and poisons E1.
+    let orch_a2 = OrchestrationRegistry::builder()
+        .register("WaitChild", |ctx: OrchestrationContext, _input: String| async move {
+            ctx.schedule_wait("never").await;
+            Ok("ok".to_string())
+        })
+        .build();
+    let rt_a2 = runtime::Runtime::start_with_options(
+        store.clone(),
+        ActivityRegistry::builder().build(),
+        orch_a2,
+        fast_poison_opts.clone(),
+    )
+    .await;
+    client.raise_event("poison-e1-running", "poke", "1").await.unwrap();
+    let st_a = client
+        .wait_for_orchestration("poison-e1-running", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            st_a,
+            OrchestrationStatus::Failed {
+                details: ErrorDetails::Poison { .. },
+                ..
+            }
+        ),
+        "case (a): expected Poison failure on running E1, got {st_a:?}"
+    );
+    let child_a_st = client
+        .wait_for_orchestration(&child_a_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        matches!(child_a_st, OrchestrationStatus::Failed { .. }),
+        "case (a): running owned child must be cancelled when E1 poisons, got {child_a_st:?}"
+    );
+    rt_a2.shutdown(None).await;
+
+    // --- Case (b): poisoned first turn of E2 with ContinueAsNew in batch ---
     let orchestrations = OrchestrationRegistry::builder()
         .register("WaitChild", |ctx: OrchestrationContext, _input: String| async move {
             ctx.schedule_wait("never").await;
@@ -980,20 +1118,13 @@ async fn poisoned_owner_cancels_running_owned_children() {
         })
         .build();
 
-    let opts = RuntimeOptions {
-        dispatcher_min_poll_interval: Duration::from_millis(10),
-        max_attempts: 2,
-        unregistered_backoff: runtime::UnregisteredBackoffConfig {
-            base_delay: Duration::from_millis(10),
-            max_delay: Duration::from_millis(20),
-        },
-        ..Default::default()
-    };
-
-    let rt =
-        runtime::Runtime::start_with_options(store.clone(), ActivityRegistry::builder().build(), orchestrations, opts)
-            .await;
-    let client = Client::new(store.clone());
+    let rt = runtime::Runtime::start_with_options(
+        store.clone(),
+        ActivityRegistry::builder().build(),
+        orchestrations,
+        fast_poison_opts,
+    )
+    .await;
     client
         .start_orchestration("poison-e2-can", "RollOwner", "e1")
         .await
@@ -1897,82 +2028,132 @@ async fn rollover_records_carry_metrics() {
     ));
 }
 
-#[tokio::test]
-async fn carry_above_warning_limit_logs_and_counts() {
+#[test]
+fn carry_above_warning_limit_logs_and_counts() {
     // Rule H36:
     // - 128 carried records writes NO warning.
-    // - 129 carried records writes 1 WARN with instance, orchestration_name, execution_id,
+    // - 129 carried records writes exactly 1 WARN with instance, orchestration_name, execution_id,
     //   record_count, bytes, untaken_results, and 5 oldest handle ids.
-    // - Custom RuntimeOptions { handle_carry_warn_records: 2 } triggers warning at 3 records.
-    let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
-    let orchestrations = OrchestrationRegistry::builder()
-        .register("IdleChild", |ctx: OrchestrationContext, _input: String| async move {
-            ctx.schedule_wait("never").await;
-            Ok("ok".to_string())
-        })
-        .register("CarryN", |ctx: OrchestrationContext, input: String| async move {
-            if let Ok(n) = input.parse::<usize>() {
-                for i in 0..n {
-                    let _ = ctx
-                        .schedule_sub_orchestration("IdleChild", i.to_string())
-                        .detach_handle()?;
-                }
-                return ctx.continue_as_new("done").await;
-            }
-            Ok("finished".to_string())
-        })
-        .build();
+    // - Custom RuntimeOptions { handle_carry_warn_records: 2 } triggers exactly 1 warning at 3 records.
+    // - Custom RuntimeOptions { handle_carry_warn_bytes: 400 } triggers exactly 1 warning by bytes alone.
+    let recorder = DebuggingRecorder::new();
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
 
     let (captured, _guard) = install_tracing_capture();
 
-    let rt = runtime::Runtime::start_with_options(
-        store.clone(),
-        ActivityRegistry::builder().build(),
-        orchestrations.clone(),
-        fast_options(),
-    )
-    .await;
-    let client = Client::new(store.clone());
+    metrics::with_local_recorder(&recorder, || {
+        rt_tokio.block_on(async {
+            let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
+            let orchestrations = OrchestrationRegistry::builder()
+                .register("IdleChild", |ctx: OrchestrationContext, _input: String| async move {
+                    ctx.schedule_wait("never").await;
+                    Ok("ok".to_string())
+                })
+                .register("PayloadChild", |_ctx: OrchestrationContext, input: String| async move {
+                    let size: usize = input.parse().unwrap();
+                    Ok("P".repeat(size))
+                })
+                .register("CarryN", |ctx: OrchestrationContext, input: String| async move {
+                    if let Ok(n) = input.parse::<usize>() {
+                        for i in 0..n {
+                            let _ = ctx
+                                .schedule_sub_orchestration("IdleChild", i.to_string())
+                                .detach_handle()?;
+                        }
+                        return ctx.continue_as_new("done").await;
+                    }
+                    Ok("finished".to_string())
+                })
+                .register("CarryBytes", |ctx: OrchestrationContext, input: String| async move {
+                    if input == "e1" {
+                        let h1 = ctx.schedule_sub_orchestration("PayloadChild", "300").detach_handle()?;
+                        let h2 = ctx.schedule_sub_orchestration("PayloadChild", "300").detach_handle()?;
+                        // Wait so both settle with ~600+ bytes of payload, leave untaken, then roll over.
+                        let _ = ctx.wait_on(&h1).await?;
+                        let _ = ctx.wait_on(&h2).await?;
+                        return ctx.continue_as_new("done").await;
+                    }
+                    Ok("finished-bytes".to_string())
+                })
+                .build();
 
-    // 128 records -> NO warning.
-    client.start_orchestration("warn-128", "CarryN", "128").await.unwrap();
-    let s128 = client
-        .wait_for_orchestration("warn-128", Duration::from_secs(15))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(s128), "finished");
+            let rt = runtime::Runtime::start_with_options(
+                store.clone(),
+                ActivityRegistry::builder().build(),
+                orchestrations.clone(),
+                fast_options(),
+            )
+            .await;
+            let client = Client::new(store.clone());
 
-    // 129 records -> 1 warning naming instance + 5 oldest handles.
-    client.start_orchestration("warn-129", "CarryN", "129").await.unwrap();
-    let s129 = client
-        .wait_for_orchestration("warn-129", Duration::from_secs(15))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(s129), "finished");
-    rt.shutdown(None).await;
+            // 128 records -> NO warning.
+            client.start_orchestration("warn-128", "CarryN", "128").await.unwrap();
+            let s128 = client
+                .wait_for_orchestration("warn-128", Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(s128), "finished");
 
-    // Custom RuntimeOptions warning threshold (2 records -> 3 triggers warn).
-    let custom_opts = RuntimeOptions {
-        handle_carry_warn_records: 2,
-        ..fast_options()
-    };
-    let rt2 = runtime::Runtime::start_with_options(
-        store.clone(),
-        ActivityRegistry::builder().build(),
-        orchestrations,
-        custom_opts,
-    )
-    .await;
-    client
-        .start_orchestration("warn-custom-3", "CarryN", "3")
-        .await
-        .unwrap();
-    let s3 = client
-        .wait_for_orchestration("warn-custom-3", Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(s3), "finished");
-    rt2.shutdown(None).await;
+            // 129 records -> exactly 1 warning naming instance + 5 oldest handles.
+            client.start_orchestration("warn-129", "CarryN", "129").await.unwrap();
+            let s129 = client
+                .wait_for_orchestration("warn-129", Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(s129), "finished");
+            rt.shutdown(None).await;
+
+            // Custom RuntimeOptions warning threshold on records (2 -> 3 triggers exactly 1 warn).
+            let custom_rec_opts = RuntimeOptions {
+                handle_carry_warn_records: 2,
+                ..fast_options()
+            };
+            let rt2 = runtime::Runtime::start_with_options(
+                store.clone(),
+                ActivityRegistry::builder().build(),
+                orchestrations.clone(),
+                custom_rec_opts,
+            )
+            .await;
+            client
+                .start_orchestration("warn-custom-3", "CarryN", "3")
+                .await
+                .unwrap();
+            let s3 = client
+                .wait_for_orchestration("warn-custom-3", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(s3), "finished");
+            rt2.shutdown(None).await;
+
+            // Custom RuntimeOptions warning threshold on bytes alone (2 records < 128, but > 400 bytes).
+            let custom_byte_opts = RuntimeOptions {
+                handle_carry_warn_records: 128,
+                handle_carry_warn_bytes: 400,
+                ..fast_options()
+            };
+            let rt3 = runtime::Runtime::start_with_options(
+                store.clone(),
+                ActivityRegistry::builder().build(),
+                orchestrations,
+                custom_byte_opts,
+            )
+            .await;
+            client
+                .start_orchestration("warn-custom-bytes", "CarryBytes", "e1")
+                .await
+                .unwrap();
+            let sb = client
+                .wait_for_orchestration("warn-custom-bytes", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(sb), "finished-bytes");
+            rt3.shutdown(None).await;
+        });
+    });
 
     let events = captured.lock().unwrap();
     let warn_events: Vec<_> = events
@@ -1984,20 +2165,23 @@ async fn carry_above_warning_limit_logs_and_counts() {
         })
         .collect();
 
-    assert!(
-        !warn_events
+    assert_eq!(
+        warn_events
             .iter()
-            .any(|e| e.field("instance_id").as_deref() == Some("warn-128")),
+            .filter(|e| e.field("instance_id").as_deref() == Some("warn-128"))
+            .count(),
+        0,
         "128 carried records must NOT emit a warning"
     );
 
-    let e129 = warn_events
+    let w129: Vec<_> = warn_events
         .iter()
-        .find(|e| e.field("instance_id").as_deref() == Some("warn-129"))
-        .expect("129 carried records must emit a warning");
-    assert_eq!(e129.field("orchestration_name").as_deref(), Some("CarryN"));
-    assert_eq!(e129.field("record_count").as_deref(), Some("129"));
-    let oldest_129 = e129.field("oldest_handles").expect("oldest_handles field");
+        .filter(|e| e.field("instance_id").as_deref() == Some("warn-129"))
+        .collect();
+    assert_eq!(w129.len(), 1, "129 carried records must emit exactly one warning");
+    assert_eq!(w129[0].field("orchestration_name").as_deref(), Some("CarryN"));
+    assert_eq!(w129[0].field("record_count").as_deref(), Some("129"));
+    let oldest_129 = w129[0].field("oldest_handles").expect("oldest_handles field");
     assert_eq!(
         oldest_129.split(", ").count(),
         5,
@@ -2005,140 +2189,229 @@ async fn carry_above_warning_limit_logs_and_counts() {
     );
     assert!(oldest_129.contains("warn-129::sub::h"));
 
-    let e3 = warn_events
+    let w3: Vec<_> = warn_events
         .iter()
-        .find(|e| e.field("instance_id").as_deref() == Some("warn-custom-3"))
-        .expect("custom handle_carry_warn_records=2 must warn on 3 carried records");
-    assert_eq!(e3.field("record_count").as_deref(), Some("3"));
+        .filter(|e| e.field("instance_id").as_deref() == Some("warn-custom-3"))
+        .collect();
+    assert_eq!(
+        w3.len(),
+        1,
+        "custom handle_carry_warn_records=2 must warn once on 3 records"
+    );
+    assert_eq!(w3[0].field("record_count").as_deref(), Some("3"));
+
+    let wb: Vec<_> = warn_events
+        .iter()
+        .filter(|e| e.field("instance_id").as_deref() == Some("warn-custom-bytes"))
+        .collect();
+    assert_eq!(
+        wb.len(),
+        1,
+        "custom handle_carry_warn_bytes=400 must warn once on bytes alone"
+    );
+    assert_eq!(wb[0].field("record_count").as_deref(), Some("2"));
+    assert_eq!(wb[0].field("untaken_results").as_deref(), Some("2"));
+
+    let exported = recorder.snapshotter().snapshot().into_vec();
+    let total_warnings: u64 = exported
+        .iter()
+        .filter(|(k, _, _, _)| k.key().name() == "duroxide_handle_carry_warnings_total")
+        .map(|(_, _, _, v)| match v {
+            DebugValue::Counter(c) => *c,
+            other => panic!("expected counter, got {other:?}"),
+        })
+        .sum();
+    assert_eq!(
+        total_warnings, 3,
+        "expected 3 total carry warnings across 129, custom-3, and custom-bytes"
+    );
 }
 
-#[tokio::test]
-async fn carry_cap_failure_logs_error_with_oldest_handles() {
-    let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
-    let orchestrations = OrchestrationRegistry::builder()
-        .register("IdleChild", |ctx: OrchestrationContext, _input: String| async move {
-            ctx.schedule_wait("never").await;
-            Ok("ok".to_string())
-        })
-        .register("CapFail", |ctx: OrchestrationContext, _input: String| async move {
-            for i in 0..257 {
-                let _ = ctx
-                    .schedule_sub_orchestration("IdleChild", i.to_string())
-                    .detach_handle()?;
-            }
-            ctx.continue_as_new("e2").await
-        })
-        .build();
-
-    let (captured, _guard) = install_tracing_capture();
-    let rt = runtime::Runtime::start_with_options(
-        store.clone(),
-        ActivityRegistry::builder().build(),
-        orchestrations,
-        fast_options(),
-    )
-    .await;
-    let client = Client::new(store.clone());
-
-    client.start_orchestration("cap-err-log", "CapFail", "").await.unwrap();
-    let st = client
-        .wait_for_orchestration("cap-err-log", Duration::from_secs(10))
-        .await
+#[test]
+fn carry_cap_failure_logs_error_with_oldest_handles() {
+    let recorder = DebuggingRecorder::new();
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
-    rt.shutdown(None).await;
-    assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+    let (captured, _guard) = install_tracing_capture();
+
+    metrics::with_local_recorder(&recorder, || {
+        rt_tokio.block_on(async {
+            let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
+            let orchestrations = OrchestrationRegistry::builder()
+                .register("IdleChild", |ctx: OrchestrationContext, _input: String| async move {
+                    ctx.schedule_wait("never").await;
+                    Ok("ok".to_string())
+                })
+                .register("CapFail", |ctx: OrchestrationContext, _input: String| async move {
+                    for i in 0..257 {
+                        let _ = ctx
+                            .schedule_sub_orchestration("IdleChild", i.to_string())
+                            .detach_handle()?;
+                    }
+                    ctx.continue_as_new("e2").await
+                })
+                .build();
+
+            let rt = runtime::Runtime::start_with_options(
+                store.clone(),
+                ActivityRegistry::builder().build(),
+                orchestrations,
+                fast_options(),
+            )
+            .await;
+            let client = Client::new(store.clone());
+
+            client.start_orchestration("cap-err-log", "CapFail", "").await.unwrap();
+            let st = client
+                .wait_for_orchestration("cap-err-log", Duration::from_secs(10))
+                .await
+                .unwrap();
+            rt.shutdown(None).await;
+            assert!(matches!(st, OrchestrationStatus::Failed { .. }));
+        });
+    });
 
     let events = captured.lock().unwrap();
-    let err_event = events
+    let err_events: Vec<_> = events
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e.level == Level::ERROR
                 && e.target == "duroxide::runtime"
                 && e.message.contains("Rollover carried handles exceeded hard cap")
                 && e.field("instance_id").as_deref() == Some("cap-err-log")
         })
-        .expect("cap failure must log ERROR with target duroxide::runtime");
-    assert_eq!(err_event.field("record_count").as_deref(), Some("257"));
-    let oldest = err_event.field("oldest_handles").expect("oldest_handles");
+        .collect();
+    assert_eq!(err_events.len(), 1, "cap failure must log exactly one ERROR");
+    assert_eq!(err_events[0].field("record_count").as_deref(), Some("257"));
+    let oldest = err_events[0].field("oldest_handles").expect("oldest_handles");
     assert_eq!(oldest.split(", ").count(), 5);
+
+    let exported = recorder.snapshotter().snapshot().into_vec();
+    let counter_sum = |name: &str| -> u64 {
+        exported
+            .iter()
+            .filter(|(k, _, _, _)| k.key().name() == name)
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => *c,
+                other => panic!("expected counter for {name}, got {other:?}"),
+            })
+            .sum()
+    };
+    assert_eq!(counter_sum("duroxide_handle_carry_cap_failures_total"), 1);
+    assert_eq!(
+        counter_sum("duroxide_handle_detached_total"),
+        0,
+        "detaches in a cap-failure turn that sends no starts must not increment detached_total"
+    );
 }
 
-#[tokio::test]
-async fn owner_end_logs_and_counts_untaken_results_and_cancels() {
+#[test]
+fn owner_end_logs_and_counts_untaken_results_and_cancels() {
     // Rule H37: Owner ends with 2 untaken settled results and 1 running child ->
-    // 1 INFO line with untaken_dropped=2 and owner_end_cancels=1.
+    // 1 INFO line with untaken_dropped=2 and owner_end_cancels=1, plus matching Prometheus counters.
     // Clean owner with 0 untaken and 0 cancels logs NO H37 line.
-    let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
-    let orchestrations = OrchestrationRegistry::builder()
-        .register("FastChild", |_ctx: OrchestrationContext, input: String| async move {
-            Ok(format!("ok:{input}"))
-        })
-        .register("WaitChild", |ctx: OrchestrationContext, _input: String| async move {
-            ctx.schedule_wait("never").await;
-            Ok("ok".to_string())
-        })
-        .register("LeakyOwner", |ctx: OrchestrationContext, _input: String| async move {
-            let f1 = ctx.schedule_sub_orchestration("FastChild", "1").detach_handle()?;
-            let f2 = ctx.schedule_sub_orchestration("FastChild", "2").detach_handle()?;
-            let _r1 = ctx.schedule_sub_orchestration("WaitChild", "3").detach_handle()?;
-            let _c1 = ctx.wait_on(&f1).await?;
-            let _c2 = ctx.wait_on(&f2).await?;
-            Ok("done-leaky".to_string())
-        })
-        .register("CleanOwner", |ctx: OrchestrationContext, _input: String| async move {
-            let f1 = ctx.schedule_sub_orchestration("FastChild", "1").detach_handle()?;
-            let v = ctx.wait_on(&f1).await?.take()?;
-            Ok(v)
-        })
-        .build();
-
+    let recorder = DebuggingRecorder::new();
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let (captured, _guard) = install_tracing_capture();
-    let rt = runtime::Runtime::start_with_options(
-        store.clone(),
-        ActivityRegistry::builder().build(),
-        orchestrations,
-        fast_options(),
-    )
-    .await;
-    let client = Client::new(store.clone());
 
-    client.start_orchestration("h37-leaky", "LeakyOwner", "").await.unwrap();
-    let st1 = client
-        .wait_for_orchestration("h37-leaky", Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(st1), "done-leaky");
+    metrics::with_local_recorder(&recorder, || {
+        rt_tokio.block_on(async {
+            let store: Arc<dyn Provider> = Arc::new(SqliteProvider::new_in_memory().await.unwrap());
+            let orchestrations = OrchestrationRegistry::builder()
+                .register("FastChild", |_ctx: OrchestrationContext, input: String| async move {
+                    Ok(format!("ok:{input}"))
+                })
+                .register("WaitChild", |ctx: OrchestrationContext, _input: String| async move {
+                    ctx.schedule_wait("never").await;
+                    Ok("ok".to_string())
+                })
+                .register("LeakyOwner", |ctx: OrchestrationContext, _input: String| async move {
+                    let f1 = ctx.schedule_sub_orchestration("FastChild", "1").detach_handle()?;
+                    let f2 = ctx.schedule_sub_orchestration("FastChild", "2").detach_handle()?;
+                    let _r1 = ctx.schedule_sub_orchestration("WaitChild", "3").detach_handle()?;
+                    let _c1 = ctx.wait_on(&f1).await?;
+                    let _c2 = ctx.wait_on(&f2).await?;
+                    Ok("done-leaky".to_string())
+                })
+                .register("CleanOwner", |ctx: OrchestrationContext, _input: String| async move {
+                    let f1 = ctx.schedule_sub_orchestration("FastChild", "1").detach_handle()?;
+                    let v = ctx.wait_on(&f1).await?.take()?;
+                    Ok(v)
+                })
+                .build();
 
-    client.start_orchestration("h37-clean", "CleanOwner", "").await.unwrap();
-    let st2 = client
-        .wait_for_orchestration("h37-clean", Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(completed_output(st2), "ok:1");
+            let rt = runtime::Runtime::start_with_options(
+                store.clone(),
+                ActivityRegistry::builder().build(),
+                orchestrations,
+                fast_options(),
+            )
+            .await;
+            let client = Client::new(store.clone());
 
-    rt.shutdown(None).await;
+            client.start_orchestration("h37-leaky", "LeakyOwner", "").await.unwrap();
+            let st1 = client
+                .wait_for_orchestration("h37-leaky", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(st1), "done-leaky");
+
+            client.start_orchestration("h37-clean", "CleanOwner", "").await.unwrap();
+            let st2 = client
+                .wait_for_orchestration("h37-clean", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(completed_output(st2), "ok:1");
+
+            rt.shutdown(None).await;
+        });
+    });
 
     let events = captured.lock().unwrap();
-    let leaky = events
+    let leaky: Vec<_> = events
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e.level == Level::INFO
                 && e.target == "duroxide::runtime"
                 && e.message.contains("Owner ended with outstanding durable handles")
                 && e.field("instance_id").as_deref() == Some("h37-leaky")
         })
-        .expect("leaky owner end must log INFO");
-    assert_eq!(leaky.field("untaken_dropped").as_deref(), Some("2"));
-    assert_eq!(leaky.field("owner_end_cancels").as_deref(), Some("1"));
+        .collect();
+    assert_eq!(leaky.len(), 1, "leaky owner end must log exactly one INFO line");
+    assert_eq!(leaky[0].field("untaken_dropped").as_deref(), Some("2"));
+    assert_eq!(leaky[0].field("owner_end_cancels").as_deref(), Some("1"));
 
-    assert!(
-        !events.iter().any(|e| {
-            e.level == Level::INFO
-                && e.message.contains("Owner ended with outstanding durable handles")
-                && e.field("instance_id").as_deref() == Some("h37-clean")
-        }),
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| {
+                e.level == Level::INFO
+                    && e.message.contains("Owner ended with outstanding durable handles")
+                    && e.field("instance_id").as_deref() == Some("h37-clean")
+            })
+            .count(),
+        0,
         "clean owner with 0 untaken and 0 cancels must not emit H37 info log"
     );
+
+    let exported = recorder.snapshotter().snapshot().into_vec();
+    let counter_sum = |name: &str| -> u64 {
+        exported
+            .iter()
+            .filter(|(k, _, _, _)| k.key().name() == name)
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => *c,
+                other => panic!("expected counter for {name}, got {other:?}"),
+            })
+            .sum()
+    };
+    assert_eq!(counter_sum("duroxide_handle_untaken_dropped_total"), 2);
+    assert_eq!(counter_sum("duroxide_handle_owner_end_cancels_total"), 1);
 }
 
 #[test]
@@ -2174,7 +2447,9 @@ fn live_runtime_emits_post_ack_handle_metrics() {
                         // Carry 2 records (f2 settled + w running); warn threshold set to 1 -> triggers warning!
                         return ctx.continue_as_new("e2").await;
                     }
-                    // E2 completes immediately -> drops 1 untaken settled result (f2) and cancels 1 running child (w).
+                    // Wait for an external signal so we can inject one unmatched reply before completing.
+                    ctx.schedule_wait("finish").await;
+                    // E2 completes -> drops 1 untaken settled result (f2) and cancels 1 running child (w).
                     Ok("obs-done".to_string())
                 })
                 .build();
@@ -2195,6 +2470,28 @@ fn live_runtime_emits_post_ack_handle_metrics() {
             .await;
             let client = Client::new(store.clone());
             client.start_orchestration("obs-e2e", "ObsOwner", "e1").await.unwrap();
+            wait_for_history(
+                &store,
+                "obs-e2e",
+                2,
+                |h| h.iter().any(|e| matches!(e.kind, EventKind::ExternalSubscribed { .. })),
+                Duration::from_secs(5),
+            )
+            .await;
+            // Enqueue one unmatched handle reply (unknown seed) + finish event.
+            store
+                .enqueue_for_orchestrator(
+                    WorkItem::SubOrchCompleted {
+                        parent_instance: "obs-e2e".to_string(),
+                        parent_execution_id: 0x5f3a_61c2_d4e5_b7a8,
+                        parent_id: (1u64 << 52) + (1u64 << 20) + 99,
+                        result: "stray".to_string(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            client.raise_event("obs-e2e", "finish", "ok").await.unwrap();
             let st = client
                 .wait_for_orchestration("obs-e2e", Duration::from_secs(5))
                 .await
@@ -2230,6 +2527,7 @@ fn live_runtime_emits_post_ack_handle_metrics() {
     assert_eq!(get_counter("duroxide_handle_settled_total"), 2);
     assert_eq!(get_counter("duroxide_handle_released_total"), 1);
     assert_eq!(get_counter("duroxide_handle_carry_warnings_total"), 1);
+    assert_eq!(get_counter("duroxide_handle_unmatched_replies_total"), 1);
     assert_eq!(get_counter("duroxide_handle_untaken_dropped_total"), 1);
     assert_eq!(get_counter("duroxide_handle_owner_end_cancels_total"), 1);
 

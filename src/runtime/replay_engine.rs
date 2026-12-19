@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use tracing::{debug, warn};
 
 use super::handles::{
-    HANDLE_WIRE_BASE, HandleKindSpec, HandleTable, RecordKind, SettleDisposition, SubOrchestrationKind,
+    HANDLE_WIRE_BASE, HandleKind, HandleKindSpec, HandleTable, SettleDisposition, SubOrchestrationKind,
 };
 use super::task_safety::{UserOperation, dispose_user_payload};
 
@@ -198,7 +198,7 @@ impl ReplayEngine {
                             self.unmatched_handle_replies += 1;
                         }
                         Some(handle_id) => {
-                            match routing_view.settle_disposition(&handle_id, RecordKind::SubOrchestration) {
+                            match routing_view.settle_disposition(&handle_id, HandleKind::SubOrchestration) {
                                 SettleDisposition::Settle => {
                                     // Rule H11: owned child failures (including system errors) are data,
                                     // never aborting the owner turn.
@@ -805,6 +805,7 @@ impl ReplayEngine {
                         .expect("Mutex should not be poisoned")
                         .accumulated_custom_status = Some(status.clone());
                 }
+                // TLA+: docs/formal/durable-handles/HandleReplay.tla FoldFrom, LoadedSeed
                 if let Some(carried) = carried_handles
                     && !carried.is_empty()
                 {

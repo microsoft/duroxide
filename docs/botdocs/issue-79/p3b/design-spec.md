@@ -246,7 +246,7 @@ pub enum CarriedState {
 
 ### Exact update to `detach_then_rollover_in_one_turn_starts_child_once`
 
-Old `Parent` in `tests/handle_tests.rs`:
+Old code in `tests/handle_tests.rs`:
 
 ```rust
         .register("Parent", |ctx: OrchestrationContext, input: String| async move {
@@ -260,9 +260,32 @@ Old `Parent` in `tests/handle_tests.rs`:
             // Execution 2 receives the handle id string (carry comes in p3b).
             Ok(input)
         })
+        .build();
+
+    let rt = runtime::Runtime::start_with_store(store.clone(), activities, orchestrations).await;
+    let client = Client::new(store.clone());
+
+    client
+        .start_orchestration("detach-rollover", "Parent", "first")
+        .await
+        .expect("start");
+    let child_id = completed_output(
+        client
+            .wait_for_orchestration("detach-rollover", Duration::from_secs(5))
+            .await
+            .expect("wait"),
+    );
+
+    // The child detached in the rollover turn MUST start and complete once!
+    let child_status = client
+        .wait_for_orchestration(&child_id, Duration::from_secs(5))
+        .await
+        .expect("wait child");
+    assert_eq!(completed_output(child_status), "from-rollover");
+    assert_eq!(child_starts.load(Ordering::SeqCst), 1);
 ```
 
-New `Parent` in `tests/handle_tests.rs`:
+New code in `tests/handle_tests.rs`:
 
 ```rust
         .register("Parent", |ctx: OrchestrationContext, input: String| async move {
@@ -273,10 +296,38 @@ New `Parent` in `tests/handle_tests.rs`:
                 // Roll over in the SAME turn as detach (rule H3).
                 return ctx.continue_as_new_typed(&h).await;
             }
+            // Execution 2 receives the carried handle, waits on it, and takes the result.
             let h: DurableHandle = serde_json::from_str(&input).map_err(|e| e.to_string())?;
             let result = ctx.wait_on(&h).await?.take()?;
             Ok(format!("{}|{}", h.id(), result))
         })
+        .build();
+
+    let rt = runtime::Runtime::start_with_store(store.clone(), activities, orchestrations).await;
+    let client = Client::new(store.clone());
+
+    client
+        .start_orchestration("detach-rollover", "Parent", "first")
+        .await
+        .expect("start");
+    let parent_output = completed_output(
+        client
+            .wait_for_orchestration("detach-rollover", Duration::from_secs(5))
+            .await
+            .expect("wait"),
+    );
+    let (child_id, taken_result) = parent_output
+        .split_once('|')
+        .expect("expected child_id|result output from Parent E2");
+    assert_eq!(taken_result, "from-rollover");
+
+    // The child detached in the rollover turn MUST start and complete once!
+    let child_status = client
+        .wait_for_orchestration(child_id, Duration::from_secs(5))
+        .await
+        .expect("wait child");
+    assert_eq!(completed_output(child_status), "from-rollover");
+    assert_eq!(child_starts.load(Ordering::SeqCst), 1);
 ```
 
 ---
@@ -285,17 +336,24 @@ New `Parent` in `tests/handle_tests.rs`:
 
 | Category | Addition |
 |---|---|
-| Public types (`src/lib.rs`) | `CarriedHandle`, `HandleKind` (`#[non_exhaustive]`, variant `SubOrchestration`), `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`) |
+| Public types (`src/lib.rs`) | `CarriedHandle`, `HandleKind` (`#[non_exhaustive]`, variant `SubOrchestration`, method `HandleKind::as_str()`), `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`) |
 | Changed enum variants (`0.4.0` source break) | `EventKind::OrchestrationStarted { .., carried_handles: Option<Vec<CarriedHandle>> }`, `WorkItem::ContinueAsNew { .., carried_handles: Option<Vec<CarriedHandle>> }` |
 | Runtime limits (`src/runtime/limits.rs`) | `MAX_CARRIED_HANDLES` (`256`), `MAX_CARRIED_HANDLES_BYTES` (`1_048_576`), `DEFAULT_HANDLE_CARRY_WARN_RECORDS` (`128`), `DEFAULT_HANDLE_CARRY_WARN_BYTES` (`524_288`) |
 | `RuntimeOptions` fields (`src/runtime/mod.rs`) | `handle_carry_warn_records: usize` (default `128`), `handle_carry_warn_bytes: usize` (default `524_288`) |
 | Explicit child id guard (`src/lib.rs`) | Rejects explicit child ids matching `{anything}::sub::h{seed}_{execution}_{position}` in `>= 0.4.0` executions (`H33`) |
 | Poison version pin (`src/runtime/dispatchers/orchestration.rs`) | Sets `ExecutionMetadata::pinned_duroxide_version` when a poisoned first turn appends `OrchestrationStarted` |
-| Metrics (`src/runtime/observability.rs`) | 4 histograms (`duroxide_handle_carried_records`, `duroxide_handle_carried_bytes`, `duroxide_handle_carried_untaken`, `duroxide_handle_carried_oldest_age`) and 8 counters (`duroxide_handle_detached_total`, `duroxide_handle_settled_total`, `duroxide_handle_released_total`, `duroxide_handle_untaken_dropped_total`, `duroxide_handle_owner_end_cancels_total`, `duroxide_handle_unmatched_replies_total`, `duroxide_handle_carry_warnings_total`, `duroxide_handle_carry_cap_failures_total`), plus `MetricsProvider::record_handle_*` methods |
+| Metrics (`src/runtime/observability.rs`) | 4 histograms (`duroxide_handle_carried_records`, `duroxide_handle_carried_bytes`, `duroxide_handle_carried_untaken`, `duroxide_handle_carried_oldest_age`) and 8 counters (`duroxide_handle_detached_total` [non-terminal commits that send starts], `duroxide_handle_settled_total`, `duroxide_handle_released_total`, `duroxide_handle_untaken_dropped_total`, `duroxide_handle_owner_end_cancels_total`, `duroxide_handle_unmatched_replies_total`, `duroxide_handle_carry_warnings_total`, `duroxide_handle_carry_cap_failures_total`), plus `MetricsProvider::record_handle_*` methods |
 | Logs (`target: "duroxide::runtime"`) | Carry warning (`warn`) and cap failure (`error`) naming up to 5 oldest handles and ages. Owner-end summary (`info`) when untaken results or cancels exceed zero. |
 | Provider validation (`src/provider_validation/handles.rs`, `src/provider_validations.rs`) | Module `provider_validations::handles` with 5 tests (`test_new_events_and_fields_round_trip`, `test_handle_result_survives_rollover`, `test_handle_release_cancels_and_drops_late_reply`, `test_handle_owner_end_cancels_carried_children`, `test_handle_unmatched_reply_dropped_without_failing_owner`), registered in `tests/sqlite_provider_validations.rs` |
 | Mixed-fleet fixture (`tests/fixtures/mixed-fleet-handles/`) | Separate crates (`old-030`, `old-p1`, `candidate`) and `run.sh` verifying the three `H32` mixed-fleet tests on SQLite |
 | Documentation (`docs/migration-guide.md`, `docs/formal/durable-handles/SOURCE-MAP.md`) | `0.4.0` rollout order, worker version checks, and `EventKind`/`WorkItem` notes; TLA+ source-map entries for `p3b` actions |
+
+---
+
+## Before Merge
+
+- Move `tests/fixtures/mixed-fleet-handles/old-030` (GitHub tag `v0.3.0`, `6be9da82`) and `old-p1` (`b0764f7a`) to the published crates.io `0.3.0` / `0.3.x` fix release once shipped.
+- The PostgreSQL half of the mixed-fleet gate belongs to step 4 (`duroxide-pg`).
 
 ---
 

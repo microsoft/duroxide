@@ -1222,13 +1222,12 @@ impl Runtime {
         } else {
             "unknown"
         };
-        let committed_delta = history_mgr.delta().to_vec();
         orchestrator_items.extend(collision_notifications.iter().cloned());
         match self
             .ack_orchestration_with_changes(
                 lock_token,
                 execution_id_for_ack,
-                committed_delta.clone(),
+                history_mgr.delta().to_vec(),
                 worker_items,
                 orchestrator_items,
                 metadata,
@@ -1242,7 +1241,7 @@ impl Runtime {
                     orch_name_for_handles,
                     instance,
                     execution_id_for_ack,
-                    &committed_delta,
+                    history_mgr.delta(),
                     &handle_telemetry,
                 );
             }
@@ -1852,7 +1851,7 @@ impl Runtime {
         let metadata = ExecutionMetadata {
             status: Some("Failed".to_string()),
             output: Some(error.display_message()),
-            orchestration_name: Some(poison_orch_name.clone()),
+            orchestration_name: Some(item.orchestration_name.clone()),
             orchestration_version: Some(item.version.clone()),
             parent_instance_id: parent_link.as_ref().map(|(pi, _, _)| pi.clone()),
             pinned_duroxide_version,

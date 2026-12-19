@@ -3290,6 +3290,7 @@ impl OrchestrationContext {
         self.inner.lock().unwrap().handle_seed = seed;
     }
 
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla FoldFrom, LoadedSeed
     pub(crate) fn seed_carried_handles(&self, carried: &[CarriedHandle]) {
         self.inner.lock().unwrap().handle_records.seed_carried_handles(carried);
     }
@@ -4688,6 +4689,7 @@ impl OrchestrationContext {
         // Rule H33: in >= 0.4.0 executions, handle ids are reserved among instance ids.
         // Reject explicit child ids whose suffix after the last `::sub::` matches the handle id form.
         // Deterministic on replay: depends only on the execution's pinned version and caller id.
+        // TLA+: docs/formal/durable-handles/DurableHandles.tla Route
         if inner.handles_enabled
             && let Some(explicit_id) = instance
                 .as_ref()
