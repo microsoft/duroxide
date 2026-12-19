@@ -58,7 +58,11 @@ cargo nextest run --all-features --test replay_poll_rule_tests
 cargo nextest run --all-features --test replay_engine_tests --test queue_race_upgrade --test cancellation_corner_cases --test runtime_version_warnings
 
 # 3. Packaged-crate source test compilation check
-cargo package --allow-dirty --no-verify
+pkg_tmp="$(mktemp -d)"
+CARGO_TARGET_DIR="$pkg_tmp/pkg-target" cargo package --allow-dirty --no-verify
+tar -xzf "$pkg_tmp/pkg-target/package/duroxide-0.4.0.crate" -C "$pkg_tmp"
+(cd "$pkg_tmp/duroxide-0.4.0" && CARGO_TARGET_DIR="$pkg_tmp/test-target" cargo test --all-features --no-run)
+rm -rf "$pkg_tmp"
 ```
 
 ---
