@@ -2,6 +2,34 @@
 
 This guide helps you migrate between Duroxide versions and handle orchestration versioning.
 
+## Durable handles (`0.4.0`)
+
+Version `0.4.0` adds durable handles for sub-orchestrations (`DurableHandle`, `DurableHandleWait`,
+`DurableHandleClaim`, `DurableHandleError`, `NotDetachable`, `HandleOutcome`, and
+`HandleReleaseReason`). Handle calls are gated to executions whose `OrchestrationStarted`
+event carries `duroxide_version >= 0.4.0`; older executions return
+`Err(DurableHandleError::Unsupported)` and write no handle events.
+
+### Source break on `EventKind`
+
+`0.4.0` is a breaking minor release under Cargo's `0.x` rules for code that constructs
+`EventKind::SubOrchestrationScheduled` literally or matches `EventKind` exhaustively:
+
+- **`EventKind::SubOrchestrationScheduled`** gains an optional field `handle: Option<String>`.
+  Existing struct literals must add `handle: None`.
+- **`EventKind`** gains three new variants:
+  - `EventKind::HandleSettled { handle: String, outcome: HandleOutcome }`
+  - `EventKind::HandleCancelRequested { handle: String, reason: String }`
+  - `EventKind::HandleReleased { handle: String, reason: HandleReleaseReason }`
+
+### Wire and storage compatibility
+
+- Serialized JSON for `EventKind::SubOrchestrationScheduled` omits `"handle"` when `handle` is
+  `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), staying byte-identical
+  for ordinary sub-orchestrations.
+- Pre-`0.4.0` history JSON without `"handle"` decodes cleanly to `handle: None`.
+- Orchestrations that never call `detach_handle()` write no new events or fields.
+
 ## Race cancellation semantics (reserved 0.1.31)
 
 The queue, positional-signal, and continue-as-new fixes share one execution

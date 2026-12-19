@@ -543,6 +543,10 @@ pub struct DurableFuture<T> {
     ctx: OrchestrationContext,
     /// Whether the future has completed (to skip cancellation)
     completed: bool,
+    /// Whether this sub-orchestration was scheduled with an explicit instance id
+    explicit_instance_id: bool,
+    /// Whether user code applied `.map(...)` on this future (built-in typed codecs do not set this)
+    user_mapped: bool,
     /// The underlying future
     inner: std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
 }
@@ -560,7 +564,51 @@ impl<T: Send + 'static> DurableFuture<T> {
             kind,
             ctx,
             completed: false,
+            explicit_instance_id: false,
+            user_mapped: false,
             inner: Box::pin(inner),
+        }
+    }
+
+    fn with_explicit_instance_id(mut self, explicit: bool) -> Self {
+        self.explicit_instance_id = explicit;
+        self
+    }
+
+    fn map_internal<U: Send + 'static>(
+        self,
+        f: impl FnOnce(T) -> U + Send + 'static,
+        is_user_map: bool,
+    ) -> DurableFuture<U> {
+        // Transfer ownership of cancellation guard to the new DurableFuture.
+        // We must defuse `self` so its Drop doesn't fire cancellation.
+        let token = self.token;
+        let kind = self.kind.clone();
+        let ctx = self.ctx.clone();
+        let explicit_instance_id = self.explicit_instance_id;
+        let user_mapped = self.user_mapped || is_user_map;
+
+        // Defuse: take the inner future out without running Drop.
+        let inner = unsafe {
+            let inner = std::ptr::read(&self.inner);
+            // Prevent Drop from running on the original (would cancel the token)
+            std::mem::forget(self);
+            inner
+        };
+
+        let mapped = async move {
+            let value = inner.await;
+            f(value)
+        };
+
+        DurableFuture {
+            token,
+            kind,
+            ctx,
+            completed: false,
+            explicit_instance_id,
+            user_mapped,
+            inner: Box::pin(mapped),
         }
     }
 
@@ -584,26 +632,110 @@ impl<T: Send + 'static> DurableFuture<T> {
     /// # }
     /// ```
     pub fn map<U: Send + 'static>(self, f: impl FnOnce(T) -> U + Send + 'static) -> DurableFuture<U> {
-        // Transfer ownership of cancellation guard to the new DurableFuture.
-        // We must defuse `self` so its Drop doesn't fire cancellation.
-        let token = self.token;
-        let kind = self.kind.clone();
-        let ctx = self.ctx.clone();
+        self.map_internal(f, true)
+    }
 
-        // Defuse: take the inner future out without running Drop.
-        let inner = unsafe {
-            let inner = std::ptr::read(&self.inner);
-            // Prevent Drop from running on the original (would cancel the token)
-            std::mem::forget(self);
-            inner
+    /// Turns the operation that this future just scheduled into an owned operation.
+    ///
+    /// Works while the operation's start is pending (before user code returns control
+    /// to the runtime). Chain it onto the schedule call.
+    ///
+    /// Consumes the future and disables its drop-cancellation rule on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableHandleError::Unsupported`] in executions started before `0.4.0`,
+    /// or [`DurableHandleError::NotDetachable`] when the future's kind is unsupported,
+    /// uses an explicit instance id, was user-mapped, already started, or exceeds the
+    /// handle identity limits.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla DetachHandle, RefusePending
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla Detach, Promote, Refused
+    pub fn detach_handle(mut self) -> Result<DurableHandle, DurableHandleError> {
+        use crate::runtime::handles::{
+            HandleKindSpec, MAX_HANDLE_EXECUTION, MAX_HANDLE_POSITION, SubOrchestrationKind, draw_handle_seed,
         };
 
-        let mapped = async move {
-            let value = inner.await;
-            f(value)
+        let mut inner = self.ctx.inner.lock().expect("Mutex should not be poisoned");
+        let pending_pos = inner.emitted_actions.iter().position(|(t, _)| *t == self.token);
+
+        // Check order matches 02-rust-api.md section 3.1:
+        // 1. Execution support (H31)
+        // 2. Kind support (SubOrchestration only in p3a)
+        // 3. Explicit instance id
+        // 4. User-mapped future
+        // 5. Pending start still present (AlreadyStarted)
+        // 6. Execution / position limits (LimitReached)
+        let pre_error: Option<DurableHandleError> = if !inner.handles_enabled {
+            Some(DurableHandleError::Unsupported)
+        } else {
+            SubOrchestrationKind
+                .check_detach(&self.kind, self.explicit_instance_id, self.user_mapped)
+                .err()
+                .map(DurableHandleError::NotDetachable)
         };
 
-        DurableFuture::new(token, kind, ctx, mapped)
+        if let Some(err) = pre_error {
+            if let Some(idx) = pending_pos {
+                // Pending refusal removes the pending start and starts nothing (rule H1/H31).
+                inner.emitted_actions.remove(idx);
+                drop(inner);
+                self.completed = true;
+            }
+            // Late refusal leaves `self.completed` untouched so ordinary Drop cancellation applies.
+            return Err(err);
+        }
+
+        let Some(idx) = pending_pos else {
+            // Start was already drained by the runtime; ordinary Drop rule applies.
+            return Err(DurableHandleError::NotDetachable(NotDetachable::AlreadyStarted));
+        };
+
+        if inner.execution_id == 0
+            || inner.execution_id > MAX_HANDLE_EXECUTION
+            || inner.next_detach_position > MAX_HANDLE_POSITION
+        {
+            inner.emitted_actions.remove(idx);
+            drop(inner);
+            self.completed = true;
+            return Err(DurableHandleError::NotDetachable(NotDetachable::LimitReached));
+        }
+
+        // Draw or reuse the execution's id seed and allocate the next detach position (H2).
+        let seed = *inner.handle_seed.get_or_insert_with(draw_handle_seed);
+        let position = inner.next_detach_position;
+        inner.next_detach_position += 1;
+
+        let handle_id = SubOrchestrationKind.format_handle_id(&inner.instance_id, seed, inner.execution_id, position);
+
+        // Rewrite the pending start in place, preserving its schedule position (03-runtime-design.md §4.1).
+        let entry = &mut inner.emitted_actions[idx];
+        let old_cmd = std::mem::replace(&mut entry.1, EmittedCommand::Action(Action::ClearKeyValues));
+        let mut action = match old_cmd {
+            EmittedCommand::Action(a) => a,
+            other => {
+                entry.1 = other;
+                unreachable!("pending sub-orchestration must be an ordinary Action before detach");
+            }
+        };
+        if let Action::StartSubOrchestration { ref mut instance, .. } = action {
+            *instance = handle_id.clone();
+        } else {
+            unreachable!("SubOrchestration token matched non-StartSubOrchestration action");
+        }
+        entry.1 = EmittedCommand::OwnedSubOrchestration {
+            action,
+            handle: handle_id.clone(),
+        };
+
+        // Record is live as Running in the code view immediately (rule H1).
+        inner
+            .handle_records
+            .insert_running(handle_id.clone(), SubOrchestrationKind.kind());
+        drop(inner);
+
+        // Turn off the ordinary future's drop-cancellation rule.
+        self.completed = true;
+        Ok(DurableHandle { id: handle_id })
     }
 
     /// Set a routing tag on this scheduled activity.
@@ -646,10 +778,10 @@ impl<T: Send + 'static> DurableFuture<T> {
         // and emitted_actions is only drained when the replay engine polls
         // (which hasn't happened yet — we're still in the user's async block).
         let mut found = false;
-        for (token, action) in inner.emitted_actions.iter_mut() {
+        for (token, cmd) in inner.emitted_actions.iter_mut() {
             if *token == self.token {
-                match action {
-                    Action::CallActivity { tag, .. } => {
+                match cmd {
+                    EmittedCommand::Action(Action::CallActivity { tag, .. }) => {
                         *tag = Some(tag_value);
                     }
                     _ => panic!("Token matched but action is not CallActivity"),
@@ -697,6 +829,256 @@ impl<T> Drop for DurableFuture<T> {
 
 // DurableFuture is Send if T is Send (inner is already Send-boxed)
 unsafe impl<T: Send> Send for DurableFuture<T> {}
+
+// ============================================================================
+// Durable Handles (Issue #79)
+// ============================================================================
+
+/// Outcome stored in [`EventKind::HandleSettled`] when an owned operation finishes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HandleOutcome {
+    /// Owned operation completed with a raw output payload.
+    Completed { result: String },
+    /// Owned operation ended with an error (including application, cancellation, or system errors).
+    Failed { details: ErrorDetails },
+}
+
+/// Reason recorded in [`EventKind::HandleReleased`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandleReleaseReason {
+    /// Released by taking the settled outcome via `DurableHandleClaim::take` or `take_typed`.
+    Read,
+    /// Released explicitly via `OrchestrationContext::release_handle`.
+    Explicit,
+}
+
+/// Names one owned operation of the orchestration that detached it.
+///
+/// Plain serializable data with JSON form `{"id":"wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DurableHandle {
+    id: String,
+}
+
+impl DurableHandle {
+    /// The handle id. Fixed at detach and unique within this owner lifetime.
+    ///
+    /// For an owned sub-orchestration, this is also the child's instance id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Temporary wait future returned by [`OrchestrationContext::wait_on`].
+///
+/// Creating, polling, or dropping this future writes nothing to history and cancels nothing.
+pub struct DurableHandleWait {
+    ctx: OrchestrationContext,
+    handle: DurableHandle,
+}
+
+impl std::fmt::Debug for DurableHandleWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableHandleWait")
+            .field("handle", &self.handle)
+            .finish()
+    }
+}
+
+impl Future for DurableHandleWait {
+    type Output = Result<DurableHandleClaim, DurableHandleError>;
+
+    // TLA+: docs/formal/durable-handles/HandleReplay.tla WaitRes, WaitStep, Claim
+    fn poll(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        use crate::runtime::handles::HandleRecordState;
+
+        let inner = self.ctx.inner.lock().expect("Mutex should not be poisoned");
+        if !inner.handles_enabled {
+            return Poll::Ready(Err(DurableHandleError::Unsupported));
+        }
+        match inner.handle_records.get(&self.handle.id) {
+            Some(rec) => match &rec.state {
+                HandleRecordState::Running | HandleRecordState::CancelRequested => Poll::Pending,
+                HandleRecordState::Settled(_) => Poll::Ready(Ok(DurableHandleClaim {
+                    ctx: self.ctx.clone(),
+                    handle: self.handle.clone(),
+                })),
+                HandleRecordState::Released => Poll::Ready(Err(DurableHandleError::Unknown)),
+            },
+            None => Poll::Ready(Err(DurableHandleError::Unknown)),
+        }
+    }
+}
+
+/// Proof that an owned operation has settled.
+///
+/// Dropping a claim without calling [`take`](Self::take) or [`take_typed`](Self::take_typed)
+/// loses nothing: the record stays settled so a later wait can yield a fresh claim (rule H13).
+pub struct DurableHandleClaim {
+    ctx: OrchestrationContext,
+    handle: DurableHandle,
+}
+
+impl std::fmt::Debug for DurableHandleClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableHandleClaim")
+            .field("handle", &self.handle)
+            .finish()
+    }
+}
+
+impl DurableHandleClaim {
+    /// Returns the handle that this claim refers to.
+    pub fn handle(&self) -> &DurableHandle {
+        &self.handle
+    }
+
+    /// Returns the operation's raw result (or failure) and releases the handle (rules H9-H11).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableHandleError::Unsupported`] in pre-`0.4.0` executions,
+    /// [`DurableHandleError::Unknown`] if the handle was already taken or released,
+    /// or [`DurableHandleError::Failed`] if the owned operation failed.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla OpOk, ApplyOp
+    pub fn take(&self) -> Result<String, DurableHandleError> {
+        use crate::runtime::handles::HandleRecordState;
+
+        let mut inner = self.ctx.inner.lock().expect("Mutex should not be poisoned");
+        if !inner.handles_enabled {
+            return Err(DurableHandleError::Unsupported);
+        }
+        let outcome = match inner.handle_records.get(&self.handle.id).map(|r| &r.state) {
+            Some(HandleRecordState::Settled(outcome)) => outcome.clone(),
+            _ => return Err(DurableHandleError::Unknown),
+        };
+        inner.handle_records.mark_released(&self.handle.id);
+        inner.emit_command(EmittedCommand::ReleaseHandle {
+            handle: self.handle.id.clone(),
+            reason: HandleReleaseReason::Read,
+            send_cancel: false,
+        });
+        match outcome {
+            HandleOutcome::Completed { result } => Ok(result),
+            HandleOutcome::Failed { details } => Err(DurableHandleError::Failed(details)),
+        }
+    }
+
+    /// Decodes the operation's result using the built-in JSON codec, then releases the handle (rule H12).
+    ///
+    /// A decode failure leaves the handle settled and writes no history event so a subsequent
+    /// [`take`](Self::take) can still read the raw payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableHandleError::Unsupported`] in pre-`0.4.0` executions,
+    /// [`DurableHandleError::Unknown`] if the handle was already taken or released,
+    /// [`DurableHandleError::Failed`] if the owned operation failed, or
+    /// [`DurableHandleError::Decode`] if JSON decoding into `T` failed.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla OpOk, ApplyOp
+    pub fn take_typed<T: serde::de::DeserializeOwned>(&self) -> Result<T, DurableHandleError> {
+        use crate::runtime::handles::HandleRecordState;
+
+        let mut inner = self.ctx.inner.lock().expect("Mutex should not be poisoned");
+        if !inner.handles_enabled {
+            return Err(DurableHandleError::Unsupported);
+        }
+        let outcome = match inner.handle_records.get(&self.handle.id).map(|r| &r.state) {
+            Some(HandleRecordState::Settled(outcome)) => outcome.clone(),
+            _ => return Err(DurableHandleError::Unknown),
+        };
+        match outcome {
+            HandleOutcome::Failed { details } => {
+                inner.handle_records.mark_released(&self.handle.id);
+                inner.emit_command(EmittedCommand::ReleaseHandle {
+                    handle: self.handle.id.clone(),
+                    reason: HandleReleaseReason::Read,
+                    send_cancel: false,
+                });
+                Err(DurableHandleError::Failed(details))
+            }
+            HandleOutcome::Completed { result } => match crate::_typed_codec::Json::decode::<T>(&result) {
+                Ok(val) => {
+                    inner.handle_records.mark_released(&self.handle.id);
+                    inner.emit_command(EmittedCommand::ReleaseHandle {
+                        handle: self.handle.id.clone(),
+                        reason: HandleReleaseReason::Read,
+                        send_cancel: false,
+                    });
+                    Ok(val)
+                }
+                Err(msg) => Err(DurableHandleError::Decode(msg)),
+            },
+        }
+    }
+}
+
+/// Errors returned by durable handle operations.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DurableHandleError {
+    /// The execution started on a runtime version without handle support (rule H31).
+    Unsupported,
+    /// This future cannot be detached into a durable handle.
+    NotDetachable(NotDetachable),
+    /// This owner has no live record for the handle (rule H8).
+    Unknown,
+    /// The owned operation ended with a failure; `take` released the handle (rule H11).
+    Failed(ErrorDetails),
+    /// `take_typed` could not decode the result; the handle stays settled (rule H12).
+    Decode(String),
+}
+
+/// Reason a [`DurableFuture`] could not be detached into a [`DurableHandle`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotDetachable {
+    /// This schedule kind does not support durable handles.
+    KindNotSupported,
+    /// A user `.map(...)` transform was attached to the future.
+    Mapped,
+    /// The sub-orchestration was scheduled with an explicit instance id.
+    ExplicitInstanceId,
+    /// The operation's start is no longer pending (control returned to the runtime).
+    AlreadyStarted,
+    /// Execution number or detach count exceeded the handle identity range.
+    LimitReached,
+}
+
+impl std::fmt::Display for NotDetachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotDetachable::KindNotSupported => write!(f, "schedule kind is not detachable"),
+            NotDetachable::Mapped => write!(f, "user-mapped future is not detachable"),
+            NotDetachable::ExplicitInstanceId => {
+                write!(f, "sub-orchestration with explicit instance id is not detachable")
+            }
+            NotDetachable::AlreadyStarted => write!(f, "operation start is no longer pending"),
+            NotDetachable::LimitReached => write!(f, "handle identity limit reached"),
+        }
+    }
+}
+
+impl std::fmt::Display for DurableHandleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DurableHandleError::Unsupported => write!(f, "durable handles are unsupported in this execution"),
+            DurableHandleError::NotDetachable(reason) => write!(f, "not detachable: {reason}"),
+            DurableHandleError::Unknown => write!(f, "unknown handle"),
+            DurableHandleError::Failed(details) => write!(f, "{}", details.display_message()),
+            DurableHandleError::Decode(msg) => write!(f, "failed to decode handle result: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DurableHandleError {}
+
+impl From<DurableHandleError> for String {
+    fn from(err: DurableHandleError) -> Self {
+        err.to_string()
+    }
+}
 
 /// Result type for `select2` - represents which of two futures completed first.
 ///
@@ -1230,6 +1612,11 @@ pub enum EventKind {
         name: String,
         instance: String,
         input: String,
+        /// Optional durable handle id when detached as an owned operation.
+        /// Omitted on the wire for ordinary sub-orchestrations (rule H34).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        handle: Option<String>,
     },
 
     /// Sub-orchestration completed and returned a result to the parent.
@@ -1244,6 +1631,21 @@ pub enum EventKind {
     /// Correlates to the SubOrchestrationScheduled event via Event.source_event_id.
     #[serde(rename = "SubOrchestrationCancelRequested")]
     SubOrchestrationCancelRequested { reason: String },
+
+    /// Owned operation settled with a final result or failure (rule H25/H27).
+    #[serde(rename = "HandleSettled")]
+    HandleSettled { handle: String, outcome: HandleOutcome },
+
+    /// Explicit cancellation was requested for an owned operation via `ctx.cancel_handle` (rule H14).
+    #[serde(rename = "HandleCancelRequested")]
+    HandleCancelRequested { handle: String, reason: String },
+
+    /// Owned operation handle was released via `claim.take()` (`read`) or `ctx.release_handle()` (`explicit`).
+    #[serde(rename = "HandleReleased")]
+    HandleReleased {
+        handle: String,
+        reason: HandleReleaseReason,
+    },
 
     /// Orchestration continued as new with fresh input (terminal for this execution).
     #[serde(rename = "OrchestrationContinuedAsNew")]
@@ -1643,6 +2045,27 @@ pub(crate) enum RaceCancellationPolicy {
     V0131,
 }
 
+/// Internal command emitted by orchestration code before replay matching / conversion.
+///
+/// Wraps `Action` without changing the public `Action` enum surface.
+#[derive(Debug, Clone)]
+pub(crate) enum EmittedCommand {
+    Action(Action),
+    OwnedSubOrchestration {
+        action: Action,
+        handle: String,
+    },
+    CancelHandle {
+        handle: String,
+        reason: String,
+    },
+    ReleaseHandle {
+        handle: String,
+        reason: HandleReleaseReason,
+        send_cancel: bool,
+    },
+}
+
 #[derive(Debug)]
 struct CtxInner {
     /// Whether we're currently replaying history (true) or processing new events (false).
@@ -1653,9 +2076,9 @@ struct CtxInner {
     // === Replay Engine State ===
     /// Token counter (each schedule_*() call gets a unique token)
     next_token: u64,
-    /// Emitted actions (token -> Action kind info)
+    /// Emitted commands (token -> EmittedCommand)
     /// Token is used to correlate with schedule events during replay
-    emitted_actions: Vec<(u64, Action)>,
+    emitted_actions: Vec<(u64, EmittedCommand)>,
     /// Results map: token -> completion result (populated by replay engine)
     completion_results: std::collections::HashMap<u64, CompletionResult>,
     /// Token -> schedule_id binding (set when replay engine matches action to history)
@@ -1728,6 +2151,16 @@ struct CtxInner {
     /// Keys written during the current turn are marked with `u64::MAX` (never prunable
     /// until the next turn, when their real timestamp will appear in the snapshot).
     kv_metadata: std::collections::HashMap<String, u64>,
+
+    // === Durable Handle State (Code View) ===
+    /// Whether durable handle calls are enabled for this execution (0.4.0+, rule H31).
+    handles_enabled: bool,
+    /// Id seed for this execution (preloaded from history or drawn at first successful detach).
+    handle_seed: Option<u64>,
+    /// Next 1-based detach position within this execution.
+    next_detach_position: u64,
+    /// Code view of owned handle records (updated at detach/call and on applied HandleSettled).
+    handle_records: crate::runtime::handles::HandleTable,
 }
 
 impl CtxInner {
@@ -1782,6 +2215,11 @@ impl CtxInner {
 
             kv_state: std::collections::HashMap::new(),
             kv_metadata: std::collections::HashMap::new(),
+
+            handles_enabled: false,
+            handle_seed: None,
+            next_detach_position: 1,
+            handle_records: crate::runtime::handles::HandleTable::new(),
         }
     }
 
@@ -1796,15 +2234,31 @@ impl CtxInner {
 
     /// Emit an action and return a token for correlation.
     fn emit_action(&mut self, action: Action) -> u64 {
+        self.emit_command(EmittedCommand::Action(action))
+    }
+
+    /// Emit a command and return a token for correlation.
+    fn emit_command(&mut self, cmd: EmittedCommand) -> u64 {
         self.next_token += 1;
         let token = self.next_token;
-        self.emitted_actions.push((token, action));
+        self.emitted_actions.push((token, cmd));
         token
     }
 
-    /// Drain all emitted actions (called by replay engine after polling).
+    /// Drain all emitted commands (called by replay engine after polling).
+    fn drain_emitted_commands(&mut self) -> Vec<(u64, EmittedCommand)> {
+        std::mem::take(&mut self.emitted_actions)
+    }
+
+    /// Drain all emitted actions (legacy helper returning only `Action` items).
     fn drain_emitted_actions(&mut self) -> Vec<(u64, Action)> {
         std::mem::take(&mut self.emitted_actions)
+            .into_iter()
+            .filter_map(|(tok, cmd)| match cmd {
+                EmittedCommand::Action(a) | EmittedCommand::OwnedSubOrchestration { action: a, .. } => Some((tok, a)),
+                EmittedCommand::CancelHandle { .. } | EmittedCommand::ReleaseHandle { .. } => None,
+            })
+            .collect()
     }
 
     /// Bind a token to a schedule_id when matching an action to history.
@@ -2774,6 +3228,95 @@ impl OrchestrationContext {
         self.trace("DEBUG", message);
     }
 
+    /// Drain emitted commands (internal replay engine entry point).
+    pub(crate) fn drain_emitted_commands(&self) -> Vec<(u64, EmittedCommand)> {
+        self.inner.lock().unwrap().drain_emitted_commands()
+    }
+
+    pub(crate) fn set_handles_enabled(&self, enabled: bool) {
+        self.inner.lock().unwrap().handles_enabled = enabled;
+    }
+
+    pub(crate) fn set_handle_seed(&self, seed: Option<u64>) {
+        self.inner.lock().unwrap().handle_seed = seed;
+    }
+
+    pub(crate) fn apply_handle_settled(&self, handle: &str, outcome: HandleOutcome) {
+        self.inner.lock().unwrap().handle_records.mark_settled(handle, outcome);
+    }
+
+    /// Create a temporary wait future for an owned operation (rules H5-H8).
+    ///
+    /// Dropping the returned [`DurableHandleWait`] writes no history and cancels nothing.
+    pub fn wait_on(&self, handle: &DurableHandle) -> DurableHandleWait {
+        DurableHandleWait {
+            ctx: self.clone(),
+            handle: handle.clone(),
+        }
+    }
+
+    /// Request cancellation of an owned operation while keeping its record (rule H14).
+    ///
+    /// A repeated call on an already-cancelled or already-settled record is a no-op
+    /// returning `Ok(())` without writing a history event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableHandleError::Unsupported`] in pre-`0.4.0` executions or
+    /// [`DurableHandleError::Unknown`] if this owner has no live record for `handle`.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla OpOk, ApplyOp
+    pub fn cancel_handle(&self, handle: &DurableHandle, reason: impl Into<String>) -> Result<(), DurableHandleError> {
+        use crate::runtime::handles::HandleRecordState;
+
+        let mut inner = self.inner.lock().expect("Mutex should not be poisoned");
+        if !inner.handles_enabled {
+            return Err(DurableHandleError::Unsupported);
+        }
+        match inner.handle_records.get(&handle.id).map(|r| &r.state) {
+            Some(HandleRecordState::Running) => {
+                inner.handle_records.mark_cancel_requested(&handle.id);
+                inner.emit_command(EmittedCommand::CancelHandle {
+                    handle: handle.id.clone(),
+                    reason: reason.into(),
+                });
+                Ok(())
+            }
+            Some(HandleRecordState::CancelRequested | HandleRecordState::Settled(_)) => Ok(()),
+            Some(HandleRecordState::Released) | None => Err(DurableHandleError::Unknown),
+        }
+    }
+
+    /// Give up an owned operation and drop its record (rule H15).
+    ///
+    /// If the operation is still running, cancellation is requested (only when its start
+    /// was sent, rule H16). Pending waits on this handle fail with [`DurableHandleError::Unknown`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableHandleError::Unsupported`] in pre-`0.4.0` executions or
+    /// [`DurableHandleError::Unknown`] if this owner has no live record for `handle`.
+    // TLA+: docs/formal/durable-handles/DurableHandles.tla OpOk, ApplyOp
+    pub fn release_handle(&self, handle: &DurableHandle) -> Result<(), DurableHandleError> {
+        use crate::runtime::handles::HandleRecordState;
+
+        let mut inner = self.inner.lock().expect("Mutex should not be poisoned");
+        if !inner.handles_enabled {
+            return Err(DurableHandleError::Unsupported);
+        }
+        let send_cancel = match inner.handle_records.get(&handle.id).map(|r| &r.state) {
+            Some(HandleRecordState::Running) => true,
+            Some(HandleRecordState::CancelRequested | HandleRecordState::Settled(_)) => false,
+            Some(HandleRecordState::Released) | None => return Err(DurableHandleError::Unknown),
+        };
+        inner.handle_records.mark_released(&handle.id);
+        inner.emit_command(EmittedCommand::ReleaseHandle {
+            handle: handle.id.clone(),
+            reason: HandleReleaseReason::Explicit,
+            send_cancel,
+        });
+        Ok(())
+    }
+
     /// Drain emitted actions.
     /// Returns a list of (token, Action) pairs.
     #[doc(hidden)]
@@ -2785,7 +3328,18 @@ impl OrchestrationContext {
     /// Returns a list of (token, Action) pairs.
     #[doc(hidden)]
     pub fn get_emitted_actions(&self) -> Vec<(u64, Action)> {
-        self.inner.lock().unwrap().emitted_actions.clone()
+        self.inner
+            .lock()
+            .unwrap()
+            .emitted_actions
+            .iter()
+            .filter_map(|(tok, cmd)| match cmd {
+                EmittedCommand::Action(a) | EmittedCommand::OwnedSubOrchestration { action: a, .. } => {
+                    Some((*tok, a.clone()))
+                }
+                EmittedCommand::CancelHandle { .. } | EmittedCommand::ReleaseHandle { .. } => None,
+            })
+            .collect()
     }
 
     /// Bind a token to a schedule_id.
@@ -4074,12 +4628,14 @@ impl OrchestrationContext {
                 ScheduleKind::SubOrchestration { token },
                 self.clone(),
                 std::future::ready(Err(message)),
-            );
+            )
+            .with_explicit_instance_id(true);
         }
 
         // For explicit instance IDs, use them as-is (no parent prefix will be added).
         // For auto-generated, use placeholder that will be replaced with SUB_ORCH_AUTO_PREFIX + event_id
         // and parent prefix will be added.
+        let is_explicit = instance.is_some();
         let action_instance = match &instance {
             Some(explicit_id) => explicit_id.clone(),
             None => format!("{}{}", SUB_ORCH_PENDING_PREFIX, inner.next_token + 1),
@@ -4115,6 +4671,7 @@ impl OrchestrationContext {
             self.clone(),
             inner_future,
         )
+        .with_explicit_instance_id(is_explicit)
     }
 
     /// Typed version of schedule_sub_orchestration.
@@ -4129,7 +4686,7 @@ impl OrchestrationContext {
     ) -> DurableFuture<Result<Out, String>> {
         let payload = crate::_typed_codec::Json::encode(input).expect("encode");
         self.schedule_sub_orchestration(name, payload)
-            .map(|r| r.and_then(|s| crate::_typed_codec::Json::decode::<Out>(&s)))
+            .map_internal(|r| r.and_then(|s| crate::_typed_codec::Json::decode::<Out>(&s)), false)
     }
 
     /// Typed version of schedule_sub_orchestration_with_id.
@@ -4148,7 +4705,7 @@ impl OrchestrationContext {
     ) -> DurableFuture<Result<Out, String>> {
         let payload = crate::_typed_codec::Json::encode(input).expect("encode");
         self.schedule_sub_orchestration_with_id(name, instance, payload)
-            .map(|r| r.and_then(|s| crate::_typed_codec::Json::decode::<Out>(&s)))
+            .map_internal(|r| r.and_then(|s| crate::_typed_codec::Json::decode::<Out>(&s)), false)
     }
 
     /// Await all futures concurrently, polling every pending future on each replay poll.

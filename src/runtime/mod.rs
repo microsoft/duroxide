@@ -407,6 +407,7 @@ impl RuntimeOptions {
 }
 
 mod dispatchers;
+pub(crate) mod handles;
 pub(crate) mod invocation_scope;
 pub mod limits;
 pub mod observability;

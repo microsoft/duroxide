@@ -362,6 +362,7 @@ async fn check_propagated_poison(source: PoisonSource, outcome: AckOutcome) {
                 name: "Task".to_string(),
                 instance: "poison-child".to_string(),
                 input: "{}".to_string(),
+                handle: None,
             },
             PoisonMessageType::Orchestration {
                 instance: "poison-child".to_string(),
