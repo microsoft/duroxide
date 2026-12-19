@@ -113,7 +113,7 @@ git diff 9846df80357ecb0e7838b7d271966dc57da165f7...HEAD -- tests/ src/provider_
 
 - **Owned-activity rollout rule (`03-runtime-design.md` §10.1):** Execution version pins do not restrict which worker fetches `WorkItem::ActivityExecute`. Before calling `detach_handle()` on any activity, verify provider conditional-cancellation support first. Upgrade or drain every eligible activity and orchestration worker, including packaged Node.js and Python native binaries. Drain owned work, carried records, and marked replies before rolling back.
 - Merge the stacked core PRs in order (`p3a` PR #94 -> `p3b` PR #95 -> `p3c`) before tagging `0.4.0`.
-- Step 4 (`duroxide-pg` / `duroxide-pg-opt`) implements the PostgreSQL conditional-cancellation stored-procedure migration and registers `duroxide::provider_validations::handles` tests on PostgreSQL 16 and HorizonDB.
+- Step 4 (`duroxide-pg`) implements the PostgreSQL conditional-cancellation stored-procedure migration and registers `duroxide::provider_validations::handles` tests on PostgreSQL 16 and HorizonDB.
 
 ---
 
@@ -131,6 +131,6 @@ git diff 9846df80357ecb0e7838b7d271966dc57da165f7...HEAD -- tests/ src/provider_
 
 ## 9. Follow-Ups
 
-- Step 4 (`duroxide-pg` and `duroxide-pg-opt`): implement `supports_owned_activities() == true` and `ack_orchestration_item_with_owned_cancels` with a stored-procedure migration, and register all `duroxide::provider_validations::handles` tests on PostgreSQL 16 and HorizonDB.
+- Step 4 (`duroxide-pg`): implement `supports_owned_activities() == true` and `ack_orchestration_item_with_owned_cancels` with a stored-procedure migration, and register all `duroxide::provider_validations::handles` tests on PostgreSQL 16 and HorizonDB.
 - Step 5 (`duroxide-node` and `duroxide-python`): expose `detachHandle`/`detach_handle` on activities and `waitOnAny`/`wait_on_any` in both bindings.
 - Optional observability enhancement (Round 3 minor note): add a dedicated metric counter or rate-limited warning for indefinitely refused lost-capability executions.

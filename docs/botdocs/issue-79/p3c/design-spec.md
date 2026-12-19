@@ -101,7 +101,7 @@ Only the transaction that deletes the row enqueues a marked reply; the loser enq
 
 | Out of scope | Planned part | Example |
 |---|---|---|
-| PostgreSQL provider procedures and PG validations | Step 4 (`duroxide-pg`, `duroxide-pg-opt`) | `duroxide-pg` builds unchanged and defaults `supports_owned_activities()` to `false` until Step 4 ships its migration. |
+| PostgreSQL provider procedures and PG validations | Step 4 (`duroxide-pg`) | `duroxide-pg` builds unchanged and defaults `supports_owned_activities()` to `false` until Step 4 ships its migration. |
 | Node.js and Python binding APIs | Step 5 (`duroxide-node`, `duroxide-python`) | Exposing `detachHandle` on activities and `waitOnAny` in JS and Python generators. |
 | Exactly-once external side effects | Application idempotency (`H41`) | A worker that loses its lease after an external call may run twice; callers use idempotency keys. |
 | Mixed-fleet older activity workers | Operator rollout (`03-runtime-design.md` §10.1) | An execution version filter does not restrict activity workers; operators must upgrade all eligible workers before the first activity detach. |
