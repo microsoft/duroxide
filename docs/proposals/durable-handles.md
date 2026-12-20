@@ -2,6 +2,8 @@
 
 **Proposal for review** · [Duroxide issue 79](https://github.com/microsoft/duroxide/issues/79) · Baseline: Duroxide 0.3.0
 
+**Implementation:** five stacked pull requests, listed in section 9. This revision adds section 2.5, the provider support record in sections 4.3 and 6, and section 7.1.
+
 ## 1. What cannot be expressed today?
 
 An export takes eight minutes. After five minutes, a supervisor should report that the export is slow, start a fresh history and keep waiting. At eight minutes it should return the original export's result, without submitting another export.
@@ -169,6 +171,26 @@ If the first wait consumed its result, the caller would lose that result inside 
 
 Multiple waits can observe readiness. Only one take succeeds. A claim is neither a reservation nor a lock.
 
+### 2.5 Futures and tasks
+
+Readers who know Rust async can map the proposal to familiar terms. A `DurableFuture` acts like a future that stops its work when dropped. A handle acts like a `JoinHandle` whose task belongs to the orchestration instance, not to one execution.
+
+| Rust async | Durable handles | Difference |
+|---|---|---|
+| Drop an unfinished future | Drop an ordinary `DurableFuture` | Unchanged by this proposal. The runtime requests cancellation of the scheduled work. |
+| `tokio::spawn(future)` | `future.detach_handle()` | Only a pending schedule converts. The start commits with the turn, so a crash before commit starts nothing. |
+| `JoinHandle` | `DurableHandle` | The handle is a serializable name. The application passes it across continue-as-new, and the runtime carries its record. |
+| Poll `&mut JoinHandle` in `select!` | `ctx.wait_on(&h)` | A lost race drops only the wait. The work and any result stay. |
+| Await the `JoinHandle` for its output | `claim.take()` | The output moves out once. A second take returns `Unknown`. |
+| `JoinHandle::abort()` | `ctx.cancel_handle(&h, reason)` | The request is durable. The record keeps the final outcome, which can still be success. |
+| Drop a `JoinHandle` and let the task run | No equivalent | Forgetting a handle does not release it. The owner's end cancels the work. |
+| Abort the task and ignore its output | `ctx.release_handle(&h)` | The runtime cancels running work and discards a later reply. |
+| Shut down the runtime | The owner completes, fails or is cancelled | Outstanding owned work is cancelled. Untaken results are discarded. |
+
+Owned work therefore stays bounded. Its lifetime ends with its owning instance, and section 6 limits what each rollover carries.
+
+The proposal keeps the name handle. The Node.js and Python packages already use task for the descriptor that a schedule call returns.
+
 ## 3. Proposed API contract
 
 The public handle contains only an opaque `id`. Only the owning instance can resolve it. Copying the JSON into another orchestration does not transfer ownership.
@@ -274,6 +296,19 @@ Release takes precedence over settlement. Settlement takes precedence over a can
 
 Cleanup uses durable records, including those inherited from earlier executions. It must run on successful completion, failure and cancellation, including a size-limit failure or a poisoned turn with readable history. Never send a cancellation for work whose start did not commit.
 
+**Provider support is part of the execution.** Owned activities need a provider change, described in section 5.2. Each execution records that support when it starts:
+
+| Provider at execution start | `OrchestrationStarted` | Activity detach in this execution |
+|---|---|---|
+| Supports owned activities | No new field. The history keeps its current shape. | Allowed |
+| Lacks owned-activity support | `owned_activities_unsupported: true` | Returns `Unsupported`, also after a provider upgrade |
+
+An activity detach reads the recorded value, never the live provider. Replay therefore gives the same answer after an upgrade.
+
+For example, an execution starts on an older PostgreSQL provider. Its detach returns `Unsupported`, so it schedules an ordinary activity. The provider is upgraded midway. On replay, detach still returns `Unsupported` and the recorded ordinary schedule matches.
+
+Suppose an execution recorded support and the provider later loses it. The runtime then refuses each turn that would start owned activity work or apply an owned activity reply. It does not substitute ordinary cancellation.
+
 ## 5. Identity, delivery and replay
 
 The runtime must distinguish two operations even if they use the same event number in different executions. It must also reject an old reply after deletion and reuse of the instance id.
@@ -355,7 +390,7 @@ If a child cancellation arrives before the child's start becomes visible, retry 
 1. Make missing-instance messages nonblocking. Retry early child cancellations with bounded backoff. Warn and count exhausted attempts.
 2. Make size-limit and fallback failure commits send the parent reply and required cleanup.
 3. Version the replay poll rule. Preserve the old rule for existing executions.
-4. Deploy the handle-aware runtime and provider changes. Check the provider capability before allowing owned activities.
+4. Deploy the handle-aware runtime and provider changes. Each execution records provider support at its start. Only executions that recorded support allow owned activities.
 5. Upgrade all eligible activity and orchestration workers, including native binaries in the Node.js and Python packages.
 6. Enable application calls only after those prerequisites hold. Drain owned work, records and marked replies before downgrading.
 
@@ -376,6 +411,23 @@ This proposal covers the handle design and the handle-specific part of list sele
 | When to poll during replay | Match complete command groups for new executions. | Two replay policies during upgrades. |
 | How to identify child replies | Encode two echoed fields. | Avoid requiring a new sender field at the cost of reserved numeric ranges. |
 | How to store outcomes | Use a dedicated `HandleSettled` event. | One new event kind avoids interpreting old event numbers in a new history. |
+| How to pin provider support | Record it at execution start, and only when support is absent. | Capable providers keep their history shape. An execution that starts on an older provider never gains owned activities. |
+
+### 7.1 Rejected alternative: a result channel
+
+An application can build a channel today. The supervisor starts each job as a separate orchestration with `schedule_orchestration`. Each job ends with an activity that calls `Client::enqueue_event` on the supervisor's queue. The supervisor reads results with `dequeue_event`, and named queues survive continue-as-new.
+
+| Concern | Result channel | Durable handles |
+|---|---|---|
+| Runtime change | None. It works on Duroxide 0.3.0. | New events, a provider change and a replay rule. |
+| Code per job | A wrapper orchestration and a posting activity. | One `detach_handle` call. |
+| Correlation | The application tags messages and matches them to jobs. | The runtime routes each reply to its record. |
+| Failure and cancellation | The application encodes them in its messages. | `take` returns the result or `Failed` with details. |
+| A job that ends before it posts | The supervisor waits until its own status check notices. | The job's failure or cancellation settles the record. |
+| The supervisor ends | Jobs keep running. Their messages can reach a missing or recreated supervisor. | The owner's end cancels outstanding work. Old replies cannot settle new records. |
+| Cancel one job | The application finds and cancels the job's instance. | `cancel_handle` |
+
+The channel remains the workaround for current releases. The controller in issue 79 uses a version of it. The proposal moves correlation, failure reporting, cancellation and cleanup into the runtime.
 
 ## 8. Test plan
 
@@ -412,6 +464,20 @@ Progress assumes fair processing. A wanted reply that has been produced must bec
 | SDK parity | Run the same supervisor, mixed race, failure and rollover in Rust, Node.js and Python. | Match the selected index, delivered value, error category and release behaviour. |
 
 Run the shared provider cases against SQLite and PostgreSQL. Add frozen-history fixtures for each replay policy. Compare ordinary workloads before and after the change, including encoded history size and database operations per turn.
+
+## 9. Implementation
+
+The core runtime work is five stacked pull requests. Each one passed formatting, lint, the full test suite, stress tests and the TLC models it adds. Each one also passed an independent review.
+
+| Order | Pull request | Scope |
+|---:|---|---|
+| 1 | [PR 92](https://github.com/microsoft/duroxide/pull/92), merged | Deployment steps 1 and 2: nonblocking missing-instance messages, retried early child cancels, and replies from size-limit and fallback failures. |
+| 2 | [PR 93](https://github.com/microsoft/duroxide/pull/93) | Step 3: the versioned replay poll rule. The crate version becomes 0.4.0. |
+| 3 | [PR 94](https://github.com/microsoft/duroxide/pull/94) | Child handles inside one execution. |
+| 4 | [PR 95](https://github.com/microsoft/duroxide/pull/95) | Carry across continue-as-new, the owner's end, mixed fleets, metrics and provider validations. |
+| 5 | [PR 96](https://github.com/microsoft/duroxide/pull/96) | Owned activities, the provider support record and `wait_on_any`. |
+
+The deployment order tags a fix release after PR 92. PR 93 and later merge after that release. The PostgreSQL provider and the Node.js and Python packages follow a published core release.
 
 ## Source references
 
