@@ -123,7 +123,7 @@ StepNames ==
 \* steps: do not silently add malformed programs to the old enumeration.
 ScheduleOps == {"schC", "schA", "inputC", "tagA", "explicitC", "mappedA", "unsupportedA"}
 DetachSteps == ScheduleOps \cup {"detachC", "detachA", "dropN", "dropM", "selNA", "selMA",
-                                "tN", "wM", "tM", "rM", "noop"}
+                                "tN", "wM", "tM", "rM", "noop", "retEarly"}
 Script(a, b) == [head |-> "none", pre |-> "none", b |-> <<a, b>>]
 Solo(a) == Script(a, <<>>)
 DetachPrograms ==
@@ -152,7 +152,9 @@ DetachPrograms ==
      ChangeTag |-> Solo(<<"schA", "detachA">>),
      SwapIds |-> Solo(<<"schC", "schA", "detachA", "detachC">>),
      MoveDetach |-> Solo(<<"schA", "st", "detachA">>),
-     WaitOnly |-> Solo(<<"schC", "detachC", "noop">>)]
+     WaitOnly |-> Solo(<<"schC", "detachC", "noop">>),
+     EarlyReturn |-> Solo(<<"schC", "detachC">>),
+     EarlyReturnOrdinary |-> Solo(<<"schC", "noop">>)]
 
 \* Use real steps on the second turn, not a modified history. Each of
 \* these programs stays blocked on the same tail timer. noop is local
@@ -162,9 +164,11 @@ Edits == [AddChild |-> <<"schC", "detachC">>, AddActivity |-> <<"schA", "detachA
           ChangeInput |-> <<"inputC", "detachC">>, ChangeTag |-> <<"tagA", "detachA">>,
           SwapIds |-> <<"schC", "schA", "detachC", "detachA">>,
           MoveDetach |-> <<"schA", "detachA", "st">>,
-          WaitOnly |-> <<"schC", "detachC", "dropN">>]
+          WaitOnly |-> <<"schC", "detachC", "dropN">>,
+          EarlyReturn |-> <<"retEarly", "noop">>,
+          EarlyReturnOrdinary |-> <<"retEarly", "noop">>]
 Extended == Pin \in DOMAIN DetachPrograms
-Different == (DOMAIN Edits) \ {"MoveDetach", "WaitOnly"}
+Different == (DOMAIN Edits) \ {"MoveDetach", "WaitOnly", "EarlyReturn", "EarlyReturnOrdinary"}
 Fault(nm) == Extended /\ Witness = nm
 
 ASSUME /\ PollRule \in {"Legacy", "GroupBoundary", "GroupBoundaryOpt"}
@@ -255,6 +259,8 @@ NewCommand(nm) == CASE nm = "inputC" -> "input" [] nm = "tagA" -> "tag"
 \* events that an emitted action must match on replay (schedules and commands)
 PlainSched  == {"sH", "sX", "sT", "dA", "dB", "sp"} \cup OpEvents
 SchedEvents == PlainSched \cup {"cs", "rH", "rG", "rN", "kH", "kG", "kN", "cH"}
+               \cup (IF Extended THEN {"rM", "kM"} ELSE {})
+HandleCmds  == {e \in OpEvents : Marked(e)} \cup {"rH", "rG", "rN", "kH", "kG", "kN", "cH"}
                \cup (IF Extended THEN {"rM", "kM"} ELSE {})
 CrumbEvents == {"X:A", "X:B"}       \* written by the engine at the end of a turn; never matched, never a wake
 IsRel(e)    == e \in {"rH", "rG", "rN", "kH", "kG", "kN", "rM", "kM"}
@@ -590,11 +596,12 @@ Step(v, b, nm, bd) ==
                         ELSE [d |-> TRUE, u |-> Obs(Emit(v, "sX"), b, "clear:sched")]
       [] nm = "icwH" -> IF v.sub[b] = 0 /\ v.flag THEN [d |-> TRUE, u |-> Obs(v, b, "skip")]
                         ELSE WaitStep(v, b, "h")
+      [] nm = "retEarly" -> [d |-> TRUE, u |-> [Obs(v, b, "retEarly") EXCEPT !.ready = TRUE]]
       [] OTHER -> SelStep(v, b, nm, bd)
 
 RECURSIVE RunBranch(_, _, _)
 RunBranch(v, b, bd) ==
-    IF v.p[b] > Len(prog.b[b]) THEN v
+    IF v.ready \/ v.p[b] > Len(prog.b[b]) THEN v
     ELSE LET code == IF b = 1 /\ tn > 0 /\ Pin \in DOMAIN Edits THEN Edits[Pin] ELSE prog.b[b]
              r == Step(v, b, code[v.p[b]], bd)
          IN  IF r.d THEN RunBranch([r.u EXCEPT !.p[b] = @ + 1, !.sub[b] = 0], b, bd) ELSE r.u
@@ -615,9 +622,9 @@ PollBody(v, bd) ==
     LET vh == [v EXCEPT !.hd = 2]
         v0 == IF vh.pre THEN vh ELSE PreEmit(vh)
         v1 == RunBranch(v0, 1, bd)
-        v2 == RunBranch(v1, 2, bd)
+        v2 == IF v1.ready THEN v1 ELSE RunBranch(v1, 2, bd)
         fin == v2.p[1] > Len(prog.b[1]) /\ v2.p[2] > Len(prog.b[2])
-    IN  IF ~fin THEN v2
+    IN  IF v2.ready \/ ~fin THEN v2
         ELSE IF After = "none" THEN [v2 EXCEPT !.ready = TRUE]
         ELSE LET v3 == IF v2.tl = 0 THEN [Emit(v2, "sT") EXCEPT !.tl = 1] ELSE v2
              IN  IF "T" \in dn THEN [v3 EXCEPT !.tl = 2, !.ready = TRUE] ELSE v3
@@ -738,20 +745,41 @@ ValMism(v) ==
         IF Len(v.obs[b]) > Len(snap.obs[b]) THEN TRUE
         ELSE \E k \in 1..Len(v.obs[b]) : v.obs[b][k] # snap.obs[b][k]
 
+\* Reconcile remaining persisted handle commands on an early return (H29 / 03-runtime-design §9.1).
+\* Only runs for GroupBoundary (0.4.0+) executions when remaining committed history holds at least
+\* one handle command; ordinary and Legacy executions keep F4 untouched (H34 / G10).
+RECURSIVE EarlyReconcile(_, _)
+EarlyReconcile(rem, em) ==
+    IF rem = <<>> THEN [ok |-> TRUE, em |-> em]
+    ELSE LET ev == Head(rem)
+         IN  IF ev \in HandleCmds
+             THEN IF em = <<>> \/ ~Matches(Head(em), ev) THEN [ok |-> FALSE, em |-> em]
+                  ELSE EarlyReconcile(Tail(rem), Tail(em))
+             ELSE IF ev \in SchedEvents
+             THEN IF em # <<>> /\ Matches(Head(em), ev)
+                  THEN EarlyReconcile(Tail(rem), Tail(em))
+                  ELSE EarlyReconcile(Tail(rem), em)
+             ELSE EarlyReconcile(Tail(rem), em)
+
 \* One loop iteration: "if must_poll then poll; apply the event" (replay_engine.rs:632-700).
 Iter ==
     /\ ph = "loop" /\ i <= Len(work)
-    /\ LET up    == IF mp THEN Poll(u, bnd) ELSE u
-           e     == work[i]
-           inP   == tn > 0 /\ i <= Len(hist) + 1     \* still replaying committed history
-           atB   == tn > 0 /\ i = Len(hist) + 1      \* every committed event is applied
-           early == tn > 0 /\ up.ready /\ i <= Len(hist)
+    /\ LET up        == IF mp THEN Poll(u, bnd) ELSE u
+           e         == work[i]
+           inP       == tn > 0 /\ i <= Len(hist) + 1     \* still replaying committed history
+           atB       == tn > 0 /\ i = Len(hist) + 1      \* every committed event is applied
+           early     == tn > 0 /\ up.ready /\ i <= Len(hist)
+           rem       == IF early THEN SubSeq(hist, i, Len(hist)) ELSE <<>>
+           hasHandle == \E k \in 1..Len(rem) : rem[k] \in HandleCmds
+           earlyChk  == early /\ PollRule = "GroupBoundary" /\ hasHandle /\ ~Fault("IgnoreEarlyReturn")
+           earlyRec  == IF earlyChk THEN EarlyReconcile(rem, up.em) ELSE [ok |-> TRUE, em |-> up.em]
+           earlyNd   == earlyChk /\ ~earlyRec.ok
            \* replay_engine.rs:785-800: a status event with no emitted action is accepted
            skip  == /\ ~up.ready /\ e \in SchedEvents /\ up.em = <<>>
                     /\ (e = "cs" \/ (F_PermissiveReleaseMatch /\ IsRel(e)))
            nd    == /\ ~up.ready /\ e \in SchedEvents /\ ~skip
                     /\ (IF up.em = <<>> THEN TRUE ELSE ~Matches(Head(up.em), e))
-           now   == IF nd THEN "nondet"
+           now   == IF nd \/ earlyNd THEN "nondet"
                     ELSE IF early THEN "val"
                     ELSE IF inP /\ ValMism(up) THEN "val"
                     ELSE IF atB /\ ~SameAsSnap(up) THEN "state"
@@ -760,11 +788,15 @@ Iter ==
            /\ ok' = (ok \/ (atB /\ now = "none"))
            /\ div' = IF Rank(now) > Rank(div) THEN now ELSE div
            /\ cmp' = IF Rank(now) > Rank(div)
-                     THEN Diff(IF early THEN "replay returned before the end of history" ELSE now, up, e)
+                     THEN Diff(IF early /\ ~earlyNd THEN "replay returned before the end of history" ELSE now, up, e)
                      ELSE cmp
-           /\ IF up.ready
+           /\ IF earlyNd
+              THEN \* H29: early return left an unmatched persisted handle command
+                   /\ u' = up /\ ph' = "idle" /\ status' = "failed" /\ mp' = FALSE
+                   /\ UNCHANGED <<i, df, bnd, qb, dn>>
+              ELSE IF up.ready
               THEN \* F4: user code returned; the loop breaks and later events stay unapplied
-                   /\ u' = up /\ ph' = "end" /\ mp' = FALSE
+                   /\ u' = [up EXCEPT !.em = earlyRec.em] /\ ph' = "end" /\ mp' = FALSE
                    /\ UNCHANGED <<i, df, bnd, qb, dn, status>>
               ELSE IF nd
               THEN \* "history schedule but no emitted action" or "schedule mismatch"
@@ -1134,5 +1166,18 @@ Wit_Mismatch == ~(Witness = "Mismatch" /\ G11Report
 Wit_WaitOnly == ~(Witness = "WaitOnly" /\ Committed /\ tn = 2 /\ div = "val" /\ nchk = 1
     /\ work = hist /\ hist = <<"start", "sub21", "sT">>
     /\ u.obs[1] = <<"sched", "sub21", "drop:pending">>)
+
+\* H29 early return with unmatched handle command fails replay with nondeterminism,
+\* while an ordinary execution without handle commands preserves F4 (H34 / G10).
+Inv_G11EarlyReturn ==
+    /\ Pin = "EarlyReturn" /\ tn <= 1 /\ status # "completed" /\ ph # "end"
+    /\ status = "failed" => ph = "idle" /\ div = "nondet" /\ u.ready
+Wit_EarlyReturn == ~(Witness = "EarlyReturn" /\ Pin = "EarlyReturn"
+    /\ tn = 1 /\ ph = "idle" /\ status = "failed" /\ div = "nondet" /\ u.ready)
+
+Inv_OrdinaryEarlyReturn ==
+    /\ Pin = "EarlyReturnOrdinary" /\ status # "failed" /\ div # "nondet"
+Wit_OrdinaryEarlyReturn == ~(Witness = "OrdinaryEarlyReturn" /\ Pin = "EarlyReturnOrdinary"
+    /\ tn = 2 /\ ph = "idle" /\ status = "completed" /\ div = "val")
 
 ===============================================================================

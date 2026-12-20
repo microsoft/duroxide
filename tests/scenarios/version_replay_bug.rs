@@ -332,6 +332,7 @@ fn unit_workitem_reader_completion_only_must_preserve_version() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     )];
 
@@ -400,6 +401,7 @@ fn unit_workitem_reader_nth_execution_must_preserve_version() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ),
         Event::with_event_id(
@@ -487,6 +489,7 @@ fn unit_workitem_reader_completion_only_tuple_field_analysis() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     )];
 
@@ -559,6 +562,7 @@ fn unit_input_comes_from_extract_context_not_workitem_reader() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ),
         Event::with_event_id(
@@ -625,6 +629,7 @@ fn unit_nth_execution_history_starts_with_orchestration_started() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ),
         // Second event: Activity scheduled
@@ -836,6 +841,7 @@ fn unit_completion_only_replay_uses_nth_execution_input() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         ),
         Event::with_event_id(

@@ -56,6 +56,7 @@ impl Runtime {
         metadata: &mut ExecutionMetadata,
         worker_items: &mut Vec<WorkItem>,
         orchestrator_items: &mut Vec<WorkItem>,
+        handle_telemetry: &mut crate::runtime::handles::HandleTurnTelemetry,
         instance: &str,
         execution_id: u64,
         kv_snapshot: &std::collections::HashMap<String, crate::providers::KvEntry>,
@@ -92,6 +93,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                handle_telemetry,
                 instance,
                 execution_id,
             )
@@ -140,6 +142,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                handle_telemetry,
                 instance,
                 execution_id,
             )
@@ -183,6 +186,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                handle_telemetry,
                 instance,
                 execution_id,
             )
@@ -231,6 +235,7 @@ impl Runtime {
                 metadata,
                 worker_items,
                 orchestrator_items,
+                handle_telemetry,
                 instance,
                 execution_id,
             )
@@ -252,6 +257,7 @@ impl Runtime {
         metadata: &mut ExecutionMetadata,
         worker_items: &mut Vec<WorkItem>,
         orchestrator_items: &mut Vec<WorkItem>,
+        handle_telemetry: &mut crate::runtime::handles::HandleTurnTelemetry,
         instance: &str,
         execution_id: u64,
     ) {
@@ -312,6 +318,28 @@ impl Runtime {
                     reason: "parent failed".to_string(),
                 });
             }
+        }
+
+        // Rules H22, H23, H24: cancel every pre-turn Running owned child not settled in
+        // this turn's delta (even if user code released it in this turn before hitting the
+        // limit and clearing turn messages). Clear any rollover carry telemetry.
+        // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+        {
+            use crate::runtime::handles::{
+                HandleKindSpec, HandleTable, SubOrchestrationKind, plan_owner_end, pre_turn_handle_table,
+                settled_handles_in_delta,
+            };
+            let effective_persisted: &[Event] = if is_continue_as_new { &[] } else { persisted_history };
+            let pre_turn = pre_turn_handle_table(effective_persisted, history_mgr.delta());
+            let settled_delta = settled_handles_in_delta(history_mgr.delta());
+            let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+            let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
+            for (handle_id, _kind) in &owner_end.cancels {
+                orchestrator_items
+                    .push(SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string()));
+            }
+            handle_telemetry.carry = None;
+            handle_telemetry.owner_end = Some(owner_end);
         }
 
         history_mgr.append_failed(instance, execution_id, error.clone());
@@ -862,80 +890,91 @@ impl Runtime {
         }
 
         // Process the execution (unified path)
-        let (mut worker_items, mut orchestrator_items, select_cancelled_activities, execution_id_for_ack) =
-            if workitem_reader.has_orchestration_name() {
-                // Resolve handler and execute orchestration
-                let result = self
-                    .resolve_and_execute_orchestration_handler(
-                        instance,
-                        &mut history_mgr,
-                        &workitem_reader,
-                        execution_id_to_use,
-                        worker_id,
-                        item.kv_snapshot.clone(),
-                    )
-                    .await;
+        let (
+            mut worker_items,
+            mut orchestrator_items,
+            select_cancelled_activities,
+            execution_id_for_ack,
+            mut handle_telemetry,
+        ) = if workitem_reader.has_orchestration_name() {
+            // Resolve handler and execute orchestration
+            let result = self
+                .resolve_and_execute_orchestration_handler(
+                    instance,
+                    &mut history_mgr,
+                    &workitem_reader,
+                    execution_id_to_use,
+                    worker_id,
+                    item.kv_snapshot.clone(),
+                )
+                .await;
 
-                match result {
-                    Ok((wi, oi, cancels)) => {
-                        // Handler resolved successfully - now record metrics
-                        tracing::debug!(
-                            target: "duroxide::runtime",
-                            instance_id = %instance,
-                            execution_id = %execution_id_to_use,
-                            orchestration_name = %workitem_reader.orchestration_name,
-                            orchestration_version = %version,
-                            worker_id = %worker_id,
-                            is_continue_as_new = %workitem_reader.is_continue_as_new,
-                            "Orchestration started"
-                        );
+            match result {
+                Ok((wi, oi, cancels, telemetry)) => {
+                    // Handler resolved successfully - now record metrics
+                    tracing::debug!(
+                        target: "duroxide::runtime",
+                        instance_id = %instance,
+                        execution_id = %execution_id_to_use,
+                        orchestration_name = %workitem_reader.orchestration_name,
+                        orchestration_version = %version,
+                        worker_id = %worker_id,
+                        is_continue_as_new = %workitem_reader.is_continue_as_new,
+                        "Orchestration started"
+                    );
 
-                        // Record orchestration start metric
-                        let initiated_by = if workitem_reader.is_continue_as_new {
-                            "continueAsNew"
-                        } else {
-                            "client"
-                        };
-                        self.record_orchestration_start(&workitem_reader.orchestration_name, &version, initiated_by);
+                    // Record orchestration start metric
+                    let initiated_by = if workitem_reader.is_continue_as_new {
+                        "continueAsNew"
+                    } else {
+                        "client"
+                    };
+                    self.record_orchestration_start(&workitem_reader.orchestration_name, &version, initiated_by);
 
-                        // Increment active orchestrations gauge ONLY for brand new orchestrations
-                        if history_mgr.is_full_history_empty() && !workitem_reader.is_continue_as_new {
-                            self.increment_active_orchestrations();
-                        }
-
-                        (wi, oi, cancels, execution_id_to_use)
+                    // Increment active orchestrations gauge ONLY for brand new orchestrations
+                    if history_mgr.is_full_history_empty() && !workitem_reader.is_continue_as_new {
+                        self.increment_active_orchestrations();
                     }
-                    Err(OrchestrationProcessingError::UnregisteredOrchestration) => {
-                        // Orchestration not registered - abandon with exponential backoff
-                        let backoff = self.options.unregistered_backoff.delay(attempt_count);
-                        let remaining_attempts = self.options.attempts_until_poison(attempt_count);
 
-                        tracing::warn!(
-                            target: "duroxide::runtime",
-                            instance = %instance,
-                            orchestration_name = %workitem_reader.orchestration_name,
-                            version = %workitem_reader.version.as_deref().unwrap_or("latest"),
-                            attempt_count = %attempt_count,
-                            max_attempts = %self.options.max_attempts,
-                            remaining_attempts = %remaining_attempts,
-                            backoff_secs = %backoff.as_secs_f32(),
-                            "Orchestration not registered, abandoning with {:.1}s backoff (will poison in {} more attempts)",
-                            backoff.as_secs_f32(),
-                            remaining_attempts
-                        );
-
-                        // Abandon with delay - poison handling will eventually terminate if genuinely missing
-                        let _ = self
-                            .history_store
-                            .abandon_orchestration_item(lock_token, Some(backoff), false)
-                            .await;
-                        return;
-                    }
+                    (wi, oi, cancels, execution_id_to_use, telemetry)
                 }
-            } else {
-                // Empty effective batch
-                (vec![], vec![], vec![], execution_id_to_use)
-            };
+                Err(OrchestrationProcessingError::UnregisteredOrchestration) => {
+                    // Orchestration not registered - abandon with exponential backoff
+                    let backoff = self.options.unregistered_backoff.delay(attempt_count);
+                    let remaining_attempts = self.options.attempts_until_poison(attempt_count);
+
+                    tracing::warn!(
+                        target: "duroxide::runtime",
+                        instance = %instance,
+                        orchestration_name = %workitem_reader.orchestration_name,
+                        version = %workitem_reader.version.as_deref().unwrap_or("latest"),
+                        attempt_count = %attempt_count,
+                        max_attempts = %self.options.max_attempts,
+                        remaining_attempts = %remaining_attempts,
+                        backoff_secs = %backoff.as_secs_f32(),
+                        "Orchestration not registered, abandoning with {:.1}s backoff (will poison in {} more attempts)",
+                        backoff.as_secs_f32(),
+                        remaining_attempts
+                    );
+
+                    // Abandon with delay - poison handling will eventually terminate if genuinely missing
+                    let _ = self
+                        .history_store
+                        .abandon_orchestration_item(lock_token, Some(backoff), false)
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            // Empty effective batch
+            (
+                vec![],
+                vec![],
+                vec![],
+                execution_id_to_use,
+                crate::runtime::handles::HandleTurnTelemetry::default(),
+            )
+        };
 
         // Snapshot current history delta (used for metadata + logging below).
         // NOTE: We may append additional events (e.g., cancellation requests) later in this method.
@@ -955,6 +994,7 @@ impl Runtime {
                 &mut metadata,
                 &mut worker_items,
                 &mut orchestrator_items,
+                &mut handle_telemetry,
                 instance,
                 execution_id_for_ack,
                 &item.kv_snapshot,
@@ -1177,6 +1217,11 @@ impl Runtime {
         }
 
         // Robust ack with basic retry on any provider error
+        let orch_name_for_handles = if workitem_reader.has_orchestration_name() {
+            workitem_reader.orchestration_name.as_str()
+        } else {
+            "unknown"
+        };
         orchestrator_items.extend(collision_notifications.iter().cloned());
         match self
             .ack_orchestration_with_changes(
@@ -1191,7 +1236,14 @@ impl Runtime {
             .await
         {
             Ok(()) => {
-                // Success - orchestration committed
+                // Success - orchestration committed; emit post-ack handle metrics and logs (rules H35-H37).
+                self.record_post_ack_handle_telemetry(
+                    orch_name_for_handles,
+                    instance,
+                    execution_id_for_ack,
+                    history_mgr.delta(),
+                    &handle_telemetry,
+                );
             }
             Err(e) => {
                 // Failed to ack - need to fail the orchestration with infrastructure error
@@ -1250,6 +1302,20 @@ impl Runtime {
                     }
                 }
 
+                // Rules H22, H23, H24: cancel every Running owned child from durable pre-turn state
+                // (including carried handles preserved on E2's OrchestrationStarted).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+                let fallback_owner_end = {
+                    use crate::runtime::handles::{HandleKindSpec, HandleTable, SubOrchestrationKind, plan_owner_end};
+                    let pre_turn = HandleTable::fold_history(failure_history_mgr.full_history_iter());
+                    let plan = plan_owner_end(&pre_turn, &pre_turn, &std::collections::HashSet::new());
+                    for (handle_id, _kind) in &plan.cancels {
+                        fallback_orchestrator_items
+                            .push(SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string()));
+                    }
+                    plan
+                };
+
                 failure_history_mgr.append_failed(&item.instance, execution_id_for_ack, infra_error.clone());
 
                 // Notify parent if this is a sub-orchestration so it does not wait forever.
@@ -1297,6 +1363,16 @@ impl Runtime {
                     Ok(()) => {
                         // Successfully committed failure event (ack also releases the lock)
                         warn!(instance = %instance, "Successfully committed orchestration failure event");
+                        self.record_post_ack_handle_telemetry(
+                            orch_name_for_handles,
+                            instance,
+                            execution_id_for_ack,
+                            &[],
+                            &crate::runtime::handles::HandleTurnTelemetry {
+                                owner_end: Some(fallback_owner_end),
+                                ..Default::default()
+                            },
+                        );
                     }
                     Err(e2) => {
                         // Failed to commit failure event - abandon lock
@@ -1329,7 +1405,15 @@ impl Runtime {
         execution_id: u64,
         worker_id: &str,
         kv_snapshot: std::collections::HashMap<String, crate::providers::KvEntry>,
-    ) -> Result<(Vec<WorkItem>, Vec<WorkItem>, Vec<ScheduledActivityIdentifier>), OrchestrationProcessingError> {
+    ) -> Result<
+        (
+            Vec<WorkItem>,
+            Vec<WorkItem>,
+            Vec<ScheduledActivityIdentifier>,
+            crate::runtime::handles::HandleTurnTelemetry,
+        ),
+        OrchestrationProcessingError,
+    > {
         let mut worker_items = Vec::new();
         let mut orchestrator_items = Vec::new();
         let mut cancelled_activities = Vec::new();
@@ -1362,11 +1446,12 @@ impl Runtime {
 
         // Create started event if this is a new instance
         if history_mgr.is_empty() {
-            // Extract carry-forward events from ContinueAsNew work item for audit trail
-            let (carry_forward_events, initial_custom_status) = match &workitem_reader.start_item {
+            // Extract carry-forward events, custom status, and carried handles from ContinueAsNew.
+            let (carry_forward_events, initial_custom_status, carried_handles) = match &workitem_reader.start_item {
                 Some(WorkItem::ContinueAsNew {
                     carry_forward_events,
                     initial_custom_status,
+                    carried_handles,
                     ..
                 }) => (
                     if carry_forward_events.is_empty() {
@@ -1375,8 +1460,9 @@ impl Runtime {
                         Some(carry_forward_events.clone())
                     },
                     initial_custom_status.clone(),
+                    carried_handles.clone().filter(|v| !v.is_empty()),
                 ),
-                _ => (None, None),
+                _ => (None, None, None),
             };
 
             history_mgr.append(Event::with_event_id(
@@ -1393,33 +1479,40 @@ impl Runtime {
                     parent_execution_id: workitem_reader.parent_execution_id,
                     carry_forward_events,
                     initial_custom_status,
+                    carried_handles,
                 },
             ));
         }
 
         // Run the atomic execution to get all changes, passing the resolved handler and version
         let invocation = InvocationGuard::new(Arc::clone(self));
-        let (_exec_history_delta, exec_worker_items, exec_orchestrator_items, exec_cancelled_activities, _result) =
-            Arc::clone(self)
-                .run_single_execution_scoped(
-                    instance,
-                    history_mgr,
-                    workitem_reader,
-                    execution_id,
-                    worker_id,
-                    handler,
-                    resolved_version.to_string(),
-                    kv_snapshot,
-                    invocation.attachment(),
-                )
-                .await;
+        let (
+            _exec_history_delta,
+            exec_worker_items,
+            exec_orchestrator_items,
+            exec_cancelled_activities,
+            _result,
+            handle_telemetry,
+        ) = Arc::clone(self)
+            .run_single_execution_scoped(
+                instance,
+                history_mgr,
+                workitem_reader,
+                execution_id,
+                worker_id,
+                handler,
+                resolved_version.to_string(),
+                kv_snapshot,
+                invocation.attachment(),
+            )
+            .await;
 
         // Combine all changes (history already in history_mgr via mutation)
         worker_items.extend(exec_worker_items);
         orchestrator_items.extend(exec_orchestrator_items);
         cancelled_activities.extend(exec_cancelled_activities);
 
-        Ok((worker_items, orchestrator_items, cancelled_activities))
+        Ok((worker_items, orchestrator_items, cancelled_activities, handle_telemetry))
     }
 
     /// Acknowledge an orchestration item with changes, using smart retry logic based on ProviderError
@@ -1614,69 +1707,94 @@ impl Runtime {
 
         // Track parent info for sub-orchestration failure notification
         let mut parent_link: Option<(String, Option<u64>, u64)> = None;
+        let mut poison_orch_name = item.orchestration_name.clone();
+        let mut pinned_duroxide_version: Option<semver::Version> = None;
+        let mut successor_can_carried: Option<Vec<crate::CarriedHandle>> = None;
+        let mut has_can_item_in_batch = false;
 
         // If history is empty, we need to create an OrchestrationStarted event first
         if history_mgr.is_empty() {
             // Try to extract orchestration name from work items
-            let (orchestration_name, input, parent_instance, parent_id, parent_execution_id, carry_forward_events) =
-                item.messages
-                    .iter()
-                    .find_map(|msg| match msg {
-                        // A successor starts only from its CAN start, never from a duplicate.
-                        WorkItem::StartOrchestration {
-                            orchestration,
-                            input,
-                            parent_instance,
-                            parent_id,
-                            parent_execution_id,
-                            ..
-                        } if !successor => Some((
-                            orchestration.clone(),
-                            input.clone(),
-                            parent_instance.clone(),
-                            *parent_id,
-                            *parent_execution_id,
-                            None,
-                        )),
-                        WorkItem::ContinueAsNew {
-                            orchestration,
-                            input,
-                            parent_instance,
-                            parent_id,
-                            parent_execution_id,
-                            carry_forward_events,
-                            ..
-                        } => Some((
-                            orchestration.clone(),
-                            input.clone(),
-                            // The work item is the single source of truth for the parent link.
-                            // Messages enqueued by older runtimes don't carry it; `None` leaves
-                            // the link unpreserved for that execution rather than guessing.
-                            parent_instance.clone(),
-                            *parent_id,
-                            *parent_execution_id,
-                            Some(carry_forward_events.clone()),
-                        )),
-                        _ => None,
-                    })
-                    // A successor whose start is missing keeps the previous execution's parent.
-                    .unwrap_or_else(|| {
-                        (
-                            item.orchestration_name.clone(),
-                            String::new(),
-                            latest.parent_instance.clone(),
-                            latest.parent_id,
-                            latest.parent_execution_id,
-                            None,
-                        )
-                    });
+            let (
+                orchestration_name,
+                input,
+                parent_instance,
+                parent_id,
+                parent_execution_id,
+                carry_forward_events,
+                carried_handles,
+                from_can,
+            ) = item
+                .messages
+                .iter()
+                .find_map(|msg| match msg {
+                    // A successor starts only from its CAN start, never from a duplicate.
+                    WorkItem::StartOrchestration {
+                        orchestration,
+                        input,
+                        parent_instance,
+                        parent_id,
+                        parent_execution_id,
+                        ..
+                    } if !successor => Some((
+                        orchestration.clone(),
+                        input.clone(),
+                        parent_instance.clone(),
+                        *parent_id,
+                        *parent_execution_id,
+                        None,
+                        None,
+                        false,
+                    )),
+                    WorkItem::ContinueAsNew {
+                        orchestration,
+                        input,
+                        parent_instance,
+                        parent_id,
+                        parent_execution_id,
+                        carry_forward_events,
+                        carried_handles,
+                        ..
+                    } => Some((
+                        orchestration.clone(),
+                        input.clone(),
+                        // The work item is the single source of truth for the parent link.
+                        // Messages enqueued by older runtimes don't carry it; `None` leaves
+                        // the link unpreserved for that execution rather than guessing.
+                        parent_instance.clone(),
+                        *parent_id,
+                        *parent_execution_id,
+                        Some(carry_forward_events.clone()),
+                        carried_handles.clone().filter(|v| !v.is_empty()),
+                        true,
+                    )),
+                    _ => None,
+                })
+                // A successor whose start is missing keeps the previous execution's parent,
+                // and writes no carried_handles onto E2 (03-runtime-design.md §8, AckPoison).
+                .unwrap_or_else(|| {
+                    (
+                        item.orchestration_name.clone(),
+                        String::new(),
+                        latest.parent_instance.clone(),
+                        latest.parent_id,
+                        latest.parent_execution_id,
+                        None,
+                        None,
+                        false,
+                    )
+                });
+
+            poison_orch_name = orchestration_name.clone();
+            has_can_item_in_batch = from_can;
+            successor_can_carried = carried_handles.clone();
 
             // Save parent link for notification
             if let (Some(pi), Some(pid)) = (&parent_instance, parent_id) {
                 parent_link = Some((pi.clone(), parent_execution_id, pid));
             }
 
-            history_mgr.append(Event::with_event_id(
+            let started_event = Event::with_event_id(
                 crate::INITIAL_EVENT_ID,
                 &item.instance,
                 execution_id,
@@ -1690,8 +1808,13 @@ impl Runtime {
                     parent_execution_id,
                     carry_forward_events,
                     initial_custom_status: None,
+                    carried_handles,
                 },
-            ));
+            );
+            // Task 9 note (05-plan.md §5): pass the version pin whenever a poisoned first turn
+            // writes an OrchestrationStarted event so older workers cannot fetch this execution.
+            pinned_duroxide_version = semver::Version::parse(&started_event.duroxide_version).ok();
+            history_mgr.append(started_event);
         } else {
             // Check existing history for parent link
             for event in &item.history {
@@ -1708,6 +1831,21 @@ impl Runtime {
             }
         }
 
+        // Rules H22, H23, H24: cancel every Running owned child on poison (03-runtime-design.md §8).
+        // - Poisoned first turn of E2 with ContinueAsNew: use carried_handles from the message.
+        // - Poisoned first turn of E2 without ContinueAsNew: fold E1's history (`item.history`).
+        // - Normal poisoned execution: fold `item.history`.
+        // TLA+: docs/formal/durable-handles/DurableHandles.tla AckPoison
+        let poison_owner_end = {
+            use crate::runtime::handles::{HandleTable, plan_owner_end};
+            let table = if successor && has_can_item_in_batch {
+                HandleTable::from_carried(successor_can_carried.as_deref().unwrap_or(&[]))
+            } else {
+                HandleTable::fold_history(item.history.iter())
+            };
+            plan_owner_end(&table, &table, &std::collections::HashSet::new())
+        };
+
         history_mgr.append_failed(&item.instance, execution_id, error.clone());
 
         let metadata = ExecutionMetadata {
@@ -1716,11 +1854,20 @@ impl Runtime {
             orchestration_name: Some(item.orchestration_name.clone()),
             orchestration_version: Some(item.version.clone()),
             parent_instance_id: parent_link.as_ref().map(|(pi, _, _)| pi.clone()),
-            pinned_duroxide_version: None, // Poison path — version already set at creation
+            pinned_duroxide_version,
         };
 
+        let mut orchestrator_items: Vec<WorkItem> = poison_owner_end
+            .cancels
+            .iter()
+            .map(|(handle_id, _kind)| {
+                use crate::runtime::handles::{HandleKindSpec, SubOrchestrationKind};
+                SubOrchestrationKind.build_cancel_work_item(handle_id, "parent failed".to_string())
+            })
+            .collect();
+
         // If this is a sub-orchestration, notify parent of failure
-        let orchestrator_items = if let Some((parent_instance, parent_execution_id, parent_id)) = parent_link {
+        if let Some((parent_instance, parent_execution_id, parent_id)) = parent_link {
             tracing::debug!(
                 target = "duroxide::runtime::execution",
                 instance = %item.instance,
@@ -1731,17 +1878,15 @@ impl Runtime {
             let parent_execution_id = self
                 .resolve_parent_execution_id(&parent_instance, parent_execution_id)
                 .await;
-            vec![WorkItem::SubOrchFailed {
+            orchestrator_items.push(WorkItem::SubOrchFailed {
                 parent_instance,
                 parent_execution_id,
                 parent_id,
                 details: error.clone(),
-            }]
-        } else {
-            vec![]
-        };
+            });
+        }
 
-        let _ = self
+        if self
             .ack_orchestration_with_changes(
                 lock_token,
                 execution_id,
@@ -1751,7 +1896,20 @@ impl Runtime {
                 metadata,
                 vec![], // cancelled_activities - none for poison message handling
             )
-            .await;
+            .await
+            .is_ok()
+        {
+            self.record_post_ack_handle_telemetry(
+                &poison_orch_name,
+                &item.instance,
+                execution_id,
+                &[],
+                &crate::runtime::handles::HandleTurnTelemetry {
+                    owner_end: Some(poison_owner_end),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     /// Record the final acknowledgement result, not an assumed storage outcome.

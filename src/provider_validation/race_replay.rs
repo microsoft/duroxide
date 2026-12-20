@@ -44,6 +44,7 @@ pub async fn test_duplicate_start_preserves_pinned_handler<F: ProviderFactory>(f
                             parent_execution_id: None,
                             carry_forward_events: None,
                             initial_custom_status: None,
+                            carried_handles: None,
                         },
                     ),
                     Event::with_event_id(
@@ -158,6 +159,7 @@ pub async fn test_continue_as_new_unregistered_backoff<F: ProviderFactory>(facto
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 ),
                 Event::with_event_id(
@@ -179,6 +181,7 @@ pub async fn test_continue_as_new_unregistered_backoff<F: ProviderFactory>(facto
                 parent_execution_id: None,
                 carry_forward_events: vec![("q".into(), "carried".into())],
                 initial_custom_status: None,
+                carried_handles: None,
             }],
             ExecutionMetadata {
                 status: Some("ContinuedAsNew".into()),
@@ -326,6 +329,7 @@ pub async fn test_continue_as_new_poisoned_successor_is_own_execution<F: Provide
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 ),
                 Event::with_event_id(
@@ -347,6 +351,7 @@ pub async fn test_continue_as_new_poisoned_successor_is_own_execution<F: Provide
                 parent_execution_id: None,
                 carry_forward_events: vec![],
                 initial_custom_status: None,
+                carried_handles: None,
             }],
             ExecutionMetadata {
                 status: Some("ContinuedAsNew".into()),
@@ -477,6 +482,7 @@ pub async fn test_continue_as_new_duplicate_start<F: ProviderFactory>(factory: &
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             );
             event.duroxide_version = stamp.into();
@@ -496,6 +502,7 @@ pub async fn test_continue_as_new_duplicate_start<F: ProviderFactory>(factory: &
                             name: "Transition".into(),
                             instance: "can-child".into(),
                             input: "duplicate".into(),
+                            handle: None,
                         },
                     ),
                 ],
@@ -525,6 +532,7 @@ pub async fn test_continue_as_new_duplicate_start<F: ProviderFactory>(factory: &
                 parent_execution_id: None,
                 carry_forward_events: vec![("q".into(), "carried".into())],
                 initial_custom_status: None,
+                carried_handles: None,
             },
             WorkItem::QueueMessage {
                 instance: instance.clone(),
@@ -640,6 +648,7 @@ pub async fn test_continue_as_new_transition_delivery<F: ProviderFactory>(factor
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         );
         start.duroxide_version = stamp.into();
@@ -738,6 +747,7 @@ pub async fn test_continue_as_new_transition_delivery<F: ProviderFactory>(factor
             parent_execution_id: None,
             carry_forward_events: vec![("q".into(), "carried".into())],
             initial_custom_status: None,
+            carried_handles: None,
         };
         provider
             .enqueue_for_orchestrator(successor_start, Some(Duration::from_secs(2)))
@@ -988,6 +998,7 @@ pub async fn test_queue_race_cancellation_replay<F: ProviderFactory>(factory: &F
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         );
         start.duroxide_version = "0.1.31".into();
@@ -1205,6 +1216,7 @@ pub async fn test_continue_as_new_queue_race_replay<F: ProviderFactory>(factory:
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         );
         start.duroxide_version = "0.1.31".into();
@@ -1330,6 +1342,7 @@ pub async fn test_queue_replay_version_stamp_roundtrip<F: ProviderFactory>(facto
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
         },
     );
     event.duroxide_version = "0.1.30".into();
@@ -1543,6 +1556,7 @@ pub async fn test_legacy_queue_race_decision_preserved<F: ProviderFactory>(facto
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         );
         start.duroxide_version = stamp.into();

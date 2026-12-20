@@ -1,0 +1,47 @@
+# Durable Handles Formal Model Source Map
+
+Maps each implemented `DurableHandles.tla` and `HandleReplay.tla` action to the corresponding Rust code in `duroxide` on branch `waldemort/issue-79-p3b` (stacked on `waldemort/issue-79-p3a`).
+Owned activities and `wait_on_any` ship in `p3c`.
+
+## `HandleReplay.tla` (Part `p2` — Rule `H30` and Version Switch)
+
+| TLA+ Action / Operator | File and lines | Symbol / Guard |
+|---|---|---|
+| `PollRule` selection (`"Legacy"` vs `"GroupBoundary"`) | `src/runtime/replay_engine.rs:26-40`, `src/runtime/replay_engine.rs:721-743` | `REPLAY_POLL_GROUP_SINCE` (`0.4.0`), `DURABLE_HANDLES_SINCE` (`0.4.0`), `ReplayPollPolicy`, and `ReplayEngine::execute_orchestration_scoped` version-pin resolution from `working_history[0].duroxide_version` (`>= 0.4.0` -> `GroupBoundary` + `handles_enabled`, `< 0.4.0` or invalid -> `Legacy` + `Unsupported`) |
+| `Iter`, `EarlyReconcile` (poll-before-event loop, early-return handle check, and `skip` branch) | `src/runtime/replay_engine.rs:807-848`, `src/runtime/replay_engine.rs:933-1009` | `ReplayEngine::execute_orchestration_scoped` replay loop, `reconcile_early_return` (gated on `handles_enabled` and presence of a persisted handle command; ordinary and pre-`0.4.0` executions skip it cleanly), and empty-`emitted_actions` skip for carry-forward `CustomStatusUpdated` / `KeyValue*` events |
+| `MatchNext` (`PollRule = "Legacy"` vs `"GroupBoundary"`) | `src/runtime/replay_engine.rs:1011-1407` | `ReplayEngine::apply_history_event`: every recorded command (including `SubOrchestrationScheduled { handle: Some(_) }`, `HandleCancelRequested`, and `HandleReleased`) pops from `emitted_actions` and sets `matched_command = true`. Under `Legacy`, `QueueSubscribed` sets `*must_poll = true` unconditionally. Under `GroupBoundary`, `*must_poll = true` is set iff `matched_command && emitted_actions.is_empty()` |
+| `ComplNext` (completions and breadcrumbs) | `src/runtime/replay_engine.rs:1249-1399` | `ReplayEngine::apply_history_event`: completion events including `HandleSettled` deliver their result to the code view and set `*must_poll = true`; `OrchestrationStarted`, cancellation breadcrumbs, and terminal events leave `*must_poll` unchanged |
+| `Quies` (live group conversion and quiescence loop) | `src/runtime/replay_engine.rs:867-875`, `src/runtime/replay_engine.rs:1413-1448`, `src/runtime/replay_engine.rs:1501-1595` | `ReplayEngine::convert_emitted_actions` (counts every converted command including handle commands) and `ReplayEngine::run_quiescence_loop` (polls again while a poll adds commands, up to `MAX_QUIESCENCE_ITERATIONS = 100`) |
+| `EndTurn` (post-loop poll and breadcrumb reconciliation) | `src/runtime/replay_engine.rs:849-885`, `src/runtime/replay_engine.rs:1450-1499`, `src/runtime/replay_engine.rs:1597-1900` | `ReplayEngine::execute_orchestration_scoped` post-loop poll, `finalize_turn`, and `collect_cancelled_from_context` (filtering ordinary `SubOrchestrationScheduled { handle: None }` only) |
+
+## `HandleReplay.tla` (Part `p3a` — Handle Detach, Wait, Claim, Seed, and Command Replay)
+
+| TLA+ Action / Operator | File and lines | Symbol / Guard |
+|---|---|---|
+| `Detach`, `Promote`, `Refused` | `src/lib.rs:651-734` | `DurableFuture::detach_handle`: 7-row eligibility check (`Unsupported`, `KindNotSupported`, `ExplicitInstanceId`, `Mapped`, `AlreadyStarted`, `LimitReached`), removes pending start + disarms drop on pending refusal, leaves drop armed on late refusal, rewrites pending `emitted_actions` entry in place and inserts `Running` in code view on success |
+| `HistorySeed`, `LoadedSeed` | `src/runtime/handles.rs:328-340`, `src/runtime/replay_engine.rs:741-743` | `HandleTable::first_seed_in_history` extracts the id seed from the first marked `SubOrchestrationScheduled` event in `working_history` and preloads `ctx.set_handle_seed` before poll 1 |
+| `FoldEv`, `FoldFrom` | `src/runtime/handles.rs:318-402` | `HandleTable::fold_history` and `HandleTable::apply_event`: monotonic forward-only fold (`Running < CancelRequested < Settled < Released`) |
+| `WaitRes`, `WaitStep`, `Claim` | `src/lib.rs:894-916` | `DurableHandleWait::poll`: reads code view (`Unsupported`, `Unknown`, `Pending`, or `Ready(DurableHandleClaim)`); dropping wait or claim writes no history and cancels nothing |
+| `Matches` | `src/runtime/replay_engine.rs:2404-2435` | `command_matches_event_kind`: matches `OwnedSubOrchestration` (`name`, `input`, `instance`, `handle`), `CancelHandle` (`handle`, ignoring `reason`), and `ReleaseHandle` (`handle`, `reason`) |
+
+## `DurableHandles.tla` (Part `p3a` — Single-Execution Handle Protocol)
+
+| TLA+ Action / Operator | File and lines | Symbol / Guard |
+|---|---|---|
+| `DrawOrReuse` | `src/runtime/handles.rs:166-175`, `src/lib.rs:701-703` | `draw_handle_seed` draws a uniform 62-bit random seed in `[2^62, 2^63 - 1]` (from the low 64 bits of `Uuid::new_v4().as_u128()` with variant bits masked) on the first successful detach when no seed exists in history |
+| `LinkFields` | `src/runtime/handles.rs:230-238`, `src/lib.rs:705-706`, `src/runtime/execution.rs:229-245` | `encode_child_wire_ids` packs `(seed, 2^52 + execution*2^20 + position)` into `(parent_execution_id, parent_id)` on `WorkItem::StartOrchestration` |
+| `Decode` | `src/runtime/handles.rs:243-261` | `decode_child_wire_ids` validates `parent_id in [2^52, 2^53)`, `seed in [2^62, 2^63 - 1]`, `execution >= 1`, `position >= 1` |
+| `Route`, `DispAt`, `SettleRec` | `src/runtime/handles.rs:361-422`, `src/runtime/replay_engine.rs:164-285` | `ReplayEngine::prep_completions` intercepts child replies with `parent_id >= 2^52` before execution/duplicate/kind checks, checks `HandleTable::settle_disposition`, writes `HandleSettled` once (never aborting on child system failure), drops duplicates and unmatched replies, and drops ordinary replies targeting marked schedules |
+| `OpOk`, `ApplyOp` | `src/lib.rs:946-1025`, `src/lib.rs:3270-3319` | `DurableHandleClaim::{take, take_typed}`, `OrchestrationContext::{cancel_handle, release_handle}` enforce state-based transitions on the code view and emit `CancelHandle` / `ReleaseHandle` commands |
+| `DetachHandle`, `RefusePending` | `src/lib.rs:651-734` | `DurableFuture::detach_handle` marks pending schedules before drain, suppresses pending starts on refusal, and preserves ordinary drop cancellation on late refusal |
+| `OpStart`, `OpCancel`, `EndCancel` | `src/runtime/execution.rs:229-342`, `src/runtime/execution.rs:437-512` | Dispatches owned `StartOrchestration` before `CancelInstance` on `Continue` and `ContinueAsNew` (`OpStart`, `OpCancel`, `H3`); on terminal endings (`Completed`, `Failed`, `Cancelled`), suppresses starts and same-turn cancels (`H4`, `H16`) and skips settled handles (`EndCancel`; full owner-end cleanup of all running handles ships in `p3b`); excludes marked schedules from ordinary `get_outstanding_schedule_ids` |
+
+## `DurableHandles.tla` & `HandleReplay.tla` (Part `p3b` — Rollover Carry, Owner End, Poison, and Lifetimes)
+
+| TLA+ Action / Operator | File and lines | Symbol / Guard |
+|---|---|---|
+| `CarryOf` | `src/runtime/handles.rs:517-533`, `src/runtime/execution.rs:410-421, 571-590` | `HandleTable::to_carried_handles` folds unreleased records (`Running`, `CancelRequested`, `Settled`) from full history (including replies admitted in the rollover batch) onto `WorkItem::ContinueAsNew.carried_handles`; enforces the 256-record and 1 MiB hard caps before publishing the rollover |
+| `HistorySeed`, `LoadedSeed`, `FoldFrom` | `src/runtime/handles.rs:400-445`, `src/lib.rs:3293-3296`, `src/runtime/replay_engine.rs:741-815`, `src/runtime/dispatchers/orchestration.rs:1438-1475` | `resolve_and_execute_orchestration_handler` copies `WorkItem::ContinueAsNew.carried_handles` onto `EventKind::OrchestrationStarted`; `HandleTable::first_seed_in_history` reads the seed from `carried_handles` first; `execute_orchestration_scoped` pre-seeds `OrchestrationContext::seed_carried_handles` before poll 1 |
+| `EndCancel` | `src/runtime/handles.rs:631-670`, `src/runtime/execution.rs:302-320, 353-371, 451-466, 623-641`, `src/runtime/dispatchers/orchestration.rs:326-346, 1307-1319` | `plan_owner_end` cancels every handle whose pre-turn durable state is `Running` and that has no `HandleSettled` in the turn delta across `Completed`, `Failed`, `Cancelled`, carry-cap failure, `fail_orchestration_for_limit`, and fallback commit; suppresses starts/cancels for same-turn detaches and skips settled or already-cancelled records |
+| `AckPoison` | `src/runtime/dispatchers/orchestration.rs:1838-1895` | `fail_orchestration_as_poison` cancels running owned children from `ContinueAsNew.carried_handles` on a poisoned `E2` first turn with the rollover message, or from `E1` history (`item.history`) when the rollover message is absent (writing `carried_handles: None` on `E2`); pins `pinned_duroxide_version` whenever a poisoned first turn writes `OrchestrationStarted`; skips cancels and logs when history is unreadable (`history_error.is_some()`) |
+| `Route` (earlier lifetimes & reserved handle form) | `src/runtime/handles.rs:259-265, 537-554`, `src/lib.rs:4692-4714` | `is_reserved_handle_instance_id` + `schedule_sub_orchestration_versioned_with_id_internal` reject forged handle-shaped explicit child ids in `>= 0.4.0` executions (`H33`); fresh 62-bit seed per owner lifetime + high-range decode drops replies from deleted/recreated lifetimes at `warn` (`H26`) |

@@ -578,6 +578,11 @@ pub enum WorkItem {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[serde(default)]
         initial_custom_status: Option<String>,
+        /// Durable handle records carried forward from the previous execution.
+        /// Present only when non-empty.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        carried_handles: Option<Vec<crate::CarriedHandle>>,
     },
 
     /// Persistent external event raised (goes to orchestrator queue).

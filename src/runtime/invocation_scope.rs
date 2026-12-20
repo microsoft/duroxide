@@ -930,6 +930,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         );
         let mut engine = ReplayEngine::new("fenced".into(), 1, vec![event]);

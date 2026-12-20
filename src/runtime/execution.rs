@@ -9,6 +9,10 @@
 use std::sync::Arc;
 use tracing::debug;
 
+use super::handles::{
+    HandleKindSpec, HandleTable, HandleTurnTelemetry, SubOrchestrationKind, build_carry_telemetry, plan_owner_end,
+    pre_turn_handle_table_from_mgr, settled_handles_in_delta,
+};
 use super::replay_engine::{ReplayEngine, TurnResult};
 use crate::{
     Event, EventKind,
@@ -40,18 +44,20 @@ impl Runtime {
         Vec<ScheduledActivityIdentifier>,
         Result<String, String>,
     ) {
-        self.run_single_execution_scoped(
-            instance,
-            history_mgr,
-            workitem_reader,
-            execution_id,
-            worker_id,
-            handler,
-            orchestration_version,
-            kv_snapshot,
-            Default::default(),
-        )
-        .await
+        let (delta, wi, oi, ca, res, _telemetry) = self
+            .run_single_execution_scoped(
+                instance,
+                history_mgr,
+                workitem_reader,
+                execution_id,
+                worker_id,
+                handler,
+                orchestration_version,
+                kv_snapshot,
+                Default::default(),
+            )
+            .await;
+        (delta, wi, oi, ca, res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -72,6 +78,7 @@ impl Runtime {
         Vec<WorkItem>,
         Vec<ScheduledActivityIdentifier>,
         Result<String, String>,
+        HandleTurnTelemetry,
     ) {
         let orchestration_name = &workitem_reader.orchestration_name;
         debug!(instance, orchestration_name, "🚀 Starting atomic single execution");
@@ -177,6 +184,19 @@ impl Runtime {
         // Collect history delta from turn
         history_mgr.extend(turn.history_delta().to_vec());
 
+        let mut handle_telemetry = HandleTurnTelemetry {
+            unmatched_replies: turn.unmatched_handle_replies(),
+            carry: None,
+            owner_end: None,
+        };
+
+        // Explicit cancel reasons requested in this turn (reused on terminal sweep to avoid duplicates).
+        let explicit_cancel_reasons: std::collections::HashMap<&str, &str> = turn
+            .handle_cancels()
+            .iter()
+            .map(|(h, r)| (h.as_str(), r.as_str()))
+            .collect();
+
         // Nondeterminism detection is handled by ReplayEngine::execute_orchestration
 
         // Handle turn result and collect work items
@@ -225,17 +245,20 @@ impl Runtime {
                             input,
                         } => {
                             let child_full = crate::build_child_instance_id(instance, sub_instance);
+                            // TLA+: docs/formal/durable-handles/DurableHandles.tla LinkFields, OpStart
+                            let (parent_execution_id, parent_id) = turn
+                                .owned_start_wire_ids(*scheduling_event_id)
+                                .unwrap_or((execution_id, *scheduling_event_id));
                             orchestrator_items.push(WorkItem::StartOrchestration {
                                 instance: child_full,
                                 orchestration: name.clone(),
                                 input: input.clone(),
                                 version: version.clone(),
                                 parent_instance: Some(instance.to_string()),
-                                parent_id: Some(*scheduling_event_id),
-                                // Stamp the scheduling parent execution so the child's
-                                // completion/failure routes back to this exact execution,
-                                // even across continue-as-new, restarts, or other nodes.
-                                parent_execution_id: Some(execution_id),
+                                parent_id: Some(parent_id),
+                                // Stamp the scheduling parent execution (or handle seed for owned
+                                // sub-orchestrations) so the child's reply routes cleanly.
+                                parent_execution_id: Some(parent_execution_id),
                                 execution_id: crate::INITIAL_EXECUTION_ID,
                             });
                         }
@@ -261,11 +284,35 @@ impl Runtime {
                     }
                 }
 
+                // Starts precede cancels in orchestrator_items (03-runtime-design.md §4, rule H16).
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpCancel
+                for (handle_id, reason) in turn.handle_cancels() {
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                }
+
                 Ok(String::new())
             }
             TurnResult::Completed(output) => {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
+
+                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned child not settled
+                // in this turn's delta (never sending starts/cancels for same-turn detaches or
+                // settled handles), and count untaken results dropped at owner end.
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
+                let settled_delta = settled_handles_in_delta(history_mgr.delta());
+                let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+                let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
+                for (handle_id, _kind) in &owner_end.cancels {
+                    let reason = explicit_cancel_reasons
+                        .get(handle_id.as_str())
+                        .copied()
+                        .unwrap_or("parent completed")
+                        .to_string();
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
+                }
+                handle_telemetry.owner_end = Some(owner_end);
 
                 // Emit cancellation breadcrumbs BEFORE the terminal event.
                 // Terminal events (Completed/Failed/CAN) must be the last event in history.
@@ -301,6 +348,22 @@ impl Runtime {
             TurnResult::Failed(details) => {
                 // Honor detached orchestration starts at terminal state
                 enqueue_detached_from_pending(turn.pending_actions());
+
+                // Rules H4, H16, H22, H24: full owner-end sweep from durable pre-turn state.
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
+                let settled_delta = settled_handles_in_delta(history_mgr.delta());
+                let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+                let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
+                for (handle_id, _kind) in &owner_end.cancels {
+                    let reason = explicit_cancel_reasons
+                        .get(handle_id.as_str())
+                        .copied()
+                        .unwrap_or("parent failed")
+                        .to_string();
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
+                }
+                handle_telemetry.owner_end = Some(owner_end);
 
                 // Record error metric
                 match &details {
@@ -341,74 +404,198 @@ impl Runtime {
                 version,
                 unconsumed_queue_arrivals,
             } => {
-                // Carry forward unmatched persistent events to the new execution.
-                // MUST be called BEFORE emit_terminal_cancellation_breadcrumbs, which appends
-                // QueueSubscriptionCancelled events that would confuse the matching.
-                let mut unmatched = unconsumed_queue_arrivals.unwrap_or_else(|| {
-                    Self::collect_unmatched_queue_messages(history_mgr.full_history_iter(), instance)
-                });
-
-                // Emit cancellation breadcrumbs BEFORE the terminal event.
-                // Terminal events (Completed/Failed/CAN) must be the last event in history.
-                let outstanding = Self::get_outstanding_schedule_ids(history_mgr.full_history_iter());
-                Self::emit_terminal_cancellation_breadcrumbs(history_mgr, instance, execution_id, &outstanding);
-
-                // Add ContinuedAsNew terminal event last
-                let next_id = history_mgr.next_event_id();
-                history_mgr.append(Event::with_event_id(
-                    next_id,
-                    instance,
-                    execution_id,
-                    None,
-                    EventKind::OrchestrationContinuedAsNew { input: input.clone() },
-                ));
-
-                // Enforce carry-forward limit. Applied generically so future event types
-                // (not just persistent externals) are also capped.
-                if unmatched.len() > Self::MAX_CARRY_FORWARD {
-                    for (name, data) in &unmatched[Self::MAX_CARRY_FORWARD..] {
-                        tracing::warn!(
-                            instance,
-                            name,
-                            data,
-                            "Dropping carry-forward event beyond limit of {} during continue-as-new",
-                            Self::MAX_CARRY_FORWARD,
-                        );
-                    }
-                    unmatched.truncate(Self::MAX_CARRY_FORWARD);
-                }
-
-                // Compute accumulated custom status from full history for carry-forward.
-                // Scan for the last CustomStatusUpdated event in the complete history.
-                let initial_custom_status = Self::compute_accumulated_custom_status(history_mgr.full_history_iter());
-
-                // Enqueue continue as new work item with carry-forward events embedded.
-                // The orchestration dispatcher will seed these into the new execution's
-                // history before any new externally-raised events, preserving FIFO.
-                //
-                // The parent link comes from `parent_link`, not the cached history metadata:
-                // the metadata is only populated from persisted history, so it is still empty
-                // when an execution starts and continues-as-new within the same turn. The
-                // dispatcher appends OrchestrationStarted to the delta, which `extract_context`
-                // accounts for and the cached fields do not.
-                let (can_parent_instance, can_parent_execution_id, can_parent_id) = match &parent_link {
-                    Some((pinst, pexec, pid)) => (Some(pinst.clone()), *pexec, Some(*pid)),
-                    None => (None, None, None),
+                // Rules H18-H20: compute the carried list from the full execution history
+                // (including replies admitted in this rollover batch) and check both hard caps
+                // BEFORE publishing any rollover or newly detached child starts.
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla CarryOf
+                let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+                let carried_handles = final_table.to_carried_handles();
+                let carried_bytes = if carried_handles.is_empty() {
+                    0
+                } else {
+                    serde_json::to_vec(&carried_handles).map(|v| v.len()).unwrap_or(0)
                 };
 
-                orchestrator_items.push(WorkItem::ContinueAsNew {
-                    instance: instance.to_string(),
-                    orchestration: orchestration_name.to_string(),
-                    input: input.clone(),
-                    version: version.clone(),
-                    parent_instance: can_parent_instance,
-                    parent_id: can_parent_id,
-                    parent_execution_id: can_parent_execution_id,
-                    carry_forward_events: unmatched,
-                    initial_custom_status,
-                });
+                if carried_handles.len() > super::limits::MAX_CARRIED_HANDLES
+                    || carried_bytes > super::limits::MAX_CARRIED_HANDLES_BYTES
+                {
+                    let cap_msg = if carried_handles.len() > super::limits::MAX_CARRIED_HANDLES {
+                        format!(
+                            "carried durable handles count ({}) exceeds limit ({})",
+                            carried_handles.len(),
+                            super::limits::MAX_CARRIED_HANDLES
+                        )
+                    } else {
+                        format!(
+                            "carried durable handles encoded size ({} bytes) exceeds limit ({} bytes)",
+                            carried_bytes,
+                            super::limits::MAX_CARRIED_HANDLES_BYTES
+                        )
+                    };
+                    let details = crate::ErrorDetails::Application {
+                        kind: crate::AppErrorKind::OrchestrationFailed,
+                        message: cap_msg,
+                        retryable: false,
+                    };
 
-                Ok("continued as new".to_string())
+                    handle_telemetry.carry = Some(build_carry_telemetry(
+                        &carried_handles,
+                        carried_bytes,
+                        execution_id,
+                        true,
+                    ));
+
+                    // Honor detached orchestration starts at terminal state, do NOT send newly
+                    // detached owned child starts, and cancel every pre-turn Running owned child
+                    // not settled in this turn's delta (rule H20, H22, H23).
+                    // TLA+: docs/formal/durable-handles/DurableHandles.tla EndCancel
+                    enqueue_detached_from_pending(turn.pending_actions());
+                    let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
+                    let settled_delta = settled_handles_in_delta(history_mgr.delta());
+                    let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
+                    for (handle_id, _kind) in &owner_end.cancels {
+                        let reason = explicit_cancel_reasons
+                            .get(handle_id.as_str())
+                            .copied()
+                            .unwrap_or("parent failed")
+                            .to_string();
+                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason));
+                    }
+                    handle_telemetry.owner_end = Some(owner_end);
+
+                    self.record_orchestration_application_error();
+
+                    let outstanding = Self::get_outstanding_schedule_ids(history_mgr.full_history_iter());
+                    Self::emit_terminal_cancellation_breadcrumbs(history_mgr, instance, execution_id, &outstanding);
+                    history_mgr.append_failed(instance, execution_id, details.clone());
+
+                    if let Some((parent_instance, parent_execution_id, parent_id)) = parent_link {
+                        tracing::debug!(
+                            target = "duroxide::runtime::execution",
+                            instance = %instance,
+                            parent_instance = %parent_instance,
+                            parent_id = %parent_id,
+                            "Enqueue SubOrchFailed to parent (carried handle cap violation)"
+                        );
+                        let parent_execution_id = self
+                            .resolve_parent_execution_id(&parent_instance, parent_execution_id)
+                            .await;
+                        orchestrator_items.push(WorkItem::SubOrchFailed {
+                            parent_instance: parent_instance.clone(),
+                            parent_execution_id,
+                            parent_id,
+                            details: details.clone(),
+                        });
+                    }
+
+                    Err(details.display_message())
+                } else {
+                    if !carried_handles.is_empty() {
+                        handle_telemetry.carry = Some(build_carry_telemetry(
+                            &carried_handles,
+                            carried_bytes,
+                            execution_id,
+                            false,
+                        ));
+                    }
+
+                    // Carry forward unmatched persistent events to the new execution.
+                    // MUST be called BEFORE emit_terminal_cancellation_breadcrumbs, which appends
+                    // QueueSubscriptionCancelled events that would confuse the matching.
+                    let mut unmatched = unconsumed_queue_arrivals.unwrap_or_else(|| {
+                        Self::collect_unmatched_queue_messages(history_mgr.full_history_iter(), instance)
+                    });
+
+                    // Emit cancellation breadcrumbs BEFORE the terminal event.
+                    // Terminal events (Completed/Failed/CAN) must be the last event in history.
+                    let outstanding = Self::get_outstanding_schedule_ids(history_mgr.full_history_iter());
+                    Self::emit_terminal_cancellation_breadcrumbs(history_mgr, instance, execution_id, &outstanding);
+
+                    // Add ContinuedAsNew terminal event last
+                    let next_id = history_mgr.next_event_id();
+                    history_mgr.append(Event::with_event_id(
+                        next_id,
+                        instance,
+                        execution_id,
+                        None,
+                        EventKind::OrchestrationContinuedAsNew { input: input.clone() },
+                    ));
+
+                    // Enforce carry-forward limit. Applied generically so future event types
+                    // (not just persistent externals) are also capped.
+                    if unmatched.len() > Self::MAX_CARRY_FORWARD {
+                        for (name, data) in &unmatched[Self::MAX_CARRY_FORWARD..] {
+                            tracing::warn!(
+                                instance,
+                                name,
+                                data,
+                                "Dropping carry-forward event beyond limit of {} during continue-as-new",
+                                Self::MAX_CARRY_FORWARD,
+                            );
+                        }
+                        unmatched.truncate(Self::MAX_CARRY_FORWARD);
+                    }
+
+                    // Compute accumulated custom status from full history for carry-forward.
+                    // Scan for the last CustomStatusUpdated event in the complete history.
+                    let initial_custom_status =
+                        Self::compute_accumulated_custom_status(history_mgr.full_history_iter());
+
+                    let (can_parent_instance, can_parent_execution_id, can_parent_id) = match &parent_link {
+                        Some((pinst, pexec, pid)) => (Some(pinst.clone()), *pexec, Some(*pid)),
+                        None => (None, None, None),
+                    };
+
+                    // Rule H3: send starts of owned operations detached in a rollover turn,
+                    // followed by any explicit handle cancels (rule H16). Ordinary schedules
+                    // remain unsent on ContinueAsNew (rule H34).
+                    // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, OpCancel
+                    for action in turn.pending_actions() {
+                        if let crate::Action::StartSubOrchestration {
+                            scheduling_event_id,
+                            name,
+                            version,
+                            instance: sub_instance,
+                            input: child_input,
+                        } = action
+                            && let Some((parent_execution_id, parent_id)) =
+                                turn.owned_start_wire_ids(*scheduling_event_id)
+                        {
+                            orchestrator_items.push(WorkItem::StartOrchestration {
+                                instance: crate::build_child_instance_id(instance, sub_instance),
+                                orchestration: name.clone(),
+                                input: child_input.clone(),
+                                version: version.clone(),
+                                parent_instance: Some(instance.to_string()),
+                                parent_id: Some(parent_id),
+                                parent_execution_id: Some(parent_execution_id),
+                                execution_id: crate::INITIAL_EXECUTION_ID,
+                            });
+                        }
+                    }
+                    for (handle_id, reason) in turn.handle_cancels() {
+                        orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, reason.clone()));
+                    }
+
+                    orchestrator_items.push(WorkItem::ContinueAsNew {
+                        instance: instance.to_string(),
+                        orchestration: orchestration_name.to_string(),
+                        input: input.clone(),
+                        version: version.clone(),
+                        parent_instance: can_parent_instance,
+                        parent_id: can_parent_id,
+                        parent_execution_id: can_parent_execution_id,
+                        carry_forward_events: unmatched,
+                        initial_custom_status,
+                        carried_handles: if carried_handles.is_empty() {
+                            None
+                        } else {
+                            Some(carried_handles)
+                        },
+                    });
+
+                    Ok("continued as new".to_string())
+                }
             }
             TurnResult::Cancelled(reason) => {
                 let details = crate::ErrorDetails::Application {
@@ -430,6 +617,23 @@ impl Runtime {
                         reason: "parent canceled".to_string(),
                     });
                 }
+
+                // Rules H4, H16, H22, H24: cancel every pre-turn Running owned child not settled
+                // in this turn's delta, and count untaken results dropped at owner end.
+                // TLA+: docs/formal/durable-handles/DurableHandles.tla OpStart, EndCancel
+                let pre_turn = pre_turn_handle_table_from_mgr(history_mgr, persisted_len);
+                let settled_delta = settled_handles_in_delta(history_mgr.delta());
+                let final_table = HandleTable::fold_history(history_mgr.full_history_iter());
+                let owner_end = plan_owner_end(&pre_turn, &final_table, &settled_delta);
+                for (handle_id, _kind) in &owner_end.cancels {
+                    let cancel_reason = explicit_cancel_reasons
+                        .get(handle_id.as_str())
+                        .copied()
+                        .unwrap_or("parent canceled")
+                        .to_string();
+                    orchestrator_items.push(SubOrchestrationKind.build_cancel_work_item(handle_id, cancel_reason));
+                }
+                handle_telemetry.owner_end = Some(owner_end);
 
                 // Notify parent if this is a sub-orchestration
                 if let Some((parent_instance, parent_execution_id, parent_id)) = parent_link {
@@ -464,6 +668,7 @@ impl Runtime {
             orchestrator_items,
             cancelled_activities,
             result,
+            handle_telemetry,
         )
     }
 
@@ -603,8 +808,12 @@ impl Runtime {
                     }
                 }
 
-                // Sub-orchestrations
-                EventKind::SubOrchestrationScheduled { instance: child, .. } => {
+                // Sub-orchestrations (ordinary only; owned handles are excluded from ordinary cleanup, 03-runtime-design.md §3.3)
+                EventKind::SubOrchestrationScheduled {
+                    instance: child,
+                    handle: None,
+                    ..
+                } => {
                     scheduled_sub_orchs.push((e.event_id(), child.clone()));
                 }
                 EventKind::SubOrchestrationCompleted { .. } | EventKind::SubOrchestrationFailed { .. } => {
@@ -1066,6 +1275,7 @@ mod tests {
                 name: "child".to_string(),
                 instance: child.to_string(),
                 input: "{}".to_string(),
+                handle: None,
             },
         )
     }

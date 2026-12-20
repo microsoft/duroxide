@@ -685,6 +685,9 @@ impl SqliteProvider {
                 EventKind::SubOrchestrationCompleted { .. } => "SubOrchestrationCompleted",
                 EventKind::SubOrchestrationFailed { .. } => "SubOrchestrationFailed",
                 EventKind::SubOrchestrationCancelRequested { .. } => "SubOrchestrationCancelRequested",
+                EventKind::HandleSettled { .. } => "HandleSettled",
+                EventKind::HandleCancelRequested { .. } => "HandleCancelRequested",
+                EventKind::HandleReleased { .. } => "HandleReleased",
                 EventKind::OrchestrationCancelRequested { .. } => "OrchestrationCancelRequested",
                 EventKind::ExternalSubscribedCancelled { .. } => "ExternalSubscribedCancelled",
                 EventKind::QueueSubscribed { .. } => "ExternalSubscribedPersistent",
@@ -3468,6 +3471,7 @@ mod tests {
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 )],
                 vec![],
@@ -3559,6 +3563,7 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
             },
         )];
 
@@ -3630,6 +3635,7 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
                 },
             ),
             Event::with_event_id(
@@ -4267,6 +4273,7 @@ mod tests {
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
                     },
                 )],
                 vec![],
