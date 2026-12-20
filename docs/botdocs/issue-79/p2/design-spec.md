@@ -1,6 +1,6 @@
 # Issue 79 Part 2: Replay Poll Rule (`H30`) and Version Switch
 
-**Status:** Design specification (`p2`, stacked on `waldemort/issue-79-p1` at `b0764f7a`, PR #92)
+**Status:** Design specification (`p2`, based on `main` at `b8f699e7` after PR #92 merged)
 **Issue:** `microsoft/duroxide#79` (Part 2 of durable handles) · **Branch:** `waldemort/issue-79-p2`
 
 ---
@@ -9,88 +9,157 @@
 
 Today, replay polls orchestration code right after each queue subscription event, even when the original poll emitted more commands in the same group.
 That extra mid-group poll lets a ready branch run earlier on replay than on the first run, causing nondeterminism errors or silent wrong values.
+It needs a narrow shape: one poll creates two or more queue listeners while their messages are already waiting. Section (c) gives the conditions.
 This change makes replay poll only after each whole command group is matched, gated to executions starting on version `0.4.0` or later.
 
 ---
 
 ## (b) Background
 
-The replay engine drives one orchestration turn from persisted history and incoming completions.
-The orchestration dispatcher calls the engine on every turn to replay past events, match emitted commands, and advance new work.
+The replay engine runs one orchestration turn. It replays stored history into the user code, then records the new commands that the code emits. A queue listener is the future that `dequeue_event` returns.
 
 | Name | Meaning |
 |---|---|
-| Command group | All recorded commands that one poll of user code emits before yielding. |
-| `emitted_actions` | Queue of commands emitted by the last poll, popped one by one during replay. |
-| `must_poll` | Flag telling the replay loop to poll user code before applying the next event. |
-| `ReplayPollPolicy` | Per-execution replay poll mode: `Legacy` (pre-`0.4.0`) or `GroupBoundary` (`0.4.0`+). |
-| `REPLAY_POLL_GROUP_SINCE` | Semantic threshold constant (`0.4.0`) checked against the start event version stamp. |
+| Listener | The future from `dequeue_event`. It records a subscribe command when it is created. It is ready only after replay connects it to a stored event and a message is waiting. |
+| Command group | All commands that one poll of the user code emits before it yields. |
+| `emitted_actions` | Commands from the last poll that replay has not yet matched to stored history. |
+| `must_poll` | Flag. When it is true, replay polls the user code before it applies the next stored event. |
+| `ReplayPollPolicy` | Per-execution poll mode. `Legacy` before `0.4.0`, `GroupBoundary` from `0.4.0`, chosen by `REPLAY_POLL_GROUP_SINCE`. |
 
 ---
 
 ## (c) Repro
 
-Orchestration `"Case1Orch"` waits on a 2-second timer while queue messages `"A"="va"` and `"B"="vb"` arrive before the timer fires.
-After the timer fires, it creates `b = dequeue_event("B")`, then `a = dequeue_event("A")`, and runs `select2(a, b)`.
-On the live turn, `"A"` wins, schedules activity `"GotA"`, and records a cancellation breadcrumb for the dropped `"B"` future.
-When `"GotA"` completes on the next turn, the caller observes `Failed(Nondeterminism)` with a schedule mismatch (`GotB` vs `GotA`).
+The bug needs three conditions together:
 
-| Step | What happens | `emitted_actions` and state after step |
-|---:|---|---|
-| Live 1 | Timer fires (`#5`) after `#3 QueueEventDelivered("A")` and `#4 QueueEventDelivered("B")`. Poll emits `Dequeue("B")` then `Dequeue("A")`. | Group `[Dequeue("B"), Dequeue("A")]` is recorded as `#6`, `#7`. |
-| Live 2 | Engine binds both `#6 QueueSubscribed("B")` and `#7 QueueSubscribed("A")`, then polls again. | Both queues are bound and ready. `select2(a, b)` polls `a` first. `"A"` wins. `#8 ActivityScheduled("GotA")` and `#9 QueueSubscriptionCancelled(src=6, "dropped_future")` commit. |
-| Replay 1 | Turn 2 starts with `#10 ActivityCompleted(src=8, "a")`. After `#5 TimerFired`, replay polls user code. | `emitted_actions = [Dequeue("B"), Dequeue("A")]`. `must_poll = false`. |
-| Replay 2 | Replay applies `#6 QueueSubscribed("B")`, binds `"B"`, and sets `must_poll = true`. | `emitted_actions = [Dequeue("A")]`. `"B"` is bound; `"A"` is not bound. |
-| Replay 3 | Before `#7 QueueSubscribed("A")`, replay polls because `must_poll` is true. | Only `"B"` is ready. `select2(a, b)` picks `"B"` and emits `CallActivity("GotB")`. |
-| Replay 4 | Replay matches `#7` (`Dequeue("A")`), then compares `#8 ActivityScheduled("GotA")` against `CallActivity("GotB")` (before `#9` and `#10`). | Engine returns `Failed(Nondeterminism)` (wrong). |
+1. One poll of the code creates two or more queue listeners before it yields.
+2. Messages for both queues are already waiting when the listeners are created.
+3. The code's result depends on which listener is connected first. In this repro, a race prefers the listener that was created second.
 
-In a second variant (`SilentFlag`), branch 1 of `join2` awaits `"B"` and sets an in-memory flag, while branch 2 awaits `"A"` and reads it.
-The live turn returns `"seen=true"`.
-With `"A"` created first, replay polls after `QueueSubscribed("A")` and silently returns `"seen=false"` with no error.
+If a message arrives after its listener is connected, the message's own stored event triggers the poll. The first run and replay both poll at that event, so condition 2 is necessary.
+
+An orchestration that waits on one listener at a time is not affected. This holds even when it races that listener against a new timer, activity or sub-orchestration. Each of those becomes ready only at its completion event, which comes later in history.
+
+### The orchestration
+
+```rust
+ctx.schedule_timer(Duration::from_secs(2)).await;
+let b = ctx.dequeue_event("B"); // subscribe command 1
+let a = ctx.dequeue_event("A"); // subscribe command 2
+let which = match ctx.select2(a, b).await {
+    Either2::First(_) => "GotA",
+    Either2::Second(_) => "GotB",
+};
+ctx.schedule_activity(which, "").await
+```
+
+During the 2-second sleep, the client enqueues `A = "va"` and then `B = "vb"`.
+
+### The stored history
+
+The published `duroxide` 0.2.1 crate recorded this history in `tests/fixtures/replay_poll_rule_0_2_1.json`. The stored type is the serialized name. The `EventKind` variant in code is in parentheses.
+
+| # | Stored type | Turn | Content |
+|---:|---|---:|---|
+| 1 | `OrchestrationStarted` | 1 | Version `0.2.1` |
+| 2 | `TimerCreated` | 1 | 2-second timer |
+| 3 | `ExternalEventPersistent` (`QueueEventDelivered`) | 2 | `A = "va"` |
+| 4 | `ExternalEventPersistent` (`QueueEventDelivered`) | 2 | `B = "vb"` |
+| 5 | `TimerFired`, source 2 | 3 | |
+| 6 | `ExternalSubscribedPersistent` (`QueueSubscribed`) | 3 | Listener `B` |
+| 7 | `ExternalSubscribedPersistent` (`QueueSubscribed`) | 3 | Listener `A` |
+| 8 | `ActivityScheduled` | 3 | `GotA` |
+| 9 | `ExternalSubscribedPersistentCancelled`, source 6 | 3 | Listener `B` dropped by the race |
+
+Turn 4 starts when the `GotA` result arrives.
+
+### Turn 3: the first run past the timer
+
+Events 1 to 4 replay from storage. Event 5 is new.
+
+| Step | Runtime | Code | State after the step |
+|---:|---|---|---|
+| 3.1 | Replays events 1 to 4. | Waits on the timer. | Messages `A` and `B` are buffered. No listener exists. |
+| 3.2 | Applies new event 5, then polls the code. | The timer is done. The code creates listener `B`, then listener `A`. Neither is connected, so `select2` waits. | `emitted_actions` holds `[B, A]`. |
+| 3.3 | Converts both commands in one step to events 6 and 7. It connects both listeners. | | Both listeners are connected. Each has a message. |
+| 3.4 | Polls the code again. | `select2` checks `a` first. It is ready with `"va"`, so `a` wins and `b` is dropped. The code schedules `GotA`. | New events 8 (`GotA`) and 9 (`B` cancelled). |
+| 3.5 | Commits events 5 to 9. | | |
+
+### Turn 4: replay after `GotA` completes
+
+Events 1 to 9 replay from storage. The `ActivityCompleted` result for event 8 is new.
+
+| Step | Next stored event | Poll first? | Code | After the event |
+|---:|---|---|---|---|
+| 4.1 | 1 | Yes, first poll of the turn | Creates the timer command and waits. | |
+| 4.2 | 2 `TimerCreated` | No | | The timer command matches. |
+| 4.3 | 3 message `A` | No | | `A` is buffered. `must_poll` is true. |
+| 4.4 | 4 message `B` | Yes | Still waits on the timer. | `B` is buffered. `must_poll` is true. |
+| 4.5 | 5 `TimerFired` | Yes | Still waits. This event delivers the timer after the poll. | The timer is delivered. `must_poll` is true. |
+| 4.6 | 6 listener `B` | Yes | The timer is done. The code creates listener `B`, then `A`. Neither is connected, so it waits. | Command `B` matches event 6. `B` is connected and gets `"vb"`. The `Legacy` rule sets `must_poll`. `emitted_actions` holds `[A]`. |
+| 4.7 | 7 listener `A` | **Yes. Turn 3 never polled here.** | `select2` checks `a`, which is not connected yet. It checks `b`, which is ready. **`b` wins.** The code schedules **`GotB`**. | Command `A` matches event 7. `emitted_actions` holds `[GotB]`. |
+| 4.8 | 8 `ActivityScheduled` (`GotA`) | Yes | Waits on `GotB`. | Replay compares `GotB` with `GotA`. **The orchestration fails.** |
+
+Published 0.2.1 recorded this failure:
+
+```text
+Nondeterminism: schedule mismatch: action=CallActivity { .. name: "GotB" .. } vs event=ActivityScheduled { name: "GotA" .. }
+```
+
+Turn 3 polled the code once, after it connected both listeners. Turn 4 polled the code between connecting `B` and `A`, in step 4.7.
+
+**Second shape (`SilentFlag`).** The code creates listener `A`, then `B`. Branch 1 of `join2` awaits `B` and sets an in-memory flag. Branch 2 awaits `A` and reads the flag. On the first run both listeners are connected together, so branch 2 reads `true`. A 150 ms timer follows, so the orchestration completes on a later turn. That turn's replay polls after listener `A` connects, and branch 2 reads `false`. Published 0.2.1 completed with `"seen=false"` and no error.
 
 ---
 
 ## (d) Why It Happens
 
-On a live turn, the engine converts and binds every command from one poll as a single group before polling user code again.
-On replay, the engine matches that group one history event at a time.
-Today, the `QueueSubscribed` handler sets `must_poll = true` unconditionally after binding that single subscription, while other recorded commands never set `must_poll = true`.
+Three facts about today's engine combine to cause the bug. Pinned lines are in **Source References**.
+
+| Fact | Detail |
+|---|---|
+| Listeners record at creation | `dequeue_event` emits its subscribe command when it is called, not when it is polled. Its future is ready only after replay connects it and a message waits. |
+| The first run converts a whole group | After a poll, the live turn converts every emitted command, connects every listener and then polls again in the quiescence loop. |
+| Replay applies one event at a time | Before each stored event, replay polls if `must_poll` is true. The `QueueSubscribed` arm sets `must_poll` unconditionally after it connects one listener. |
 
 This causes two opposite divergences from the first run:
 
-1. **Mid-group poll:** If a poll emitted `[Dequeue("B"), Dequeue("A")]`, replay polls after `"B"` while `"A"` is still unbound.
-2. **Missing group-boundary poll:** A poll can emit non-queue commands (activity, status, or key-value write) while setting an in-memory flag for another branch.
-   The live quiescence loop polls again after converting that group.
-   Legacy replay skips that poll until the next completion event.
-
-Pinned line references for these code paths appear in the **Source References** table below.
+1. **Mid-group poll:** A poll that emitted `[Dequeue("B"), Dequeue("A")]` is polled again after `B` connects and while `A` is still unconnected. This is step 4.7 above.
+2. **Missing group-boundary poll:** A poll can emit non-queue commands while it sets an in-memory flag for another branch. Examples are an activity, a status write or a key-value write. The live quiescence loop polls again after it converts that group. Legacy replay skips that poll until the next completion event.
 
 ---
 
 ## (e) The Fix
 
-Under `ReplayPollPolicy::GroupBoundary` (rule `H30`), replay sets `must_poll = true` after matching any recorded command only when `emitted_actions` becomes empty.
-Replay never polls while commands from the same group remain unmatched.
-Completion events still set `must_poll = true`, and cancellation breadcrumbs still do not.
+Under `ReplayPollPolicy::GroupBoundary` (rule `H30`), replay sets `must_poll` after it matches a recorded command only when `emitted_actions` becomes empty. Replay never polls while commands from the same group remain unmatched. Completion and message events still set `must_poll`. Cancellation breadcrumbs still do not.
 
-### Same Repro Under Rule `H30`
+### The same orchestration started on `0.4.0`
 
-| Step | What happens | `emitted_actions` and state after step |
-|---:|---|---|
-| Replay 1 | Turn 2 starts with `#10 ActivityCompleted(src=8, "a")`. After `#5 TimerFired`, replay polls user code. | `emitted_actions = [Dequeue("B"), Dequeue("A")]`. `must_poll = false`. |
-| Replay 2 | **Differs:** Replay applies `#6 QueueSubscribed("B")` and binds `"B"`. Because `emitted_actions` is not empty, `must_poll` stays `false`. | `emitted_actions = [Dequeue("A")]`. `must_poll = false`. |
-| Replay 3 | **Differs:** Replay skips polling and applies `#7 QueueSubscribed("A")`, binding `"A"`. Now `emitted_actions` is empty, so `must_poll` becomes `true`. | `emitted_actions = []`. Both `"A"` and `"B"` are bound. `must_poll = true`. |
-| Replay 4 | Before `#8 ActivityScheduled("GotA")`, replay polls user code. `select2(a, b)` polls `a` first; `"A"` wins and emits `CallActivity("GotA")`. | `#8` matches `CallActivity("GotA")`. `#9 QueueSubscriptionCancelled(src=6)` leaves `must_poll` false. `#10` delivers `"a"`. Execution returns `Completed("a")` (right). |
+The history has the same shape, but event 1 carries version `0.4.0`. Turn 3 runs exactly as before and records `GotA`. Turn 4 replays with the new rule:
+
+| Step | Next stored event | Poll first? | Code | After the event |
+|---:|---|---|---|---|
+| 4.1 | 1 | Yes, first poll of the turn | Creates the timer command and waits. | |
+| 4.2 | 2 `TimerCreated` | No | | The timer command matches. `emitted_actions` is empty, so `must_poll` is true. |
+| 4.3 | 3 message `A` | Yes | Still waits on the timer. | `A` is buffered. `must_poll` is true. |
+| 4.4 | 4 message `B` | Yes | Still waits on the timer. | `B` is buffered. `must_poll` is true. |
+| 4.5 | 5 `TimerFired` | Yes | Still waits. This event delivers the timer after the poll. | The timer is delivered. `must_poll` is true. |
+| 4.6 | 6 listener `B` | Yes | The timer is done. The code creates listener `B`, then `A`. Neither is connected, so it waits. | Command `B` matches event 6. **`emitted_actions` still holds `[A]`, so `must_poll` stays false.** |
+| 4.7 | 7 listener `A` | **No** | | Command `A` matches event 7. Both listeners are connected. `emitted_actions` is empty, so `must_poll` is true. |
+| 4.8 | 8 `ActivityScheduled` (`GotA`) | Yes | `select2` checks `a`, which is ready, so **`a` wins**. `b` is dropped. The code schedules **`GotA`**. | `GotA` matches event 8. `emitted_actions` is empty, so `must_poll` is true. |
+| 4.9 | 9 listener `B` cancelled | Yes | Waits on `GotA`. | The breadcrumb marks `B` cancelled. It does not set `must_poll`. |
+| 4.10 | New `ActivityCompleted` for event 8 | No | | The result `"a"` is delivered. `must_poll` is true. |
+| 4.11 | End of history | Yes | The activity returns `"a"`, and the orchestration returns it. | **Completed with `"a"`.** |
 
 ### Version Switch Trace (Legacy Execution)
 
-An execution whose `#1 OrchestrationStarted` carries a version below `0.4.0` (such as `"0.3.0"` or `"0.2.1"`) selects `ReplayPollPolicy::Legacy`.
+An execution whose event 1 carries a version below `0.4.0`, such as `"0.3.0"` or `"0.2.1"`, selects `ReplayPollPolicy::Legacy`. The recorded 0.2.1 history above therefore still fails after this change, as it does today. The test `old_execution_keeps_todays_poll_points` pins that result.
 
 | Step | What happens | Policy and result |
 |---:|---|---|
-| 1 | Engine parses `working_history[0].duroxide_version` (`"0.2.1"` or `"0.3.0"`). | Version `< 0.4.0` selects `ReplayPollPolicy::Legacy`. |
-| 2 | Replay applies `#6 QueueSubscribed("B")` with `Dequeue("A")` still in `emitted_actions`. | `Legacy` sets `must_poll = true` immediately, matching pre-`0.4.0` poll points. |
-| 3 | Invalid or prerelease stamps (`""`, `"not-semver"`, `"0.4.0-rc.1"`) also select `Legacy` (with a warning for invalid semver). | Existing recorded histories replay identically. |
+| 1 | The engine parses `working_history[0].duroxide_version`, for example `"0.2.1"` or `"0.3.0"`. | A version below `0.4.0` selects `ReplayPollPolicy::Legacy`. |
+| 2 | Replay applies event 6 (listener `B`) while `Dequeue("A")` remains in `emitted_actions`. | `Legacy` sets `must_poll` at once, as before `0.4.0`. |
+| 3 | Invalid or prerelease stamps (`""`, `"not-semver"`, `"0.4.0-rc.1"`) also select `Legacy`. An invalid stamp logs a warning. | Existing recorded histories replay as they do today. |
 
 ### Group-Boundary Poll Flow
 
@@ -194,7 +263,7 @@ No new public API, event variant, wire field, CLI flag, runtime option, or store
 
 ## Source References
 
-| Claim | Pinned file and lines (`waldemort/issue-79-p1` at `b0764f7a`) |
+| Claim | Pinned file and lines (`main` at `b8f699e7`, same tree as `b0764f7a`) |
 |---|---|
 | `RACE_CANCELLATION_FIX_SINCE` threshold precedent | `src/runtime/replay_engine.rs:21-22`, `src/runtime/replay_engine.rs:579-594` |
 | Replay loop, `must_poll`, and post-loop poll | `src/runtime/replay_engine.rs:637-696` |
