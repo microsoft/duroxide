@@ -21,7 +21,7 @@ SQLite does the same three things in one write transaction.
 | Former owner starts an item after a takeover | No. | No. | No. | Yes, after a stall between the two steps. |
 | Former owner finishes an item it already locked | Yes. | Yes. | Yes. | Yes. |
 | Ack checks the session owner | No. | No. | No. | No. |
-| Clock that decides expiry | The process clock. | The calling node's clock. | Cosmos DB server timestamps plus elapsed time. | The same as strict. |
+| Clock that decides expiry | The process clock. | The calling node's clock. | The calling node's clock. | The same as strict. |
 
 The strict design matches the SQL columns. Lease only saves the session-lock write, but it gives up the third row.
 

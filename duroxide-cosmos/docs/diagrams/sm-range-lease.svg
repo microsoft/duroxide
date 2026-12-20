@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 492" width="560" role="img" aria-label="State diagram of a feed-range lease. States: Not owned, Owned, Expired and Retired. A new lease starts as Not owned. A node acquires it. The owner renews it, another node can take it for balance, and the owner can release it. Without renewal it expires and another node takes it. A split retires the lease from any state.">
+  <rect width="560" height="492" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
+    <text x="16" y="30" font-size="16" font-weight="bold">Feed-range lease</text>
+    <path d="M257 134 V173" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M251 171 L257 182 L263 171 Z" fill="#79c0ff"/>
+    <circle cx="257" cy="158" r="11" fill="#79c0ff"/><text x="257" y="162.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">2</text>
+    <path d="M303 182 V143" stroke="#ffa657" stroke-width="2" fill="none"/><path d="M297 145 L303 134 L309 145 Z" fill="#ffa657"/>
+    <circle cx="303" cy="158" r="11" fill="#ffa657"/><text x="303" y="162.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">5</text>
+    <path d="M257 238 V277" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M251 275 L257 286 L263 275 Z" fill="#79c0ff"/>
+    <circle cx="257" cy="262" r="11" fill="#79c0ff"/><text x="257" y="266.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">6</text>
+    <path d="M303 286 V247" stroke="#ffa657" stroke-width="2" fill="none"/><path d="M297 249 L303 238 L309 249 Z" fill="#ffa657"/>
+    <circle cx="303" cy="262" r="11" fill="#ffa657"/><text x="303" y="266.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">7</text>
+    <path d="M280 342 V381" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M274 379 L280 390 L286 379 Z" fill="#79c0ff"/>
+    <circle cx="280" cy="366" r="11" fill="#79c0ff"/><text x="280" y="370.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">8</text>
+    <path d="M380 196 H406 V404 H391" stroke="#79c0ff" stroke-width="2" fill="none"/>
+    <path d="M392 398 L380 404 L392 410 Z" fill="#79c0ff"/>
+    <circle cx="406" cy="300" r="11" fill="#79c0ff"/><text x="406" y="304.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">8</text>
+    <path d="M380 92 H435 V418 H391" stroke="#79c0ff" stroke-width="2" fill="none"/>
+    <path d="M392 412 L380 418 L392 424 Z" fill="#79c0ff"/>
+    <circle cx="435" cy="255" r="11" fill="#79c0ff"/><text x="435" y="259.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">8</text>
+    <rect x="180" y="78" width="200" height="56" rx="9" fill="#161b22" stroke="#8b949e" stroke-width="1.6"/>
+    <text x="280" y="102" text-anchor="middle" font-size="16" font-weight="bold" fill="#c9d5e1">Not owned</text>
+    <text x="280" y="122" text-anchor="middle" font-size="14" fill="#e6edf3">no owner recorded</text>
+    <path d="M198 64 V69" stroke="#83dfb9" stroke-width="2"/><path d="M192 68 L198 78 L204 68 Z" fill="#83dfb9"/>
+    <circle cx="198" cy="54" r="11" fill="#83dfb9"/><text x="198" y="58.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">1</text>
+    <rect x="180" y="182" width="200" height="56" rx="9" fill="#302315" stroke="#ffa657" stroke-width="1.6"/>
+    <text x="240" y="206" text-anchor="middle" font-size="16" font-weight="bold" fill="#fed7aa">Owned</text>
+    <text x="240" y="226" text-anchor="middle" font-size="14" fill="#e6edf3">owner and expiry</text>
+    <path d="M367 200 A15 15 0 1 0 370 215" stroke="#83dfb9" stroke-width="2" fill="none"/><path d="M364 213 L373 219 L375 209 Z" fill="#83dfb9"/>
+    <circle cx="356" cy="210" r="11" fill="#83dfb9"/><text x="356" y="214.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">3</text>
+    <path d="M331 200 A15 15 0 1 0 334 215" stroke="#83dfb9" stroke-width="2" fill="none"/><path d="M328 213 L337 219 L339 209 Z" fill="#83dfb9"/>
+    <circle cx="320" cy="210" r="11" fill="#83dfb9"/><text x="320" y="214.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">4</text>
+    <rect x="180" y="286" width="200" height="56" rx="9" fill="#11253a" stroke="#79c0ff" stroke-width="1.6"/>
+    <text x="280" y="310" text-anchor="middle" font-size="16" font-weight="bold" fill="#b4d7fb">Expired</text>
+    <text x="280" y="330" text-anchor="middle" font-size="14" fill="#e6edf3">owner stopped renewing</text>
+    <rect x="180" y="390" width="200" height="56" rx="9" fill="#161b22" stroke="#8b949e" stroke-width="1.6"/>
+    <rect x="184" y="394" width="192" height="48" rx="6" fill="none" stroke="#8b949e" stroke-width="1"/>
+    <text x="280" y="414" text-anchor="middle" font-size="16" font-weight="bold" fill="#c9d5e1">Retired</text>
+    <text x="280" y="434" text-anchor="middle" font-size="14" fill="#e6edf3">the range was split</text>
+    <text x="280" y="476" text-anchor="middle" font-size="14" fill="#b9c8da">Numbers refer to the transition table.</text>
+  </g>
+</svg>

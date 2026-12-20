@@ -135,7 +135,7 @@ Most provider calls touch one logical partition. Activities, timers, external ev
 
 For writes to Cosmos DB, the ETag acts as the fencing token. If another worker locked the document after an expiry, the ETag differs and the whole batch fails. The provider also rejects a call that it sees after the expiry. If nobody took the lock, a call already in flight can still commit. That is safe, because no other worker ran the item. Renewal is another conditional write. The provider keeps the current ETag for each lock token it issued.
 
-Lock and lease times derive from Cosmos DB's server timestamps plus local elapsed time. Node wall clocks need not agree.
+Lock and lease expiry uses each node's clock, as in the PostgreSQL provider. Clock skew can cause an early takeover, never a double commit. The ETag check rejects the earlier holder's write.
 
 The trace below follows one activity call. `order-42` asks the warehouse to reserve a lamp.
 

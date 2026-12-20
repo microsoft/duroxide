@@ -11,13 +11,13 @@ Read the high-level design first. The detailed specifications then define the st
 | 00 | [Layout and extraction](00-layout-and-extraction.md) | Folder layout, the `cosmos` feature and the move to a separate repository. | Written |
 | 01 | [High-level design](01-high-level-design.md) | Architecture, data placement, the main paths, cost and open decisions. | Written, revision 3 |
 | 02 | [Session affinity comparison](02-session-affinity-comparison.md) | The session takeover race in SQLite, PostgreSQL and this design. | Written |
-| 10 | Data model | Containers, document types, IDs, indexes and expiry. | Planned |
-| 11 | Leases and locks | The lease protocol, the four kinds of ownership and the ownership check of each storage operation. | Planned |
-| 12 | Orchestration turn | Enqueue, fetch, ack, renew and abandon for orchestrations. | Planned |
-| 13 | Activities and sessions | The worker queue, cancellation and strict session affinity. | Planned |
-| 14 | Work discovery | Partition manager, change feed readers, ready queues, timers, range scan and forwarding. | Planned |
-| 15 | Cross-partition messaging | Outbox, delivery records, ordering and retention. | Planned |
-| 16 | Management and deletion | Status reads, pruning, deletion and the admin interface. | Planned |
+| 10 | [Data model](10-data-model.md) | Containers, document types, IDs, indexes and expiry. | Draft 1 |
+| 11 | [Leases and locks](11-leases-and-locks.md) | The lease protocol, the four kinds of ownership and the ownership check of each storage operation. | Draft 1 |
+| 12 | Orchestration turn | Enqueue, fetch, ack, renew and abandon for orchestrations. | In progress |
+| 13 | Activities and sessions | The worker queue, cancellation and strict session affinity. | In progress |
+| 14 | Work discovery | Partition manager, change feed readers, ready queues, timers, range scan and forwarding. | In progress |
+| 15 | Cross-partition messaging | Outbox, delivery records, ordering and retention. | In progress |
+| 16 | Management and deletion | Status reads, pruning, deletion and the admin interface. | In progress |
 | 17 | Invariants and failure model | Safety properties, failure cases and the plan for formal models. | Planned |
 | 18 | Provider API map | Each provider call, its algorithm and its validation tests. | Planned |
 

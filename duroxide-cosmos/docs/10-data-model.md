@@ -1,0 +1,361 @@
+# Data model
+
+**Detailed specification 10 · Duroxide provider for Azure Cosmos DB · Draft 1 (December 19, 2026)**
+
+This specification defines every stored document: its container, partition key, ID and fields. It is the naming authority for the other specifications. It follows the [high-level design](01-high-level-design.md) and is not built or measured.
+
+## 1. Containers
+
+The provider uses one database with two containers.
+
+| Container | Partition key path | Holds | Read through the change feed |
+|---|---|---|---|
+| `Work` | `/pk` | All orchestration state: instances, history, both queues, key-value state and the outbox. | Yes, by the lease owner of each feed range. |
+| `Leases` | `/pk` | Coordination state: feed-range leases, node records and session locks. | No. |
+
+Both containers enable time to live with no default expiry. A document then expires only if it carries a `ttl` field.
+
+Every document has these common fields.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | Unique inside one partition key. Section 3 gives the format for each type. |
+| `pk` | string | The partition key value. |
+| `type` | string | The document type. It selects the field set. |
+| `v` | number | Schema version of the document. This specification defines version 1. |
+| `ttl` | number | Optional. Seconds until Cosmos DB removes the document, counted from its last write. |
+| `_etag` | string | Set by Cosmos DB on every write. The provider uses it for conditional writes. |
+| `_ts` | number | Set by Cosmos DB: the time of the last write, in seconds. |
+
+## 2. Partition keys
+
+In `Work`, the partition key is a function of the instance ID. It needs no lookup.
+
+```text
+partition_key(instance_id):
+    root = the text of instance_id before the first "::sub::"
+           (the whole instance_id if it has no "::sub::")
+    if byte_length(root) <= 1024:
+        return "tree:" + root
+    return "tree#" + hex(sha256(root))
+```
+
+Duroxide generates child IDs of the form `<parent>::sub::<n>`. A root and its descendants with generated IDs therefore share one key. A child with a caller-chosen ID is placed by its own ID.
+
+| Instance ID | Partition key |
+|---|---|
+| `order-42` | `tree:order-42` |
+| `order-42::sub::4` | `tree:order-42` |
+| `order-42::sub::4::sub::2` | `tree:order-42` |
+| `audit-9` | `tree:audit-9` |
+| `shipment-8`, a child of `order-42` with a caller-chosen ID | `tree:shipment-8` |
+| `shipment-8::sub::3`, a generated child of `shipment-8` | `tree:shipment-8` |
+
+The term **tree** means the instances that share one partition key. Two instances are **co-located** if their partition keys are equal.
+
+In `Leases`, the key depends on the document type.
+
+| Document | Partition key | Reason |
+|---|---|---|
+| Feed-range lease | `ranges` | One query in one partition lists every lease. |
+| Node record | `nodes` | One query in one partition lists every node. |
+| Session lock | `session:` plus the session ID | Each session is written often and independently. |
+
+A session ID longer than 1,024 bytes uses the hash form, as an instance ID does.
+
+## 3. Document IDs
+
+An ID is built from the type name and one or more key parts, joined by `|`. Cosmos DB limits an ID to 1,023 bytes and rejects some characters. The function `key` makes any text safe.
+
+```text
+key(text):
+    if byte_length(text) <= 200 and every character is in [A-Za-z0-9._:-]:
+        return text
+    return "~" + base64url(sha256(text))        # 44 characters
+```
+
+The original text is always stored in a field of the document. The ID is never parsed back.
+
+| Type | Container | `id` |
+|---|---|---|
+| `instance` | `Work` | `instance\|<key(instance_id)>` |
+| `execution` | `Work` | `execution\|<key(instance_id)>\|<execution_id>` |
+| `history` | `Work` | `history\|<key(instance_id)>\|<execution_id>\|<page, 8 digits>` |
+| `orch_msg` | `Work` | `orch_msg\|<key(instance_id)>\|<enqueue_id>` |
+| `work_item` | `Work` | `work_item\|<key(instance_id)>\|<execution_id>\|<activity_id>` |
+| `work_body` | `Work` | `work_body\|<key(instance_id)>\|<execution_id>\|<activity_id>` |
+| `kv` | `Work` | `kv\|<key(instance_id)>\|<key(kv_key)>` |
+| `custom_status` | `Work` | `custom_status\|<key(instance_id)>` |
+| `outbox` | `Work` | `outbox\|<key(instance_id)>\|<seq, 12 digits>` |
+| `delivery` | `Work` | `delivery\|<delivery_id>` |
+| `child_link` | `Work` | `child_link\|<key(parent_instance_id)>\|<key(child_instance_id)>` |
+| `range_lease` | `Leases` | `range\|<range_id>` |
+| `node` | `Leases` | `node\|<node_id>` |
+| `session_lock` | `Leases` | `session\|<key(session_id)>` |
+
+Two IDs are deterministic on purpose. A turn can delete a `work_item` by its activity identity, with no query. A second `delivery` with the same ID fails with a conflict.
+
+An `enqueue_id` is a 26-character, time-ordered unique ID. It holds the writer's clock in milliseconds and 80 random bits. One process never issues a smaller value after a larger one. Several messages of one batch get the same time part and rising suffixes.
+
+## 4. Documents in the Work container
+
+### 4.1 Instance header (`instance`)
+
+One document per orchestration instance. It is the lock target of the instance and its summary. The first fetch for a new instance creates it. Every turn updates it.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instance_id` | string | The instance ID as the caller gave it. |
+| `incarnation` | string | A new UUID each time this instance ID is created. It makes delivery IDs unique after deletion and reuse. |
+| `state` | string | `active`, or `deleted` for a tombstone. |
+| `orchestration_name` | string or null | Set by the first ack. Null while the header is only a lock record. |
+| `orchestration_version` | string or null | Set by the first ack. |
+| `pinned_duroxide_version` | string or null | Runtime version pinned by the current execution. Fetch filters on it. |
+| `parent_instance_id` | string or null | Set for a sub-orchestration. |
+| `current_execution_id` | number | Starts at 1. Continue-as-new raises it. |
+| `status` | string or null | Status of the current execution, as the runtime reports it. |
+| `output` | string or null | Result or error of the current execution, once it ends. |
+| `history_pages` | number | Count of `history` pages of the current execution. |
+| `next_event_id` | number | The event ID that the next appended event must have. |
+| `kv_version` | number | Raised by every change of the instance's key-value state. |
+| `custom_status_version` | number | Raised by every change of the custom status. |
+| `next_emit_seq` | number | Sequence number for the next message that this instance emits. |
+| `lock_token` | string or null | Set while a dispatcher holds the instance lock. |
+| `locked_until_ms` | number or null | Expiry of the instance lock. |
+| `locked_messages` | array | The `enqueue_id` values of the messages that the current lock holder fetched. Empty while not locked. |
+| `message_attempts` | object | Fetch count of each message that was fetched and not yet consumed, by `enqueue_id`. |
+| `last_ack_token` | string or null | Lock token of the last committed ack. A retry after a lost reply reads it. |
+| `created_at_ms`, `updated_at_ms` | number | Writer clock, in milliseconds. |
+
+An enqueue never writes the header. Only fetch, renew, ack, abandon and delete write it. Each of them is a conditional write.
+
+### 4.2 Execution record (`execution`)
+
+One document per execution of an instance. A turn writes it when an execution starts and when it ends. It keeps the final values that the header loses at continue-as-new.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instance_id`, `execution_id` | string, number | Identity. |
+| `status`, `output` | string or null | Final status and result of this execution. |
+| `orchestration_name`, `orchestration_version` | string | As in the header at that time. |
+| `pinned_duroxide_version` | string or null | Version pinned by this execution. |
+| `history_pages`, `event_count` | number | Final page and event counts. Set when the execution ends. |
+| `started_at_ms`, `completed_at_ms` | number or null | Writer clock. |
+
+### 4.3 History page (`history`)
+
+One page holds the events that one turn appended, in order. A page is written once and never changed.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instance_id`, `execution_id`, `page` | string, number, number | Identity. Pages count from 0 inside an execution. |
+| `first_event_id`, `last_event_id` | number | Event ID range of this page. |
+| `events` | array | The events, each as Duroxide serializes it. |
+| `created_at_ms` | number | Writer clock. |
+
+A turn whose events exceed 1 MiB writes several pages in the same batch.
+
+### 4.4 Orchestrator message (`orch_msg`)
+
+One item of an instance's orchestrator queue: a start, a completion, a timer, an external event or a cancellation.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instance_id` | string | The instance that must process the message. |
+| `enqueue_id` | string | Unique, time-ordered. Part of the ID. |
+| `visible_at_ms` | number | The message is fetchable from this time. A timer or a delay sets it in the future. |
+| `kind` | string | Name of the `WorkItem` variant, for diagnostics and filters. |
+| `item` | object | The `WorkItem`, as Duroxide serializes it. |
+| `source_instance_id` | string or null | Set if an orchestration turn emitted the message. |
+| `source_seq` | number or null | The emitter's `next_emit_seq` value for this message. |
+
+A message is inserted once and deleted by the turn that consumes it. Only an abandon with a delay updates it, to move `visible_at_ms`.
+
+Attempt counts of messages live in the header, not here. A fetch therefore writes one document, however many messages it returns.
+
+### 4.5 Work item (`work_item`) and its body (`work_body`)
+
+One activity request in the worker queue. The lock of the activity lives on this document.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `instance_id`, `execution_id`, `activity_id` | string, number, number | Identity of the scheduled activity. |
+| `enqueue_id` | string | Order of scheduling. |
+| `session_id` | string or null | Set for a session-bound activity. |
+| `tag` | string or null | Routing tag of the activity. |
+| `visible_at_ms` | number | The item is fetchable from this time. An abandon with a delay moves it. |
+| `lock_token` | string or null | Set while a worker holds the item. |
+| `locked_until_ms` | number or null | Expiry of the work-item lock. |
+| `due_at_ms` | number | `locked_until_ms` while locked, else `visible_at_ms`. Indexed for the range scan. |
+| `attempt_count` | number | Number of fetches of this item. |
+| `item` | object or null | The `WorkItem`, if its serialized size is at most 4 KiB. |
+| `has_body` | boolean | True if the `WorkItem` is stored in a `work_body` document. |
+
+A lock write replaces the whole `work_item`. A large activity input would make every lock write expensive. A `WorkItem` above 4 KiB therefore goes to a `work_body` document with the same key parts. The batch that creates or deletes the item also creates or deletes the body.
+
+### 4.6 Key-value entry (`kv`) and custom status (`custom_status`)
+
+| Type | Fields | Written |
+|---|---|---|
+| `kv` | `instance_id`, `key`, `base_value`, `base_updated_at_ms` | The value at the start of the current execution. |
+| `kv` | `delta_execution_id`, `delta_value`, `delta_updated_at_ms` | The last change by an execution. A null `delta_value` means the key was cleared. |
+| `custom_status` | `instance_id`, `value`, `version`, `updated_at_ms` | By the turn that changes the custom status. |
+
+Both types live outside the header, because the header is rewritten on every turn. A custom status can reach 256 KiB.
+
+Duroxide needs two views of the key-value state. Replay starts from the base view. Clients read the base view overlaid with the delta. One `kv` document per key holds both. A delta from an earlier execution counts as merged into the base, so the end of an execution rewrites no `kv` document. The [orchestration turn specification](12-orchestration-turn.md) defines the rules.
+
+### 4.7 Outbox message (`outbox`) and delivery record (`delivery`)
+
+An `outbox` document is a message for an instance that is not co-located with its emitter. A `delivery` document proves that one outbox message arrived.
+
+| Type | Field | Meaning |
+|---|---|---|
+| `outbox` | `source_instance_id`, `seq` | The emitter and its `next_emit_seq` value for this message. |
+| `outbox` | `delivery_id` | `<incarnation of the emitter>.<seq>`. Fixed when the turn commits. |
+| `outbox` | `dest_instance_id`, `dest_pk` | The receiver and its partition key. |
+| `outbox` | `item` | The `WorkItem` to deliver. |
+| `outbox` | `visible_at_ms` | Visible-at time for the delivered message. |
+| `delivery` | `delivery_id` | The same value. Part of the ID. |
+| `delivery` | `source_instance_id`, `dest_instance_id`, `received_at_ms` | For diagnostics. |
+| `delivery` | `ttl` | Absent until the sender confirms. Then a grace period. |
+
+An `outbox` document lives in the emitter's partition. A `delivery` document lives in the receiver's partition.
+
+### 4.8 Child link (`child_link`)
+
+One document in the parent's partition for each child that is not co-located. Tree listing and cascading deletion follow it. Co-located children need no link: a query in the partition finds them by `parent_instance_id`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent_instance_id`, `child_instance_id` | string | The two ends. |
+| `child_pk` | string | Partition key of the child. |
+| `created_at_ms` | number | Writer clock. |
+
+## 5. Documents in the Leases container
+
+| Type | Field | Meaning |
+|---|---|---|
+| `range_lease` | `range_id`, `epk_min`, `epk_max` | The feed range: its ID and its bounds in the hashed key space. |
+| `range_lease` | `owner_node_id`, `expires_at_ms` | The lease owner and the lease expiry. Null owner means not owned. |
+| `range_lease` | `continuation` | The change-feed position that the owner saved last. |
+| `range_lease` | `parent_range_ids` | The ranges that this range replaced after a split. |
+| `node` | `node_id`, `endpoint` | A node and the address of its peer channel. |
+| `node` | `owner_ids`, `tags`, `accepts_sessions` | What the node can run. Other nodes use it to forward work. |
+| `node` | `heartbeat_at_ms`, `ttl` | Last heartbeat. The record expires if the node stops. |
+| `session_lock` | `session_id`, `owner_id` | The session and the owner ID that holds it. |
+| `session_lock` | `locked_until_ms`, `last_activity_at_ms` | Lock expiry, and the last fetch, renewal or ack of an item of the session. |
+
+The [leases and locks specification](11-leases-and-locks.md) defines how these documents change.
+
+## 6. Example: one order in storage
+
+`order-42` has scheduled the activity `ReserveLamp`. A worker has locked it. The time is 10:00:05 on December 19, 2026, Pacific time.
+
+```json
+[
+  { "id": "instance|order-42", "pk": "tree:order-42", "type": "instance", "v": 1,
+    "instance_id": "order-42", "incarnation": "0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11",
+    "state": "active", "orchestration_name": "ProcessOrder", "orchestration_version": "1.0.0",
+    "pinned_duroxide_version": "0.3.0", "parent_instance_id": null,
+    "current_execution_id": 1, "status": "Running", "output": null,
+    "history_pages": 1, "next_event_id": 3, "kv_version": 0, "custom_status_version": 0,
+    "next_emit_seq": 1, "lock_token": null, "locked_until_ms": null,
+    "locked_messages": [], "message_attempts": {},
+    "last_ack_token": "i.dHJlZTpvcmRlci00Mg.3f6c1d0a",
+    "created_at_ms": 1797703200450, "updated_at_ms": 1797703200980 },
+
+  { "id": "history|order-42|1|00000000", "pk": "tree:order-42", "type": "history", "v": 1,
+    "instance_id": "order-42", "execution_id": 1, "page": 0,
+    "first_event_id": 1, "last_event_id": 2,
+    "events": [ { "event_id": 1, "kind": "OrchestrationStarted" },
+                { "event_id": 2, "kind": "ActivityScheduled" } ],
+    "created_at_ms": 1797703200980 },
+
+  { "id": "work_item|order-42|1|2", "pk": "tree:order-42", "type": "work_item", "v": 1,
+    "instance_id": "order-42", "execution_id": 1, "activity_id": 2,
+    "enqueue_id": "01KD3Q8V0M7Z4T1N9W2C5X6B8A-000", "session_id": null, "tag": null,
+    "visible_at_ms": 1797703200980,
+    "lock_token": "w.dHJlZTpvcmRlci00Mg.5f0e2b9c", "locked_until_ms": 1797703231200, "due_at_ms": 1797703231200,
+    "attempt_count": 1, "has_body": false,
+    "item": { "ActivityExecute": { "instance": "order-42", "execution_id": 1, "id": 2,
+                                   "name": "ReserveLamp", "input": "{\"sku\":\"lamp-7\"}" } } }
+]
+```
+
+The events are shortened. The instance lock is free, because the turn that scheduled the activity has finished.
+
+## 7. Indexing and queries
+
+The `Work` container indexes only the fields that queries filter or sort on. All other paths are excluded, so event bodies and payloads cost no index writes.
+
+| Indexed path | Used by |
+|---|---|
+| `/type` | Every query. |
+| `/instance_id` | Messages, history pages, key-value entries and work items of one instance. |
+| `/enqueue_id` | Order of messages inside one instance. |
+| `/visible_at_ms` | Due messages. |
+| `/due_at_ms` | Due and expired work items. |
+| `/session_id` | Pending items of a session, for session cleanup. |
+| `/parent_instance_id` | Co-located children of an instance. |
+| `/status` | Instance lists by status. |
+| `/seq` | Pending outbox messages in order. |
+
+| Query | Scope | Predicate and order |
+|---|---|---|
+| Due messages of an instance | One partition key | `type = orch_msg`, `instance_id`, `visible_at_ms <= now`, ordered by `enqueue_id`. |
+| History of an execution | One partition key | Point reads of pages `0` to `history_pages - 1`. No query. |
+| Key-value state of an instance | One partition key | `type = kv`, `instance_id`. |
+| Range scan: pending messages | One feed range | `type = orch_msg`, `visible_at_ms <= now + period`. |
+| Range scan: pending work items | One feed range | `type = work_item`, `due_at_ms <= now + period`. |
+| Range scan: outbox | One feed range | `type = outbox`, ordered by `source_instance_id`, `seq`. |
+| Children of an instance | One partition key | `type = instance`, `parent_instance_id`, plus `type = child_link`. |
+| Pending items of sessions | All partitions | `type = work_item`, `session_id` in a list. Used only by session cleanup. |
+| Instance lists and counts | All partitions | `type = instance`, optional `status`. Used only by management calls. |
+
+A reference from a query or from the change feed holds `pk`, `id`, `_etag` and the scheduling fields. The node reads the full document only if it lacks the body.
+
+## 8. Size and expiry rules
+
+| Rule | Value | Source |
+|---|---|---|
+| Largest document | 2 MB | Cosmos DB limit. |
+| Largest transactional batch | 100 operations and 2 MB | Cosmos DB limit. |
+| Largest partition key value | 2,048 bytes | Cosmos DB limit. The functions in sections 2 and 3 stay below it. |
+| Largest ID | 1,023 bytes | Cosmos DB limit. |
+| History page target | 1 MiB | This design. A larger turn writes more pages. |
+| Inline work item | 4 KiB | This design. A larger `WorkItem` uses a `work_body`. |
+| `node` record `ttl` | 3 heartbeat intervals | This design. |
+| `delivery` record `ttl` | Set at confirmation, to a grace period | This design. Open decision 5 of the high-level design. |
+
+No other document expires by time to live. Pruning and deletion remove instance data.
+
+## 9. Model invariants
+
+1. Every document of an instance has the partition key `partition_key(instance_id)`.
+2. An instance has at most one `instance` document. Its `incarnation` changes only when the instance is created again.
+3. The pages of an execution are numbered `0` to `history_pages - 1` with no gap. Their event ID ranges do not overlap.
+4. A `work_item` exists exactly while its activity is scheduled and not completed or cancelled.
+5. A `work_item` has `lock_token` and `locked_until_ms` both set or both null. The same holds for a header.
+6. An `outbox` document exists exactly while its message is not confirmed as delivered.
+7. A `delivery` document without `ttl` means that its sender has not confirmed yet.
+8. The header is the only document that every turn of an instance writes.
+
+## 10. Open points
+
+| # | Point | Proposal |
+|---|---|---|
+| 1 | Page compaction for long histories | Not in the first version. A cold read costs one point read per page. Measure before adding it. |
+| 2 | Short field names | Keep the readable names. Measure the storage and RU effect before shortening them. |
+| 3 | Conditional patch for lock writes | Replace the document. Patch is an unstable feature of the Rust SDK and is not available inside a batch. |
+| 4 | Length limit of instance and session IDs | The hash form removes the storage limit. Confirm whether Duroxide sets its own limit. |
+
+## Source references
+
+| Topic | Source |
+|---|---|
+| Work item and metadata types | [WorkItem](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L434-L602) · [ExecutionMetadata](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L318-L380) · [OrchestrationItem](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L227-L316) |
+| Instance ID rules | [Generated child IDs](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/lib.rs#L885-L932) |
+| SQLite tables that this model replaces | [SQLite schema](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/sqlite.rs#L280-L520) |
+| Cosmos DB limits | [Service quotas](https://learn.microsoft.com/en-us/azure/cosmos-db/concepts-limits) · [Transactional batch](https://learn.microsoft.com/en-us/azure/cosmos-db/transactional-batch) |
+| Expiry and indexing | [Time to live](https://learn.microsoft.com/en-us/azure/cosmos-db/time-to-live) · [Indexing policies](https://learn.microsoft.com/en-us/azure/cosmos-db/index-policy) · [Partial document update](https://learn.microsoft.com/en-us/azure/cosmos-db/partial-document-update) |
