@@ -101,7 +101,7 @@ Duroxide generates child IDs of the form `<parent>::sub::<n>` and rejects that m
 | `audit-9` | Detached orchestration, started by `order-42` | `tree:audit-9` |
 | `shipment-8` | Sub-orchestration of `order-42` with a caller-chosen ID | `tree:shipment-8` |
 
-A sub-orchestration with a caller-chosen ID is placed by its own ID, so it forms its own tree. It exchanges start, completion and cancellation with its parent through the outbox (section 6). The caller thereby chooses. A generated ID gives co-location and an atomic exchange. A chosen ID gives a partition that scales on its own.
+A sub-orchestration with a caller-chosen ID is placed by its own ID, so it forms its own tree. It exchanges start, completion and cancellation with its parent through the outbox (section 6). The rule compares partition keys. A chosen ID that starts with the parent's root ID and `::sub::` has the parent's partition key, so that child is co-located. The caller thereby chooses. A generated ID gives co-location and an atomic exchange. A chosen ID gives a partition that scales on its own.
 
 A sender compares partition keys. Equal keys mean one batch. Different keys mean the outbox.
 
@@ -370,17 +370,17 @@ Measure four things first: RU per activity call, change-feed RU at high write ra
 | December 19, 2026 | A sub-orchestration with a caller-chosen ID gets its own partition and uses the outbox. |
 | December 19, 2026 | Session affinity is strict: item lock, then a conditional session-lock write, then dispatch. |
 
-**To discuss.** The lease management protocol, and how each storage operation checks lease ownership. The leases-and-locks specification will answer this.
+**Answered.** The lease management protocol, and how each storage operation proves ownership: see [leases and locks](11-leases-and-locks.md), section 7.
 
-**Open.** Decisions 1 to 5 affect correctness or the provider contract. Decisions 6 to 8 affect cost and operations. Decision 2 is closed.
+**Open.** Decisions 1 to 5 affect correctness or the provider contract. Decisions 6 to 8 affect cost and operations. Decision 2 is closed. The detailed specifications now propose a design for decisions 1, 3, 4 and 5. Each proposal needs a decision.
 
 | # | Decision | Proposed direction |
 |---|---|---|
-| 1 | Turns above one batch | Not designed. One candidate stages the extra documents and commits them with one header write. It must also cover discovery and cleanup of staged documents. |
+| 1 | Turns above one batch | The first version keeps one batch and fails a larger turn. The [orchestration turn](12-orchestration-turn.md) specification proposes a staged commit as the next step. |
 | 2 | Strict session affinity | Closed on December 19, 2026: strict (section 7). |
-| 3 | Visibility between processes | Work from another process waits for the next feed read. Confirm that users and the validation suite accept the delay. The fallback is a direct query on a fetch miss. |
-| 4 | Atomic deletion | `delete_instances_atomic` requires all-or-nothing deletion, and no state recreated by a late ack. Not designed. One candidate is a deletion marker per tree that every commit checks. |
-| 5 | Delivery-record retention | A record must outlive every retry of its message. Propose no expiry until the sender confirms, then a grace period for stale relays. That costs one more write per message. |
+| 3 | Visibility between processes | Work from another process waits for a hint, a feed read or a scan. [Work discovery](14-work-discovery.md) lists this as a deviation. Confirm that users and the validation suite accept the delay. |
+| 4 | Atomic deletion | [Management and deletion](16-management-and-deletion.md) proposes tombstones first, then a restartable sweep. Deletion is atomic only inside one partition, up to 100 instances. A late ack fails on the tombstone. |
+| 5 | Delivery-record retention | [Cross-partition messaging](15-cross-partition-messaging.md) proposes no expiry until the sender confirms, then a grace period of one hour. That costs one more write per message. |
 | 6 | Peer channel transport | Direct RPC between nodes costs no RU but needs network reachability. A per-node mailbox document costs about one write per forwarded item. Propose direct RPC. |
 | 7 | Change-feed and scan cost | Feed reads grow with write volume, including lock writes. Measure both. The fallback is hints plus the range scan, without the feed. |
 | 8 | Session bookkeeping | Duroxide updates a session's last-activity time on fetch, renewal and ack. The fetch write records it. Propose that ack and renewal times ride on the next session-lock write. |

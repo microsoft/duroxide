@@ -86,7 +86,7 @@ The original text is always stored in a field of the document. The ID is never p
 | `work_body` | `Work` | `work_body\|<key(instance_id)>\|<execution_id>\|<activity_id>` |
 | `kv` | `Work` | `kv\|<key(instance_id)>\|<key(kv_key)>` |
 | `custom_status` | `Work` | `custom_status\|<key(instance_id)>` |
-| `outbox` | `Work` | `outbox\|<key(instance_id)>\|<seq, 12 digits>` |
+| `outbox` | `Work` | `outbox\|<key(instance_id)>\|<incarnation>\|<seq, 12 digits>` |
 | `delivery` | `Work` | `delivery\|<delivery_id>` |
 | `child_link` | `Work` | `child_link\|<key(parent_instance_id)>\|<key(child_instance_id)>` |
 | `range_lease` | `Leases` | `range\|<range_id>` |
@@ -94,6 +94,8 @@ The original text is always stored in a field of the document. The ID is never p
 | `session_lock` | `Leases` | `session\|<key(session_id)>` |
 
 Two IDs are deterministic on purpose. A turn can delete a `work_item` by its activity identity, with no query. A second `delivery` with the same ID fails with a conflict.
+
+An `outbox` ID holds the incarnation of its emitter. An instance ID that is deleted and created again never reuses an `outbox` ID.
 
 An `enqueue_id` is a 26-character, time-ordered unique ID. It holds the writer's clock in milliseconds and 80 random bits. One process never issues a smaller value after a larger one. Several messages of one batch get the same time part and rising suffixes.
 
@@ -115,8 +117,10 @@ One document per orchestration instance. It is the lock target of the instance a
 | `current_execution_id` | number | Starts at 1. Continue-as-new raises it. |
 | `status` | string or null | Status of the current execution, as the runtime reports it. |
 | `output` | string or null | Result or error of the current execution, once it ends. |
+| `completed_at_ms` | number or null | Set when the current execution ends. Null again when continue-as-new starts the next execution. |
 | `history_pages` | number | Count of `history` pages of the current execution. |
 | `next_event_id` | number | The event ID that the next appended event must have. |
+| `event_count` | number | Count of events in the history of the current execution. Event IDs can have gaps, so this is a separate count. |
 | `kv_version` | number | Raised by every change of the instance's key-value state. |
 | `custom_status_version` | number | Raised by every change of the custom status. |
 | `next_emit_seq` | number | Sequence number for the next message that this instance emits. |
@@ -150,6 +154,7 @@ One page holds the events that one turn appended, in order. A page is written on
 |---|---|---|
 | `instance_id`, `execution_id`, `page` | string, number, number | Identity. Pages count from 0 inside an execution. |
 | `first_event_id`, `last_event_id` | number | Event ID range of this page. |
+| `event_count` | number | Count of events in this page. Management calls sum it from the index. |
 | `events` | array | The events, each as Duroxide serializes it. |
 | `created_at_ms` | number | Writer clock. |
 
@@ -197,13 +202,13 @@ A lock write replaces the whole `work_item`. A large activity input would make e
 
 | Type | Fields | Written |
 |---|---|---|
-| `kv` | `instance_id`, `key`, `base_value`, `base_updated_at_ms` | The value at the start of the current execution. |
-| `kv` | `delta_execution_id`, `delta_value`, `delta_updated_at_ms` | The last change by an execution. A null `delta_value` means the key was cleared. |
+| `kv` | `instance_id`, `key`, `base_value`, `base_updated_at_ms` | The value at the start of the current execution. Null if the key had no value then. |
+| `kv` | `delta_execution_id`, `delta_value`, `delta_updated_at_ms` | The last change by an execution. A null `delta_execution_id` means no change. A null `delta_value` means the key was cleared. |
 | `custom_status` | `instance_id`, `value`, `version`, `updated_at_ms` | By the turn that changes the custom status. |
 
 Both types live outside the header, because the header is rewritten on every turn. A custom status can reach 256 KiB.
 
-Duroxide needs two views of the key-value state. Replay starts from the base view. Clients read the base view overlaid with the delta. One `kv` document per key holds both. A delta from an earlier execution counts as merged into the base, so the end of an execution rewrites no `kv` document. The [orchestration turn specification](12-orchestration-turn.md) defines the rules.
+Duroxide needs two views of the key-value state. Replay starts from the base view. Clients read the base view overlaid with the delta. One `kv` document per key holds both. A delta counts as merged into the base in two cases. Its `delta_execution_id` is below the header's `current_execution_id`, or the header's `status` shows that the execution ended. So the end of an execution rewrites no `kv` document. The [orchestration turn specification](12-orchestration-turn.md) defines the rules.
 
 ### 4.7 Outbox message (`outbox`) and delivery record (`delivery`)
 
@@ -239,9 +244,12 @@ One document in the parent's partition for each child that is not co-located. Tr
 | `range_lease` | `range_id`, `epk_min`, `epk_max` | The feed range: its ID and its bounds in the hashed key space. |
 | `range_lease` | `owner_node_id`, `expires_at_ms` | The lease owner and the lease expiry. Null owner means not owned. |
 | `range_lease` | `continuation` | The change-feed position that the owner saved last. |
+| `range_lease` | `work_session_token` | The session token of the `Work` container at that position. The next owner's first scan reads at least that state. |
 | `range_lease` | `parent_range_ids` | The ranges that this range replaced after a split. |
 | `node` | `node_id`, `endpoint` | A node and the address of its peer channel. |
 | `node` | `owner_ids`, `tags`, `accepts_sessions` | What the node can run. Other nodes use it to forward work. |
+| `node` | `tag_mode` | How the node filters tags: `none`, `default_only`, `tags`, `default_and` or `any`. |
+| `node` | `supported_version_range` | The runtime versions whose executions the node can replay. Null if it runs no orchestrations. |
 | `node` | `heartbeat_at_ms`, `ttl` | Last heartbeat. The record expires if the node stops. |
 | `session_lock` | `session_id`, `owner_id` | The session and the owner ID that holds it. |
 | `session_lock` | `locked_until_ms`, `last_activity_at_ms` | Lock expiry, and the last fetch, renewal or ack of an item of the session. |
@@ -298,8 +306,15 @@ The `Work` container indexes only the fields that queries filter or sort on. All
 | `/due_at_ms` | Due and expired work items. |
 | `/session_id` | Pending items of a session, for session cleanup. |
 | `/parent_instance_id` | Co-located children of an instance. |
-| `/status` | Instance lists by status. |
-| `/seq` | Pending outbox messages in order. |
+| `/status`, `/state`, `/orchestration_name` | Instance lists and filters of management calls. |
+| `/created_at_ms`, `/completed_at_ms` | Bulk deletion and bulk pruning by age. |
+| `/locked_until_ms` | Queue depths: items with a valid lock. |
+| `/event_count` | Event totals of management calls. |
+| `/source_instance_id`, `/seq` | Pending outbox messages of one emitter, in order. |
+| `/dest_instance_id` | Outbox messages for one receiver, during deletion. |
+| `/received_at_ms`, `/ttl` | Delivery records that no sender confirmed. |
+
+One composite index serves the outbox scan, which sorts on two fields: `/source_instance_id` and `/seq`, both ascending.
 
 | Query | Scope | Predicate and order |
 |---|---|---|
@@ -349,6 +364,10 @@ No other document expires by time to live. Pruning and deletion remove instance 
 | 2 | Short field names | Keep the readable names. Measure the storage and RU effect before shortening them. |
 | 3 | Conditional patch for lock writes | Replace the document. Patch is an unstable feature of the Rust SDK and is not available inside a batch. |
 | 4 | Length limit of instance and session IDs | The hash form removes the storage limit. Confirm whether Duroxide sets its own limit. |
+| 5 | Index on `locked_until_ms` | Every lock write changes it, so every lock write pays for the index. Measure it. The alternative excludes the path, and queue-depth calls scan. |
+| 6 | Composite indexes | The outbox scan needs one. Confirm whether the due-message query needs one for its filter and its order. |
+| 7 | Fields for turns above one batch | Open decision 1 of the high-level design. A staged commit would add a marker on the header. |
+| 8 | Mailbox document for hints | Open decision 6 of the high-level design. Needed only if the peer channel uses Cosmos DB. |
 
 ## Source references
 

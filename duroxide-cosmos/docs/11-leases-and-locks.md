@@ -53,7 +53,7 @@ A feed-range lease gives one node the task of discovering the work in one feed r
 
 ### 3.1 State and parameters
 
-The lease is the `range_lease` document. Its `continuation` field is the change-feed position that the owner saved last.
+The lease is the `range_lease` document. Its `continuation` field is the change-feed position that the owner saved last. Its `work_session_token` field is the session token of the `Work` container at that position.
 
 | Parameter | Proposed value | Meaning |
 |---|---|---|
@@ -66,7 +66,7 @@ The lease is the `range_lease` document. Its `continuation` field is the change-
 
 **Renewal.** Every renewal interval, a node does this for each lease it owns:
 
-1. Replace the lease with `If-Match`. Set `expires_at_ms` to now plus the lease duration. Set `continuation` to the last processed position.
+1. Replace the lease with `If-Match`. Set `expires_at_ms` to now plus the lease duration. Set `continuation` to the last processed position, and `work_session_token` with it.
 2. On success, store the new ETag.
 3. On 412, read the lease. If `owner_node_id` names another node, stop the reader of that range.
 
@@ -77,8 +77,8 @@ The lease is the `range_lease` document. Its `continuation` field is the change-
 3. Compute the target: the number of leases divided by the number of live nodes, rounded up.
 4. If the node owns fewer leases than the target, pick leases with no owner or with a past expiry.
 5. If none exists, pick one lease from the node that owns the most. Do so only if that node owns at least two more.
-6. Take each picked lease with a replace and `If-Match`. Set the owner and the expiry. Keep `continuation`.
-7. For each lease taken, run the range scan, then start the reader from `continuation`.
+6. Take each picked lease with a replace and `If-Match`. Set the owner and the expiry. Keep `continuation` and `work_session_token`.
+7. For each lease taken, run the range scan with `work_session_token`, then start the reader from `continuation`.
 
 A node takes at most one lease from another live owner in one pass. Slow transfer keeps ownership stable.
 
@@ -89,11 +89,11 @@ A node takes at most one lease from another live owner in one pass. Slow transfe
 Cosmos DB splits a feed range as data grows. A read of the old range then fails with status 410.
 
 1. The node reads the container's feed ranges and finds the child ranges.
-2. It creates one lease for each child, with no owner. Each child copies the parent's `continuation` and lists the parent in `parent_range_ids`.
+2. It creates one lease for each child, with no owner. Each child copies the parent's `continuation` and `work_session_token`, and lists the parent in `parent_range_ids`.
 3. It deletes the parent lease with `If-Match`.
 4. The next balance pass assigns the child leases.
 
-Step 2 is safe to repeat, because a create of an existing lease fails with 409. The range scan of each new owner covers any change that the copied position misses.
+Step 2 is safe to repeat, because a create of an existing lease fails with 409. The range scan of each new owner covers any change that the copied position misses. The session token makes that scan read at least the state at the saved position.
 
 ### 3.4 State machine
 
@@ -128,7 +128,9 @@ The instance lock gives one dispatcher the next turn of one instance. It lives o
 2. Check the header: `lock_token` is null, or `locked_until_ms` is in the past.
 3. Replace the header with `If-Match`. Set a new `lock_token`. Set `locked_until_ms` to now plus the lock timeout.
 4. In the same write, list the fetched messages in `locked_messages`. Add 1 to the count of each in `message_attempts`.
-5. On 412, read the header again. If it is locked, wait for its expiry or its release.
+5. On 412, read the header again. If it is locked, wait for its expiry or its release. If it is not locked, query the due messages again before the next attempt. Another dispatcher can have consumed the messages of the first query.
+
+A header with `state` `deleted` is a tombstone. A fetch never locks it. The [management and deletion specification](16-management-and-deletion.md) defines when its instance ID can be created again.
 
 **Renew.** The provider checks that the clock is before `locked_until_ms`. It then replaces the header with `If-Match` and the new expiry.
 
@@ -295,6 +297,8 @@ A request can commit while its reply is lost. The provider then does not know th
 | Outbox delivery | The delivery record | If it exists, the delivery committed. |
 
 A repeated ack of a work item cannot insert a second completion. The item is gone, so the batch fails.
+
+The `last_ack_token` rule applies only inside one ack call, after an unknown outcome. A second ack call with a spent token fails, as the contract requires.
 
 ## 9. Invariants
 
