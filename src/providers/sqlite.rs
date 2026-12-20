@@ -13,8 +13,8 @@ use tracing::debug;
 
 use super::{
     DeleteInstanceResult, DispatcherCapabilityFilter, ExecutionInfo, InstanceFilter, InstanceInfo, OrchestrationItem,
-    Provider, ProviderAdmin, ProviderError, PruneOptions, PruneResult, QueueDepths, ScheduledActivityIdentifier,
-    SessionFetchConfig, SystemMetrics, TagFilter, WorkItem,
+    OwnedActivityCancel, Provider, ProviderAdmin, ProviderError, PruneOptions, PruneResult, QueueDepths,
+    ScheduledActivityIdentifier, SessionFetchConfig, SystemMetrics, TagFilter, WorkItem,
 };
 use crate::{Event, EventKind};
 
@@ -685,6 +685,9 @@ impl SqliteProvider {
                 EventKind::SubOrchestrationCompleted { .. } => "SubOrchestrationCompleted",
                 EventKind::SubOrchestrationFailed { .. } => "SubOrchestrationFailed",
                 EventKind::SubOrchestrationCancelRequested { .. } => "SubOrchestrationCancelRequested",
+                EventKind::HandleSettled { .. } => "HandleSettled",
+                EventKind::HandleCancelRequested { .. } => "HandleCancelRequested",
+                EventKind::HandleReleased { .. } => "HandleReleased",
                 EventKind::OrchestrationCancelRequested { .. } => "OrchestrationCancelRequested",
                 EventKind::ExternalSubscribedCancelled { .. } => "ExternalSubscribedCancelled",
                 EventKind::QueueSubscribed { .. } => "ExternalSubscribedPersistent",
@@ -1152,6 +1155,10 @@ impl Provider for SqliteProvider {
         )))
     }
 
+    fn supports_owned_activities(&self) -> bool {
+        true
+    }
+
     async fn ack_orchestration_item(
         &self,
         lock_token: &str,
@@ -1161,6 +1168,30 @@ impl Provider for SqliteProvider {
         orchestrator_items: Vec<WorkItem>,
         metadata: crate::providers::ExecutionMetadata,
         cancelled_activities: Vec<ScheduledActivityIdentifier>,
+    ) -> Result<(), ProviderError> {
+        self.ack_orchestration_item_with_owned_cancels(
+            lock_token,
+            execution_id,
+            history_delta,
+            worker_items,
+            orchestrator_items,
+            metadata,
+            cancelled_activities,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn ack_orchestration_item_with_owned_cancels(
+        &self,
+        lock_token: &str,
+        execution_id: u64,
+        history_delta: Vec<Event>,
+        worker_items: Vec<WorkItem>,
+        orchestrator_items: Vec<WorkItem>,
+        metadata: crate::providers::ExecutionMetadata,
+        cancelled_activities: Vec<ScheduledActivityIdentifier>,
+        owned_activity_cancels: Vec<OwnedActivityCancel>,
     ) -> Result<(), ProviderError> {
         let mut tx = self.begin_write_transaction("ack_orchestration_item").await?;
 
@@ -1575,6 +1606,73 @@ impl Provider for SqliteProvider {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| Self::sqlx_to_provider_error("ack_orchestration_item", e))?;
+        }
+
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla CommitStart, CancelHandle, GiveUp
+        // Conditional owned-activity cancellation (rule H40; 03-runtime-design.md §11.1):
+        // Delete only a worker_queue row whose (instance_id, execution_id, activity_id) AND
+        // serialized WorkItem::ActivityExecute.owned.handle match `cancel.handle`.
+        // Enqueue `cancel.cancel_reply` ONLY when this transaction actually deleted the row.
+        if !owned_activity_cancels.is_empty() {
+            let cancel_now_ms = Self::now_millis();
+            for cancel in &owned_activity_cancels {
+                let candidates: Vec<(i64, String)> = sqlx::query_as(
+                    r#"
+                    SELECT id, work_item FROM worker_queue
+                    WHERE instance_id = ? AND execution_id = ? AND activity_id = ?
+                    "#,
+                )
+                .bind(&cancel.instance)
+                .bind(cancel.execution_id as i64)
+                .bind(cancel.activity_id as i64)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| Self::sqlx_to_provider_error("ack_orchestration_item", e))?;
+
+                let mut deleted_matching = false;
+                for (row_id, work_item_str) in candidates {
+                    let matches_handle = match serde_json::from_str::<WorkItem>(&work_item_str) {
+                        Ok(WorkItem::ActivityExecute { owned: Some(meta), .. }) => meta.handle == cancel.handle,
+                        _ => false,
+                    };
+                    if matches_handle {
+                        let res = sqlx::query("DELETE FROM worker_queue WHERE id = ?")
+                            .bind(row_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| Self::sqlx_to_provider_error("ack_orchestration_item", e))?;
+                        if res.rows_affected() > 0 {
+                            deleted_matching = true;
+                        }
+                    }
+                }
+
+                if deleted_matching && let Some(ref reply) = cancel.cancel_reply {
+                    let reply_instance = match reply {
+                        WorkItem::ActivityFailed {
+                            instance,
+                            handle: Some(h),
+                            ..
+                        } if h == &cancel.handle => instance,
+                        _ => {
+                            return Err(ProviderError::permanent(
+                                "ack_orchestration_item",
+                                "Invalid owned activity cancel reply",
+                            ));
+                        }
+                    };
+                    let reply_json = serde_json::to_string(reply).map_err(|e| {
+                        ProviderError::permanent("ack_orchestration_item", format!("Serialization error: {e}"))
+                    })?;
+                    sqlx::query("INSERT INTO orchestrator_queue (instance_id, work_item, visible_at) VALUES (?, ?, ?)")
+                        .bind(reply_instance)
+                        .bind(reply_json)
+                        .bind(cancel_now_ms)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Self::sqlx_to_provider_error("ack_orchestration_item", e))?;
+                }
+            }
         }
 
         // Enqueue orchestrator items within the transaction
@@ -1995,6 +2093,7 @@ impl Provider for SqliteProvider {
             .await
             .map_err(|e| Self::sqlx_to_provider_error("ack_work_item", e))?;
 
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla Finish, StaleAck
         // Delete worker item atomically, returning session_id for last_activity_at piggyback.
         // Only deletes if the lock is still valid (locked_until > now). This ensures:
         // - Expired locks are rejected (worker took too long without renewing)
@@ -3468,6 +3567,8 @@ mod tests {
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],
@@ -3559,6 +3660,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -3630,6 +3733,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -3642,6 +3747,7 @@ mod tests {
                     input: "{}".to_string(),
                     session_id: None,
                     tag: None,
+                    handle: None,
                 },
             ),
             Event::with_event_id(
@@ -3654,6 +3760,7 @@ mod tests {
                     input: "{}".to_string(),
                     session_id: None,
                     tag: None,
+                    handle: None,
                 },
             ),
         ];
@@ -3667,6 +3774,7 @@ mod tests {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                owned: None,
             },
             WorkItem::ActivityExecute {
                 instance: "test-atomic".to_string(),
@@ -3676,6 +3784,7 @@ mod tests {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                owned: None,
             },
         ];
 
@@ -3729,6 +3838,7 @@ mod tests {
                     execution_id: 1,
                     id: 1,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -3741,6 +3851,7 @@ mod tests {
                     execution_id: 1,
                     id: 2,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -3991,6 +4102,7 @@ mod tests {
             input: "test-input".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         };
 
         store.enqueue_for_worker(work_item.clone()).await.unwrap();
@@ -4021,6 +4133,7 @@ mod tests {
                     execution_id: 1,
                     id: 1,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -4267,6 +4380,8 @@ mod tests {
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],
@@ -4346,6 +4461,7 @@ mod tests {
             input: "test-input".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         };
         store.enqueue_for_worker(work_item).await.unwrap();
 
@@ -4396,6 +4512,7 @@ mod tests {
                         input: String::new(),
                         session_id: None,
                         tag: None,
+                        owned: None,
                     })
                     .await
                     .unwrap();
@@ -4452,6 +4569,7 @@ mod tests {
             input: "test-input".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         };
         store.enqueue_for_worker(work_item).await.unwrap();
 
@@ -4555,6 +4673,7 @@ mod tests {
             input: "test-input".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         };
         store.enqueue_for_worker(work_item).await.unwrap();
 

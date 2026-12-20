@@ -1500,6 +1500,8 @@ pub async fn test_kv_delete_instance_with_children<F: ProviderFactory>(factory: 
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],
@@ -2388,6 +2390,7 @@ async fn continue_as_new(provider: &dyn crate::providers::Provider, instance: &s
         parent_execution_id: None,
         carry_forward_events: vec![],
         initial_custom_status: None,
+        carried_handles: None,
     };
 
     provider.enqueue_for_orchestrator(work_item, None).await.unwrap();
@@ -2416,6 +2419,8 @@ async fn continue_as_new(provider: &dyn crate::providers::Provider, instance: &s
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],

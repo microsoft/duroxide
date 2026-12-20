@@ -17,6 +17,7 @@ fn activity_scheduled_with_tag_roundtrips() {
         input: "{}".to_string(),
         session_id: None,
         tag: Some("gpu".to_string()),
+        handle: None,
     };
     let json = serde_json::to_string(&kind).unwrap();
     let deser: EventKind = serde_json::from_str(&json).unwrap();
@@ -36,6 +37,7 @@ fn activity_scheduled_none_tag_omitted_in_json() {
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        handle: None,
     };
     let json = serde_json::to_string(&kind).unwrap();
     assert!(
@@ -71,6 +73,7 @@ fn work_item_activity_execute_with_tag_roundtrips() {
         input: "{}".to_string(),
         session_id: None,
         tag: Some("gpu".to_string()),
+        owned: None,
     };
     let json = serde_json::to_string(&item).unwrap();
     let deser: WorkItem = serde_json::from_str(&json).unwrap();
@@ -90,6 +93,7 @@ fn work_item_activity_execute_none_tag_omitted_in_json() {
         input: "{}".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     let json = serde_json::to_string(&item).unwrap();
     assert!(

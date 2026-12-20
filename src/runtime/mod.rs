@@ -368,6 +368,26 @@ pub struct RuntimeOptions {
     ///
     /// Default: 10 (9 backoff delays totaling ~4 minutes before drop)
     pub missing_instance_cancel_max_attempts: u32,
+
+    /// Warning threshold for the number of durable handle records carried across
+    /// a `continue_as_new()` boundary (rule H36).
+    ///
+    /// Rollovers carrying strictly more records than this limit emit a warning log
+    /// naming up to five oldest handle ids and increment
+    /// `duroxide_handle_carry_warnings_total`.
+    ///
+    /// Default: 128 (half of [`limits::MAX_CARRIED_HANDLES`])
+    pub handle_carry_warn_records: usize,
+
+    /// Warning threshold for the encoded UTF-8 JSON byte size of carried durable
+    /// handle records across a `continue_as_new()` boundary (rule H36).
+    ///
+    /// Rollovers carrying strictly more bytes than this limit emit a warning log
+    /// naming up to five oldest handle ids and increment
+    /// `duroxide_handle_carry_warnings_total`.
+    ///
+    /// Default: 524,288 (512 KiB, half of [`limits::MAX_CARRIED_HANDLES_BYTES`])
+    pub handle_carry_warn_bytes: usize,
 }
 
 impl Default for RuntimeOptions {
@@ -394,6 +414,8 @@ impl Default for RuntimeOptions {
             worker_node_id: None,
             worker_tag_filter: crate::providers::TagFilter::default(),
             missing_instance_cancel_max_attempts: 10,
+            handle_carry_warn_records: limits::DEFAULT_HANDLE_CARRY_WARN_RECORDS,
+            handle_carry_warn_bytes: limits::DEFAULT_HANDLE_CARRY_WARN_BYTES,
         }
     }
 }
@@ -407,6 +429,7 @@ impl RuntimeOptions {
 }
 
 mod dispatchers;
+pub(crate) mod handles;
 pub(crate) mod invocation_scope;
 pub mod limits;
 pub mod observability;
@@ -916,6 +939,156 @@ impl Runtime {
     pub(in crate::runtime) fn record_missing_instance_cancel_dropped(&self) {
         if let Some(provider) = self.metrics_provider() {
             provider.record_missing_instance_cancel_dropped();
+        }
+    }
+
+    /// Emit all handle metrics and structured carry/owner-end logs ONLY after a provider
+    /// acknowledgement has been confirmed (`03-runtime-design.md` §15, rules H35-H37).
+    pub(in crate::runtime) fn record_post_ack_handle_telemetry(
+        &self,
+        orchestration_name: &str,
+        instance_id: &str,
+        execution_id: u64,
+        committed_delta: &[crate::Event],
+        telemetry: &handles::HandleTurnTelemetry,
+    ) {
+        let provider = self.metrics_provider();
+
+        // Per-event counters from the confirmed delta only (replay never records).
+        // Rule H4/§15: `duroxide_handle_detached_total` counts owned starts that actually leave
+        // the commit (non-terminal Continue / ContinueAsNew turns where `owner_end` is None).
+        let sends_owned_starts = telemetry.owner_end.is_none();
+        for event in committed_delta {
+            match &event.kind {
+                crate::EventKind::SubOrchestrationScheduled { handle: Some(_), .. } if sends_owned_starts => {
+                    if let Some(p) = provider {
+                        p.record_handle_detached(orchestration_name, crate::HandleKind::SubOrchestration.as_str(), 1);
+                    }
+                }
+                crate::EventKind::ActivityScheduled { handle: Some(_), .. } if sends_owned_starts => {
+                    if let Some(p) = provider {
+                        p.record_handle_detached(orchestration_name, crate::HandleKind::Activity.as_str(), 1);
+                    }
+                }
+                crate::EventKind::HandleSettled { handle, outcome } => {
+                    let kind = handles::parse_handle_id(handle)
+                        .and_then(|p| p.kind.to_public())
+                        .unwrap_or(crate::HandleKind::SubOrchestration);
+                    let outcome_label = match outcome {
+                        crate::HandleOutcome::Completed { .. } => "completed",
+                        crate::HandleOutcome::Failed { .. } => "failed",
+                    };
+                    if let Some(p) = provider {
+                        p.record_handle_settled(orchestration_name, kind.as_str(), outcome_label, 1);
+                    }
+                }
+                crate::EventKind::HandleReleased { handle, reason } => {
+                    let kind = handles::parse_handle_id(handle)
+                        .and_then(|p| p.kind.to_public())
+                        .unwrap_or(crate::HandleKind::SubOrchestration);
+                    let reason_label = match reason {
+                        crate::HandleReleaseReason::Read => "read",
+                        crate::HandleReleaseReason::Explicit => "explicit",
+                    };
+                    if let Some(p) = provider {
+                        p.record_handle_released(orchestration_name, kind.as_str(), reason_label, 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Unmatched replies dropped during prep_completions (rule H26).
+        if let Some(p) = provider {
+            if telemetry.unmatched_sub_replies > 0 {
+                p.record_handle_unmatched_replies(
+                    orchestration_name,
+                    crate::HandleKind::SubOrchestration.as_str(),
+                    telemetry.unmatched_sub_replies,
+                );
+            }
+            if telemetry.unmatched_activity_replies > 0 {
+                p.record_handle_unmatched_replies(
+                    orchestration_name,
+                    crate::HandleKind::Activity.as_str(),
+                    telemetry.unmatched_activity_replies,
+                );
+            }
+        }
+
+        // Rollover carry histograms, warning (H36), and cap failure (H20).
+        if let Some(carry) = &telemetry.carry {
+            if carry.cap_exceeded {
+                tracing::error!(
+                    target: "duroxide::runtime",
+                    instance_id = %instance_id,
+                    orchestration_name = %orchestration_name,
+                    execution_id = execution_id,
+                    record_count = carry.record_count,
+                    bytes = carry.bytes,
+                    untaken_results = carry.untaken_count,
+                    oldest_handles = %handles::format_oldest_handles(&carry.oldest_handles),
+                    "Rollover carried handles exceeded hard cap; orchestration failed"
+                );
+                if let Some(p) = provider {
+                    p.record_handle_carry_cap_failure(orchestration_name);
+                }
+            } else if carry.record_count > 0 {
+                if let Some(p) = provider {
+                    p.record_handle_carry(
+                        orchestration_name,
+                        carry.record_count,
+                        carry.bytes,
+                        carry.untaken_count,
+                        carry.oldest_age,
+                    );
+                }
+                if carry.record_count > self.options.handle_carry_warn_records
+                    || carry.bytes > self.options.handle_carry_warn_bytes
+                {
+                    tracing::warn!(
+                        target: "duroxide::runtime",
+                        instance_id = %instance_id,
+                        orchestration_name = %orchestration_name,
+                        execution_id = execution_id,
+                        record_count = carry.record_count,
+                        bytes = carry.bytes,
+                        untaken_results = carry.untaken_count,
+                        oldest_handles = %handles::format_oldest_handles(&carry.oldest_handles),
+                        "Rollover carried handles exceeded warning limit"
+                    );
+                    if let Some(p) = provider {
+                        p.record_handle_carry_warning(orchestration_name);
+                    }
+                }
+            }
+        }
+
+        // Owner-end untaken dropped results and cancels sent (rule H37).
+        if let Some(owner_end) = &telemetry.owner_end {
+            for (kind, count) in &owner_end.untaken_by_kind {
+                if let Some(p) = provider {
+                    p.record_handle_untaken_dropped(orchestration_name, kind.as_str(), *count);
+                }
+            }
+            for (kind, count) in &owner_end.cancels_by_kind {
+                if let Some(p) = provider {
+                    p.record_handle_owner_end_cancels(orchestration_name, kind.as_str(), *count);
+                }
+            }
+            let total_untaken = owner_end.total_untaken();
+            let total_cancels = owner_end.total_cancels();
+            if total_untaken > 0 || total_cancels > 0 {
+                tracing::info!(
+                    target: "duroxide::runtime",
+                    instance_id = %instance_id,
+                    orchestration_name = %orchestration_name,
+                    execution_id = execution_id,
+                    untaken_dropped = total_untaken,
+                    owner_end_cancels = total_cancels,
+                    "Owner ended with outstanding durable handles"
+                );
+            }
         }
     }
 

@@ -106,6 +106,7 @@ async fn worker_attempt_count_increments_on_lock_expiry() {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         })
         .await
         .expect("enqueue should succeed");
@@ -138,6 +139,7 @@ async fn worker_attempt_count_increments_on_lock_expiry() {
                 execution_id: INITIAL_EXECUTION_ID,
                 id: 1,
                 result: "done".to_string(),
+                handle: None,
             }),
         )
         .await

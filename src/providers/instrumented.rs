@@ -172,6 +172,49 @@ impl Provider for InstrumentedProvider {
         result
     }
 
+    fn supports_owned_activities(&self) -> bool {
+        self.inner.supports_owned_activities()
+    }
+
+    async fn ack_orchestration_item_with_owned_cancels(
+        &self,
+        lock_token: &str,
+        execution_id: u64,
+        history_delta: Vec<Event>,
+        worker_items: Vec<WorkItem>,
+        orchestrator_items: Vec<WorkItem>,
+        metadata: ExecutionMetadata,
+        cancelled_activities: Vec<ScheduledActivityIdentifier>,
+        owned_activity_cancels: Vec<crate::providers::OwnedActivityCancel>,
+    ) -> Result<(), ProviderError> {
+        let start = std::time::Instant::now();
+        let result = self
+            .inner
+            .ack_orchestration_item_with_owned_cancels(
+                lock_token,
+                execution_id,
+                history_delta,
+                worker_items,
+                orchestrator_items,
+                metadata,
+                cancelled_activities,
+                owned_activity_cancels,
+            )
+            .await;
+        let duration = start.elapsed();
+
+        self.record_operation(
+            "ack_orchestration_item",
+            duration,
+            if result.is_ok() { "success" } else { "error" },
+        );
+        if let Err(ref e) = result {
+            self.record_error("ack_orchestration_item", e);
+        }
+
+        result
+    }
+
     async fn abandon_orchestration_item(
         &self,
         lock_token: &str,

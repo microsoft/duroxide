@@ -1,0 +1,8 @@
+AnySafety	WaitAnyReplay	comparison	PASS	All bounded orders, validations, races, claims, effects and replay prefixes
+AnyWitness	WaitAnyReplay	diagnostic	Wit_Batch	First ready poll picks failed duplicate at index 1; drop claim, reclaim and take
+AnyDrop	WaitAnyReplay	diagnostic	Wit_Drop	Queue wins, pending wait drops, fresh wait still takes activity
+AnyInvalid	WaitAnyReplay	diagnostic	Wit_Invalid	Sibling release invalidates a blocked wait despite a newly ready child
+AnyBoundary	WaitAnyReplay	diagnostic	Wit_Boundary	Buffered queue opens wait only after both commands bind
+AnyLookahead	WaitAnyReplay	deliberate	Inv_FirstReadyPoll	Writer peeks at later child settlement in the same batch
+AnyAcross	WaitAnyReplay	deliberate	Inv_SameWinner	Replay peeks past an unmatched timer schedule into another batch
+AnyReplay	WaitAnyReplay	deliberate	Inv_SameWinner	Replay picks last carried tie instead of first without changing commands

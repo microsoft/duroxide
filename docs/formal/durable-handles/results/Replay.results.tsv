@@ -46,3 +46,8 @@ ReplayFaultRecordAtBind	HandleReplay	deliberate	Inv_VisibleAtDetach	Inv_VisibleA
 ReplayFaultDrawOnError	HandleReplay	deliberate	Inv_SeedDiscipline	Inv_SeedDiscipline	4	12
 ReplayFaultKeepRefused	HandleReplay	deliberate	Inv_Refused	Inv_Refused	4	12
 ReplayFaultMidGroup	HandleReplay	deliberate	Inv_SameValues	Inv_SameValues	696	12
+ReplayG11EarlyReturn	HandleReplay	comparison	PASS	PASS	11	0
+ReplayEndpointEarlyReturn	HandleReplay	diagnostic	Wit_EarlyReturn	Wit_EarlyReturn	10	12
+ReplayFaultEarlyReturn	HandleReplay	deliberate	Inv_G11EarlyReturn	Inv_G11EarlyReturn	10	12
+ReplayOrdinaryEarlyReturn	HandleReplay	comparison	PASS	PASS	13	0
+ReplayWitnessOrdinaryEarlyReturn	HandleReplay	diagnostic	Wit_OrdinaryEarlyReturn	Wit_OrdinaryEarlyReturn	12	12

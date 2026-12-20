@@ -61,6 +61,7 @@ fn continue_as_new(
         parent_execution_id,
         carry_forward_events: vec![("Evt".to_string(), "payload".to_string())],
         initial_custom_status: None,
+        carried_handles: None,
     }
 }
 

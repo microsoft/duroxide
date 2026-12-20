@@ -322,11 +322,14 @@ impl HistoryManager {
     /// terminated, we delete the worker queue entries for any in-flight activities to signal
     /// to the worker that the activity has been cancelled.
     pub fn compute_inflight_activities(&self, instance: &str, execution_id: u64) -> Vec<ScheduledActivityIdentifier> {
-        // Collect all scheduled activity event IDs (ordered, so cancellations are deterministic)
+        // Collect all scheduled ordinary activity event IDs (ordered, so cancellations are deterministic).
+        // Owned activities (handle: Some(_)) are excluded from ordinary rollover and terminal cleanup
+        // (rules H39, H40; 03-runtime-design.md §11.2).
+        // TLA+: docs/formal/activity-handles/ActivityDetach.tla Roll
         let scheduled: std::collections::BTreeSet<u64> = self
             .full_history_iter()
             .filter_map(|e| {
-                if matches!(&e.kind, EventKind::ActivityScheduled { .. }) {
+                if matches!(&e.kind, EventKind::ActivityScheduled { handle: None, .. }) {
                     Some(e.event_id)
                 } else {
                     None
@@ -599,6 +602,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -629,6 +634,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         };
         for batch in [vec![duplicate.clone(), can.clone()], vec![can, duplicate]] {
             let reader = WorkItemReader::from_messages(&batch, &history, "instance");
@@ -654,6 +660,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )]);
         let reader = WorkItemReader::from_messages(
@@ -693,6 +701,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             );
             start.duroxide_version = stamp.into();
@@ -708,6 +718,7 @@ mod tests {
                         input: "".into(),
                         session_id: None,
                         tag: None,
+                        handle: None,
                     },
                 ));
             }
@@ -747,6 +758,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -776,6 +789,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -812,6 +827,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -852,6 +869,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
             Event::with_event_id(
@@ -877,6 +896,8 @@ mod tests {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             ),
         ];
@@ -904,6 +925,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -930,6 +953,7 @@ mod tests {
                 execution_id: 1,
                 id: 1,
                 result: "result".to_string(),
+                handle: None,
             },
         ];
 
@@ -958,6 +982,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
 
         let history_mgr = HistoryManager::from_history(&[]);
@@ -984,6 +1009,7 @@ mod tests {
             parent_execution_id: Some(7),
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
 
         let history_mgr = HistoryManager::from_history(&[]);
@@ -1010,6 +1036,7 @@ mod tests {
             parent_execution_id: None,
             carry_forward_events: vec![],
             initial_custom_status: None,
+            carried_handles: None,
         }];
         let history = vec![Event::with_event_id(
             1,
@@ -1025,6 +1052,8 @@ mod tests {
                 parent_execution_id: Some(7),
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -1045,6 +1074,7 @@ mod tests {
                 execution_id: 1,
                 id: 1,
                 result: "result".to_string(),
+                handle: None,
             },
             WorkItem::TimerFired {
                 instance: "test-inst".to_string(),
@@ -1068,6 +1098,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
 
@@ -1151,6 +1183,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1192,6 +1226,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mgr = HistoryManager::from_history(&history);
@@ -1213,6 +1249,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ));
         assert!(!mgr.is_full_history_empty());
@@ -1234,6 +1272,8 @@ mod tests {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )];
         let mut mgr = HistoryManager::from_history(&history);
@@ -1276,6 +1316,7 @@ mod tests {
                     ("Y".to_string(), "old-y".to_string()),
                 ],
                 initial_custom_status: None,
+                carried_handles: None,
             },
             WorkItem::QueueMessage {
                 instance: "inst".to_string(),

@@ -190,6 +190,7 @@ fn schedule_activity_on_session_session_id_mismatch_causes_nondeterminism() {
                 input: "my-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -579,6 +580,7 @@ fn tag_mismatch_on_replay_causes_nondeterminism() {
                 input: "data".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -608,6 +610,7 @@ fn tag_value_change_on_replay_causes_nondeterminism() {
                 input: "data".to_string(),
                 session_id: None,
                 tag: Some("gpu".to_string()),
+                handle: None,
             },
         ),
     ];
@@ -636,6 +639,7 @@ fn tag_removal_on_replay_causes_nondeterminism() {
                 input: "data".to_string(),
                 session_id: None,
                 tag: Some("gpu".to_string()),
+                handle: None,
             },
         ),
     ];

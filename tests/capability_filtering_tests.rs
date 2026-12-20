@@ -998,6 +998,7 @@ async fn activity_completion_after_continue_as_new_is_discarded() {
                 execution_id: INITIAL_EXECUTION_ID, // Old execution
                 id: 999,
                 result: "stale-result".to_string(),
+                handle: None,
             },
             None,
         )

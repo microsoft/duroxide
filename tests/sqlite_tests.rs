@@ -138,6 +138,7 @@ async fn test_sqlite_worker_fetch_waits_for_writer_and_cancellation_releases_tra
         input: String::new(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     store.enqueue_for_worker(item.clone()).await.unwrap();
 
@@ -261,6 +262,7 @@ async fn test_worker_ready_index_on_file_backed_create_and_upgrade() {
             input: "preserved".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         };
         store.enqueue_for_worker(item.clone()).await.unwrap();
         let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
@@ -318,6 +320,7 @@ async fn test_file_backed_startup_rejects_migration_checksum_mismatch() {
         input: "preserved".to_string(),
         session_id: None,
         tag: None,
+        owned: None,
     };
     store.enqueue_for_worker(item.clone()).await.unwrap();
     let (version, mut checksum): (i64, Vec<u8>) =
@@ -439,6 +442,8 @@ async fn test_sqlite_provider_basic() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -451,6 +456,7 @@ async fn test_sqlite_provider_basic() {
                 input: "test-input".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -641,6 +647,7 @@ async fn test_sqlite_basic_persistence() {
                 input: "test-input".to_string(),
                 session_id: None,
                 tag: None,
+                owned: None,
             })
             .await
             .expect("Failed to enqueue worker work");
@@ -654,6 +661,7 @@ async fn test_sqlite_basic_persistence() {
                 input: "test-input-2".to_string(),
                 session_id: None,
                 tag: None,
+                owned: None,
             })
             .await
             .expect("Failed to enqueue worker work 2");
@@ -705,6 +713,7 @@ async fn test_sqlite_basic_persistence() {
                     execution_id: 1,
                     id: 1,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -717,6 +726,7 @@ async fn test_sqlite_basic_persistence() {
                     execution_id: 1,
                     id: 2,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -812,6 +822,8 @@ async fn test_sqlite_file_concurrent_access() {
                         parent_execution_id: None,
                         carry_forward_events: None,
                         initial_custom_status: None,
+                        carried_handles: None,
+                        owned_activities_unsupported: None,
                     },
                 )],
                 vec![],
@@ -970,6 +982,8 @@ async fn test_sqlite_provider_transactional() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -982,6 +996,7 @@ async fn test_sqlite_provider_transactional() {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
         Event::with_event_id(
@@ -994,6 +1009,7 @@ async fn test_sqlite_provider_transactional() {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
         Event::with_event_id(
@@ -1006,6 +1022,7 @@ async fn test_sqlite_provider_transactional() {
                 input: "{}".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -1019,6 +1036,7 @@ async fn test_sqlite_provider_transactional() {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
         WorkItem::ActivityExecute {
             instance: instance.to_string(),
@@ -1028,6 +1046,7 @@ async fn test_sqlite_provider_transactional() {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
         WorkItem::ActivityExecute {
             instance: instance.to_string(),
@@ -1037,6 +1056,7 @@ async fn test_sqlite_provider_transactional() {
             input: "{}".to_string(),
             session_id: None,
             tag: None,
+            owned: None,
         },
     ];
 
@@ -1079,6 +1099,7 @@ async fn test_sqlite_provider_transactional() {
                     execution_id: 1,
                     id,
                     result: "done".to_string(),
+                    handle: None,
                 }),
             )
             .await
@@ -1135,6 +1156,8 @@ async fn test_sqlite_provider_timer_queue() {
                     parent_execution_id: None,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![],
@@ -1192,6 +1215,8 @@ async fn test_execution_status_running() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1204,6 +1229,7 @@ async fn test_execution_status_running() {
                 input: "test".to_string(),
                 session_id: None,
                 tag: None,
+                handle: None,
             },
         ),
     ];
@@ -1271,6 +1297,8 @@ async fn test_execution_output_captured_on_continue_as_new() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -1369,6 +1397,8 @@ async fn test_instrumented_provider_semantic_equivalence() {
             parent_execution_id: None,
             carry_forward_events: None,
             initial_custom_status: None,
+            carried_handles: None,
+            owned_activities_unsupported: None,
         },
     )];
 

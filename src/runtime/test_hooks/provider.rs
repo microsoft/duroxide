@@ -106,6 +106,38 @@ impl Provider for TestProvider {
         .await
     }
 
+    fn supports_owned_activities(&self) -> bool {
+        self.inner.supports_owned_activities()
+    }
+
+    async fn ack_orchestration_item_with_owned_cancels(
+        &self,
+        token: &str,
+        execution_id: u64,
+        history: Vec<Event>,
+        workers: Vec<WorkItem>,
+        orchestrators: Vec<WorkItem>,
+        metadata: ExecutionMetadata,
+        cancellations: Vec<ScheduledActivityIdentifier>,
+        owned_activity_cancels: Vec<crate::providers::OwnedActivityCancel>,
+    ) -> Result<(), ProviderError> {
+        self.operation(
+            ProviderOperation::AcknowledgeOrchestration,
+            true,
+            self.inner.ack_orchestration_item_with_owned_cancels(
+                token,
+                execution_id,
+                history,
+                workers,
+                orchestrators,
+                metadata,
+                cancellations,
+                owned_activity_cancels,
+            ),
+        )
+        .await
+    }
+
     async fn ack_work_item(&self, token: &str, completion: Option<WorkItem>) -> Result<(), ProviderError> {
         self.operation(
             ProviderOperation::AcknowledgeActivity,

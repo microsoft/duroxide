@@ -210,6 +210,7 @@ async fn stale_only_batch_waits_for_the_can_start() {
         execution_id: 1,
         id: 99,
         result: "stale".into(),
+        handle: None,
     };
     seed_waiting_can(provider.as_ref(), instance, "Transition", stale).await;
     enqueue_successor(
@@ -305,6 +306,8 @@ async fn live_collision_ignores_only_the_same_known_parent_call() {
                     parent_execution_id: recorded_generation,
                     carry_forward_events: None,
                     initial_custom_status: None,
+                    carried_handles: None,
+                    owned_activities_unsupported: None,
                 },
             )],
             vec![start(incoming.0, incoming.1), late_input(instance)],
@@ -434,6 +437,8 @@ async fn missing_can_start_fails_successor_with_previous_parent_not_a_duplicate_
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )],
         vec![],
@@ -690,6 +695,8 @@ async fn failure_commit_must_preserve_collision_notification() {
                 parent_execution_id: None,
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         )],
         vec![start_item(Some("incoming-parent".into()))],
@@ -842,6 +849,8 @@ async fn seed_can_execution(
                 parent_execution_id: parent.map(|_| 1),
                 carry_forward_events: None,
                 initial_custom_status: None,
+                carried_handles: None,
+                owned_activities_unsupported: None,
             },
         ),
         Event::with_event_id(
@@ -907,6 +916,7 @@ async fn enqueue_successor(provider: &PoisonInjectingProvider, instance: &str, n
                 parent_execution_id: None,
                 carry_forward_events: vec![],
                 initial_custom_status: None,
+                carried_handles: None,
             },
             delay,
         )

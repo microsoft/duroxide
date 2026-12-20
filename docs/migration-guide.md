@@ -2,6 +2,130 @@
 
 This guide helps you migrate between Duroxide versions and handle orchestration versioning.
 
+## Durable handles (`0.4.0`)
+
+Version `0.4.0` adds durable handles for sub-orchestrations and activities (`DurableHandle`,
+`DurableHandleWait`, `DurableHandleAnyWait`, `DurableHandleClaim`, `DurableHandleError`,
+`NotDetachable`, `HandleOutcome`, and `HandleReleaseReason`). Handle calls are gated to
+executions whose `OrchestrationStarted` event carries `duroxide_version >= 0.4.0`; older
+executions return `Err(DurableHandleError::Unsupported)` and write no handle events. Owned
+activities additionally require a provider reporting `Provider::supports_owned_activities() == true`
+(`SqliteProvider` supports them; external providers default to `false` until they implement
+`Provider::ack_orchestration_item_with_owned_cancels`).
+
+### Source break on `EventKind`, `WorkItem`, and `CarriedHandle`
+
+`0.4.0` is a breaking minor release under Cargo's `0.x` rules for code that constructs
+changed enum variants literally or matches `EventKind` exhaustively:
+
+- **`EventKind::SubOrchestrationScheduled`** gains `handle: Option<String>`.
+  Existing struct literals must add `handle: None`.
+- **`EventKind::ActivityScheduled`** gains `handle: Option<String>`.
+  Existing struct literals must add `handle: None`.
+- **`EventKind::OrchestrationStarted`** gains `carried_handles: Option<Vec<CarriedHandle>>`
+  and `owned_activities_unsupported: Option<bool>`.
+  Existing struct literals must add `carried_handles: None` and `owned_activities_unsupported: None`.
+- **`WorkItem::ContinueAsNew`** gains `carried_handles: Option<Vec<CarriedHandle>>`.
+  Existing struct literals must add `carried_handles: None`.
+- **`WorkItem::ActivityExecute`** gains `owned: Option<OwnedActivityMetadata>`.
+  Existing struct literals must add `owned: None`.
+- **`WorkItem::ActivityCompleted`** and **`WorkItem::ActivityFailed`** each gain
+  `handle: Option<String>`. Existing struct literals must add `handle: None`.
+- **`EventKind`** gains three new variants:
+  - `EventKind::HandleSettled { handle: String, outcome: HandleOutcome }`
+  - `EventKind::HandleCancelRequested { handle: String, reason: String }`
+  - `EventKind::HandleReleased { handle: String, reason: HandleReleaseReason }`
+- New public types and methods exported at the crate root, `duroxide::providers`, and `duroxide::runtime::replay_engine`:
+  - `DurableHandleAnyWait` (`Future<Output = Result<(usize, DurableHandleClaim), DurableHandleError>>`)
+  - `DurableHandleError::Empty` (`#[non_exhaustive]`)
+  - `CarriedHandle` (with `schedule_id: Option<u64>`, omitted when `None`)
+  - `HandleKind` (`#[non_exhaustive]`, variants `SubOrchestration` and `Activity`)
+  - `CarriedState` (`Running`, `CancelRequested`, `Settled(HandleOutcome)`)
+  - `OwnedActivityMetadata` and `OwnedActivityCancel` (exported from `duroxide::providers` and re-exported at crate root `duroxide`)
+  - `ReplayEngine::unmatched_activity_replies(&self) -> u64`
+- Additive `Provider` trait methods with defaults (external providers compile unchanged):
+  - `Provider::supports_owned_activities(&self) -> bool` (defaults to `false`)
+  - `Provider::ack_orchestration_item_with_owned_cancels(...)` (defaults to calling `ack_orchestration_item` when `owned_activity_cancels` is empty, returning a permanent error otherwise)
+
+### Wire and storage compatibility
+
+- Serialized JSON for `EventKind::SubOrchestrationScheduled`, `EventKind::ActivityScheduled`,
+  `WorkItem::ActivityCompleted`, and `WorkItem::ActivityFailed` omits `"handle"` when `None`;
+  `WorkItem::ActivityExecute` omits `"owned"` when `None`; `EventKind::OrchestrationStarted` and
+  `WorkItem::ContinueAsNew` omit `"carried_handles"` when `None`; `EventKind::OrchestrationStarted`
+  omits `"owned_activities_unsupported"` when `None`; and `CarriedHandle` omits `"schedule_id"`
+  when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), staying byte-identical
+  on capable providers for orchestrations that never detach a handle.
+- **`H34` exception on incapable `0.4.0+` providers:** When a `0.4.0+` execution starts on a
+  provider reporting `supports_owned_activities() == false`, its `OrchestrationStarted` event
+  records `"owned_activities_unsupported": true` so replay never infers support after a
+  mid-execution provider upgrade (`H42`). Older readers ignore the unknown field, and the `0.4.0`
+  version pin keeps older workers away from those executions. Each new execution (including a
+  `continue_as_new` successor) records its own capability at start.
+- Pre-`0.4.0` JSON without `"handle"`, `"owned"`, `"carried_handles"`, `"owned_activities_unsupported"`,
+  or `"schedule_id"` decodes cleanly to `None`.
+- On capable providers, orchestrations that never call `detach_handle()` write no new events or fields.
+- In `>= 0.4.0` executions, explicit sub-orchestration instance IDs matching the reserved handle
+  form (`{owner}::sub::h{16 lowercase hex}_{execution}_{position}`) are rejected immediately;
+  pre-`0.4.0` executions keep their existing rule.
+
+### Rolling upgrades and mixed fleets (`0.4.0`)
+
+An owned sub-orchestration child can run on any worker that has its orchestration registered,
+including an older worker. Upgrade every worker to a core containing the three prerequisite fixes
+(missing-instance queue handling, size-limit parent failure reply, and fallback-commit parent
+failure reply) before deploying orchestration code that calls `detach_handle()`:
+
+| Fleet | Rollout order |
+|---|---|
+| Rust workers | Deploy the `0.3.x` fix release to every worker first, then roll out `0.4.0`. |
+| Node.js or Python workers | Roll out the new binding release (which bundles the fixed core) to every worker first, then deploy orchestration code calling `detachHandle` / `detach_handle`. |
+
+What to expect during a rolling upgrade for owned sub-orchestrations:
+
+- **Version filter protection:** Executions started on `0.4.0` are pinned to `0.4.0`. Older
+  workers skip them automatically because their default `supported_replay_versions` upper bound
+  is their own core version.
+- **Owned children on older fixed workers:** An owned child has no initial version pin and can
+  run on a `0.3.x` worker with the prerequisite fixes. Its completion or failure echoes
+  `(parent_execution_id, parent_id)` and settles the owner's handle record.
+- **Pre-upgrade executions:** An execution started before `0.4.0` returns
+  `Err(DurableHandleError::Unsupported)` on every handle call until it rolls over onto a `0.4.0`
+  worker.
+- **Unfixed older workers:** A worker without the prerequisite fixes can end an owned child on a
+  size-limit or save failure without sending a reply, leaving the handle running until cancelled or
+  released (`duroxide_handle_carried_oldest_age` surfaces stalled handles).
+- **Delete and recreate during upgrade:** If an owner instance is deleted and recreated on an
+  older worker while an old owned child finishes, the older worker drops the late reply because
+  `parent_execution_id` carries the 62-bit handle seed rather than execution `1`.
+- **Startup check:** Confirm every worker logs `Orchestration dispatcher capability filter configured`
+  at startup with the expected `supported_range` before enabling the first `detach_handle()` call.
+
+### Owned-activity rollout (`0.4.0`, rule `H42`)
+
+Unlike owned sub-orchestrations, an execution version pin does not control which worker fetches
+`WorkItem::ActivityExecute`. Older activity workers can ignore `ActivityExecute.owned` and emit
+unmarked replies, and older orchestration workers can misread marked activity replies after
+instance reuse. Follow this rollout order before calling `detach_handle()` on any activity:
+
+- **Execution and provider capability:** Owned activity detaches require both a `>= 0.4.0`
+  execution and recorded support (`OrchestrationStarted.owned_activities_unsupported` absent).
+  When a `0.4.0+` execution starts on a provider reporting `supports_owned_activities() == false`,
+  `OrchestrationStarted` records `owned_activities_unsupported: Some(true)` and replay reads only
+  that recorded pin (never the live provider), returning `Err(DurableHandleError::Unsupported)`
+  before marking or starting work even if the provider upgrades mid-execution.
+- **Storage first:** Install any provider conditional-cancellation procedure migration (for
+  PostgreSQL providers in step 4) and verify startup support. Never silently substitute ordinary
+  cancellation.
+- **Workers before callers:** Upgrade or drain every eligible activity worker and every
+  orchestration worker (including packaged Node.js and Python native binaries) before enabling
+  application calls that detach activities.
+- **Provider downgrade / rollback:** Stop new activity detaches and drain all owned activity work
+  rows, carried activity records, and marked activity replies before allowing an older worker or
+  incapable provider back. A runtime whose live provider reports `supports_owned_activities() == false`
+  refuses and abandons any turn that carries owned-activity history, carried activity records,
+  marked activity replies, or would start or cancel owned activity work.
+
 ## Race cancellation semantics (reserved 0.1.31)
 
 The queue, positional-signal, and continue-as-new fixes share one execution
