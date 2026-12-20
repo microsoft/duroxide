@@ -1,6 +1,6 @@
 # Duroxide on Azure Cosmos DB
 
-**High-level design · Proposal for discussion · Revision 3 (December 19, 2026)**
+**High-level design · Proposal for discussion · Revision 4 (December 19, 2026)**
 
 Nothing in this document is built or measured. The target is Azure Cosmos DB for NoSQL with one write region.
 
@@ -105,7 +105,7 @@ A sub-orchestration with a caller-chosen ID is placed by its own ID, so it forms
 
 A sender compares partition keys. Equal keys mean one batch. Different keys mean the outbox.
 
-<img src="diagrams/hld-02-data-model.svg" alt="The Work container holds one logical partition per tree. The partition tree:order-42 holds instance headers, history pages, the orchestrator queue, the worker queue, the outbox and delivery records. The detached orchestration audit-9 has its own partition. The Leases container holds feed-range leases, session locks and the node registry." width="560">
+<img src="diagrams/hld-02-data-model.svg" alt="The Work container holds one logical partition per tree. The partition tree:order-42 holds instance headers, history pages, the orchestrator queue, the worker queue, the outbox and stream records. The detached orchestration audit-9 has its own partition. The Leases container holds feed-range leases, session locks and the node registry." width="560">
 
 | Document | Purpose | Lifetime |
 |---|---|---|
@@ -114,8 +114,8 @@ A sender compares partition keys. Equal keys mean one batch. Different keys mean
 | Orchestrator message | One item of an instance's orchestrator queue, with a visible-at time. | Deleted by the turn that consumes it. |
 | Work item | One activity request with session ID, tag, visible-at time, lock and attempt count. | Deleted when the activity completes. |
 | Key-value entry | One key of an instance's key-value state. | Updated in place. |
-| Outbox message | A message for an instance in another logical partition, with its delivery ID. | Deleted after delivery. |
-| Delivery record | Proof that one outbox message arrived. The receiver uses it to reject duplicates. | Kept until the sender confirms. It then expires after a grace period. |
+| Outbox message | A message for an instance in another logical partition, with its sequence number. | Deleted after delivery. |
+| Stream record | The highest sequence number that one receiver got from one sender. The receiver uses it to reject duplicates. | Expires 30 days after its last write. |
 
 **The queues are documents, not a service.** Enqueue is an insert in the same batch as the state change that caused it. Dequeue is peek-lock on the document, then a delete in the ack batch. An enqueue never writes the instance header, so it cannot disturb a lock.
 
@@ -205,22 +205,24 @@ Two cases send a message to another logical partition. A detached start creates 
 
 A batch cannot span both partitions. The provider uses the transactional outbox pattern with an idempotent receiver. The example is `order-42` starting `audit-9`.
 
-<img src="diagrams/hld-06-outbox.svg" alt="Outbox sequence. The turn batch in tree:order-42 writes history and an outbox message. The relay delivers it to tree:audit-9 in one batch that creates the start message and a delivery record. The relay then deletes the outbox message. A retry repeats the delivery, fails with a conflict on the delivery record, and counts as delivered." width="560">
+<img src="diagrams/hld-06-outbox.svg" alt="Outbox sequence. The turn batch in tree:order-42 writes history and an outbox message. The relay delivers it to tree:audit-9 in one batch that creates the start message and advances a stream record. The relay then deletes the outbox message. A retry repeats the delivery, finds the sequence number in the stream record, and counts as delivered." width="560">
 
-1. **Commit.** The turn's batch writes an outbox message beside the history. The message carries a unique delivery ID, fixed at commit.
-2. **Deliver.** One batch in the destination partition inserts the orchestrator message and a delivery record keyed by the delivery ID.
-3. **Confirm.** The relay deletes the outbox message. It then sets the delivery record to expire after a grace period.
-4. **Retry.** After a crash or a lost reply, step 2 runs again with the same delivery ID. The batch fails because the delivery record exists. The relay confirms the record and continues with step 3.
+1. **Commit.** The turn's batch writes an outbox message beside the history. The message carries the sender's ID, the sender's incarnation and a sequence number, fixed at commit.
+2. **Deliver.** One batch in the destination partition inserts the orchestrator message and advances the stream record of that sender to the sequence number.
+3. **Confirm.** The relay deletes the outbox message.
+4. **Retry.** After a crash or a lost reply, step 2 runs again. The relay reads the stream record first. If it already holds that sequence number, the message arrived, and the relay continues with step 3.
+
+A **stream** is the messages from one incarnation of one sender to one receiver. The receiver keeps one stream record per stream. This is the sender ID, epoch and sequence number scheme of an idempotent producer.
 
 **The ack delivers first.** The node that committed the turn acts as the first relay. It runs steps 2 and 3 before the ack returns, unless an earlier message for that destination is still pending. In the normal path the destination is therefore fetchable when the ack returns. If that attempt fails, the ack still succeeds, because the turn is committed. The outbox relay on the range's lease owner then retries. It finds pending messages through the change feed and the range scan.
 
-**Order.** Each outbox message has a sequence number within its source partition. Every delivery path sends the messages for one destination in that order. It sends a message only after all earlier ones for that destination are delivered. A cancellation therefore never overtakes its start.
+**Order.** Each outbox message has a sequence number from its emitting instance. Every delivery path sends the messages for one destination in that order. It sends a message only after all earlier ones for that destination are delivered. A cancellation therefore never overtakes its start.
 
 **ID collisions.** Two parents can choose the same child ID. Both start messages reach the same orchestrator queue, as they do in the SQL providers. Collision handling stays in the Duroxide runtime. The provider needs no name reservation.
 
-**Links and deletion.** The parent's partition keeps a link to each child in another partition. Tree listing and cascading deletion follow these links. Deleting a tree keeps its undelivered outbox messages until they are delivered.
+**Links and deletion.** The parent's partition keeps a link to each child in another partition. Tree listing and cascading deletion follow these links. Deleting a tree delivers its pending messages for instances outside the tree. It drops the messages for its own members and closes their streams, so that a late delivery cannot create a deleted child again.
 
-**Guarantee.** An outbox message stays until it is delivered, so delivery is at-least-once. The delivery record makes the receiver idempotent, so each message is enqueued once. The Duroxide runtime relies on that for child starts. The source commit and the destination write are not simultaneous.
+**Guarantee.** An outbox message stays until it is delivered, so delivery is at-least-once. The stream record makes the receiver idempotent, so each message is enqueued once. The Duroxide runtime relies on that for child starts. The source commit and the destination write are not simultaneous.
 
 **Limit.** An outbox delivers messages. It cannot provide mutual exclusion across partitions. Session affinity therefore uses its own lock (section 7).
 
@@ -297,7 +299,7 @@ The next table lists each failure, the mechanism that keeps the result correct, 
 | Failure | What keeps the result correct | Recovery |
 |---|---|---|
 | A node stops before a turn's ack. | Nothing was committed. | The instance lock expires. Another dispatcher replays the turn. |
-| A node stops after the ack, before outbox delivery. | The outbox message committed with the turn. | The relay delivers it. The delivery record prevents a duplicate. |
+| A node stops after the ack, before outbox delivery. | The outbox message committed with the turn. | The relay delivers it. The stream record prevents a duplicate. |
 | A worker stalls past its lock expiry. | The ETag check rejects its ack if another worker took the item. | The item is redelivered. The activity may run twice. |
 | A feed-range lease owner stops. | Item locks do not depend on the lease. | Another node takes the lease, runs the range scan and resumes the feed. |
 | Two nodes act as owner of one range. | Every lock is a conditional write. | The stale owner's next lease renewal fails. |
@@ -376,11 +378,11 @@ Measure four things first: RU per activity call, change-feed RU at high write ra
 
 | # | Decision | Proposed direction |
 |---|---|---|
-| 1 | Turns above one batch | The first version keeps one batch and fails a larger turn. The [orchestration turn](12-orchestration-turn.md) specification proposes a staged commit as the next step. |
+| 1 | Turns above one batch | The first version keeps one batch and fails a larger turn. A fetch returns a bounded number of messages. A staged commit is not designed yet. |
 | 2 | Strict session affinity | Closed on December 19, 2026: strict (section 7). |
 | 3 | Visibility between processes | Work from another process waits for a hint, a feed read or a scan. [Work discovery](14-work-discovery.md) lists this as a deviation. Confirm that users and the validation suite accept the delay. |
-| 4 | Atomic deletion | [Management and deletion](16-management-and-deletion.md) proposes tombstones first, then a restartable sweep. Deletion is atomic only inside one partition, up to 100 instances. A late ack fails on the tombstone. |
-| 5 | Delivery-record retention | [Cross-partition messaging](15-cross-partition-messaging.md) proposes no expiry until the sender confirms, then a grace period of one hour. That costs one more write per message. |
+| 4 | Atomic deletion | [Management and deletion](16-management-and-deletion.md) proposes tombstones first, then a purge that only rolls forward. The fence is atomic inside one partition, up to 100 instances. A late ack fails on the tombstone. Every stored document names its incarnation, so an old deletion cannot touch a new instance with the same ID. |
+| 5 | Retention of the receiver's record | [Cross-partition messaging](15-cross-partition-messaging.md) proposes one stream record per sender and receiver, kept 30 days after its last write. It needs no confirmation write. It assumes that no request is applied more than 30 days late. |
 | 6 | Peer channel transport | Direct RPC between nodes costs no RU but needs network reachability. A per-node mailbox document costs about one write per forwarded item. Propose direct RPC. |
 | 7 | Change-feed and scan cost | Feed reads grow with write volume, including lock writes. Measure both. The fallback is hints plus the range scan, without the feed. |
 | 8 | Session bookkeeping | Duroxide updates a session's last-activity time on fetch, renewal and ack. The fetch write records it. Propose that ack and renewal times ride on the next session-lock write. |

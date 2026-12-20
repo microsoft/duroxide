@@ -1,6 +1,6 @@
 # Data model
 
-**Detailed specification 10 · Duroxide provider for Azure Cosmos DB · Draft 1 (December 19, 2026)**
+**Detailed specification 10 · Duroxide provider for Azure Cosmos DB · Draft 2 (December 19, 2026)**
 
 This specification defines every stored document: its container, partition key, ID and fields. It is the naming authority for the other specifications. It follows the [high-level design](01-high-level-design.md) and is not built or measured.
 
@@ -79,25 +79,27 @@ The original text is always stored in a field of the document. The ID is never p
 | Type | Container | `id` |
 |---|---|---|
 | `instance` | `Work` | `instance\|<key(instance_id)>` |
-| `execution` | `Work` | `execution\|<key(instance_id)>\|<execution_id>` |
-| `history` | `Work` | `history\|<key(instance_id)>\|<execution_id>\|<page, 8 digits>` |
+| `execution` | `Work` | `execution\|<key(instance_id)>\|<incarnation>\|<execution_id>` |
+| `history` | `Work` | `history\|<key(instance_id)>\|<incarnation>\|<execution_id>\|<page, 8 digits>` |
 | `orch_msg` | `Work` | `orch_msg\|<key(instance_id)>\|<enqueue_id>` |
-| `work_item` | `Work` | `work_item\|<key(instance_id)>\|<execution_id>\|<activity_id>` |
-| `work_body` | `Work` | `work_body\|<key(instance_id)>\|<execution_id>\|<activity_id>` |
-| `kv` | `Work` | `kv\|<key(instance_id)>\|<key(kv_key)>` |
-| `custom_status` | `Work` | `custom_status\|<key(instance_id)>` |
+| `work_item` | `Work` | `work_item\|<key(instance_id)>\|<incarnation>\|<execution_id>\|<activity_id>` |
+| `work_body` | `Work` | `work_body\|<key(instance_id)>\|<incarnation>\|<execution_id>\|<activity_id>` |
+| `kv` | `Work` | `kv\|<key(instance_id)>\|<incarnation>\|<key(kv_key)>` |
+| `custom_status` | `Work` | `custom_status\|<key(instance_id)>\|<incarnation>` |
 | `outbox` | `Work` | `outbox\|<key(instance_id)>\|<incarnation>\|<seq, 12 digits>` |
-| `delivery` | `Work` | `delivery\|<delivery_id>` |
-| `child_link` | `Work` | `child_link\|<key(parent_instance_id)>\|<key(child_instance_id)>` |
+| `delivery` | `Work` | `delivery\|<key(source_instance_id)>\|<source incarnation>\|<key(dest_instance_id)>` |
+| `child_link` | `Work` | `child_link\|<key(parent_instance_id)>\|<parent incarnation>\|<key(child_instance_id)>` |
 | `range_lease` | `Leases` | `range\|<range_id>` |
 | `node` | `Leases` | `node\|<node_id>` |
 | `session_lock` | `Leases` | `session\|<key(session_id)>` |
 
-Two IDs are deterministic on purpose. A turn can delete a `work_item` by its activity identity, with no query. A second `delivery` with the same ID fails with a conflict.
+**Incarnation.** Each time an instance ID is created, its header gets a new `incarnation`, a UUID. Every document that the instance owns holds that incarnation in its ID. An instance ID that is deleted and created again therefore never reuses a document ID. A delete, a prune or a late write that was built for an old incarnation cannot touch a document of a new one. A reader takes the incarnation from the header first.
 
-An `outbox` ID holds the incarnation of its emitter. An instance ID that is deleted and created again never reuses an `outbox` ID.
+The header and the messages are the exceptions. The header ID has no incarnation, because one header exists per instance ID. A message is addressed by instance ID, because a client that sends a message does not know the incarnation.
 
-An `enqueue_id` is a 26-character, time-ordered unique ID. It holds the writer's clock in milliseconds and 80 random bits. One process never issues a smaller value after a larger one. Several messages of one batch get the same time part and rising suffixes.
+A `work_item` ID is deterministic on purpose. A turn can delete a `work_item` by its activity identity, with no query.
+
+An `enqueue_id` is a 26-character, time-ordered unique ID. It holds the writer's clock in milliseconds and 80 random bits. One process never issues a smaller value after a larger one. Several messages of one batch get rising values.
 
 ## 4. Documents in the Work container
 
@@ -108,12 +110,14 @@ One document per orchestration instance. It is the lock target of the instance a
 | Field | Type | Meaning |
 |---|---|---|
 | `instance_id` | string | The instance ID as the caller gave it. |
-| `incarnation` | string | A new UUID each time this instance ID is created. It makes delivery IDs unique after deletion and reuse. |
+| `incarnation` | string | A new UUID each time this instance ID is created. It is part of the ID of every document that the instance owns. |
 | `state` | string | `active`, or `deleted` for a tombstone. |
+| `delete_id`, `delete_force`, `deleted_at_ms` | string, boolean, number, or null | Set on a tombstone: the deletion that wrote it, its force flag and its time. |
 | `orchestration_name` | string or null | Set by the first ack. Null while the header is only a lock record. |
 | `orchestration_version` | string or null | Set by the first ack. |
 | `pinned_duroxide_version` | string or null | Runtime version pinned by the current execution. Fetch filters on it. |
-| `parent_instance_id` | string or null | Set for a sub-orchestration. |
+| `parent_instance_id` | string or null | Set for a sub-orchestration, by its first ack. |
+| `parent_incarnation` | string or null | The parent's incarnation, from the start message. Null if a client enqueued the start. |
 | `current_execution_id` | number | Starts at 1. Continue-as-new raises it. |
 | `status` | string or null | Status of the current execution, as the runtime reports it. |
 | `output` | string or null | Result or error of the current execution, once it ends. |
@@ -128,10 +132,12 @@ One document per orchestration instance. It is the lock target of the instance a
 | `locked_until_ms` | number or null | Expiry of the instance lock. |
 | `locked_messages` | array | The `enqueue_id` values of the messages that the current lock holder fetched. Empty while not locked. |
 | `message_attempts` | object | Fetch count of each message that was fetched and not yet consumed, by `enqueue_id`. |
-| `last_ack_token` | string or null | Lock token of the last committed ack. A retry after a lost reply reads it. |
+| `last_op_id` | string or null | Operation ID of the last committed ack or abandon. A retry after a lost reply reads it. |
 | `created_at_ms`, `updated_at_ms` | number | Writer clock, in milliseconds. |
 
-An enqueue never writes the header. Only fetch, renew, ack, abandon and delete write it. Each of them is a conditional write.
+An enqueue of a message never writes the header. Fetch, renew, ack, abandon and delete write it. An append call and a direct enqueue of a work item create it if it is absent, because they need the incarnation. They then replace it inside their batch. Each of them is a conditional write.
+
+Each provider call that writes makes one operation ID, a UUID, and reuses it for its retries. The call stores it in the document that it writes: `last_op_id` on the header, and `op_id` on a document that it creates.
 
 ### 4.2 Execution record (`execution`)
 
@@ -141,10 +147,11 @@ One document per execution of an instance. A turn writes it when an execution st
 |---|---|---|
 | `instance_id`, `execution_id` | string, number | Identity. |
 | `status`, `output` | string or null | Final status and result of this execution. |
-| `orchestration_name`, `orchestration_version` | string | As in the header at that time. |
+| `orchestration_name`, `orchestration_version` | string or null | As in the header at that time. Null until an ack names the orchestration. |
 | `pinned_duroxide_version` | string or null | Version pinned by this execution. |
-| `history_pages`, `event_count` | number | Final page and event counts. Set when the execution ends. |
+| `history_pages`, `event_count` | number | Page and event counts of this execution. Updated when another execution becomes current, by an append call, and when the execution ends. |
 | `started_at_ms`, `completed_at_ms` | number or null | Writer clock. |
+| `pruning` | boolean | True while a prune removes this execution. A reader then reports that the execution does not exist. |
 
 ### 4.3 History page (`history`)
 
@@ -156,6 +163,7 @@ One page holds the events that one turn appended, in order. A page is written on
 | `first_event_id`, `last_event_id` | number | Event ID range of this page. |
 | `event_count` | number | Count of events in this page. Management calls sum it from the index. |
 | `events` | array | The events, each as Duroxide serializes it. |
+| `op_id` | string or null | Operation ID of the append call that created the page. Null for a page that a turn's batch created. |
 | `created_at_ms` | number | Writer clock. |
 
 A turn whose events exceed 1 MiB writes several pages in the same batch.
@@ -171,12 +179,17 @@ One item of an instance's orchestrator queue: a start, a completion, a timer, an
 | `visible_at_ms` | number | The message is fetchable from this time. A timer or a delay sets it in the future. |
 | `kind` | string | Name of the `WorkItem` variant, for diagnostics and filters. |
 | `item` | object | The `WorkItem`, as Duroxide serializes it. |
-| `source_instance_id` | string or null | Set if an orchestration turn emitted the message. |
-| `source_seq` | number or null | The emitter's `next_emit_seq` value for this message. |
+| `op_id` | string or null | Operation ID of the call that created the message. |
+| `dest_incarnation` | string or null | Set if the message is meant for one incarnation of its receiver. Null on a client message and on a start. |
+| `source_instance_id`, `source_incarnation` | string or null | Set if a turn of another instance emitted the message. |
+| `source_seq` | number or null | The emitter's sequence number, if an outbox delivery created the message. |
+| `from_parent` | boolean | True on a message that a parent sends to its own child after the start. |
 
 A message is inserted once and deleted by the turn that consumes it. Only an abandon with a delay updates it, to move `visible_at_ms`.
 
 Attempt counts of messages live in the header, not here. A fetch therefore writes one document, however many messages it returns.
+
+**Stale messages.** A message can outlive the incarnation that it was meant for. A fetch never returns such a message. It is stale in two cases. Its `dest_incarnation` is set and differs from the header's `incarnation`. Or `from_parent` is true and its source differs from the parent of the instance. After the first ack, the parent is the header's `parent_instance_id` and `parent_incarnation`, and a null ID means no parent. Before the first ack, the parent is the source of the start message that the fetch returns. A child that a client started has a parent ID and no parent incarnation. For it, only the parent ID is compared. The turn's ack deletes a stale message. The [orchestration turn specification](12-orchestration-turn.md) defines the test in full.
 
 ### 4.5 Work item (`work_item`) and its body (`work_body`)
 
@@ -184,7 +197,7 @@ One activity request in the worker queue. The lock of the activity lives on this
 
 | Field | Type | Meaning |
 |---|---|---|
-| `instance_id`, `execution_id`, `activity_id` | string, number, number | Identity of the scheduled activity. |
+| `instance_id`, `incarnation`, `execution_id`, `activity_id` | string, string, number, number | Identity of the scheduled activity. The completion copies `incarnation` into `dest_incarnation`. |
 | `enqueue_id` | string | Order of scheduling. |
 | `session_id` | string or null | Set for a session-bound activity. |
 | `tag` | string or null | Routing tag of the activity. |
@@ -193,10 +206,11 @@ One activity request in the worker queue. The lock of the activity lives on this
 | `locked_until_ms` | number or null | Expiry of the work-item lock. |
 | `due_at_ms` | number | `locked_until_ms` while locked, else `visible_at_ms`. Indexed for the range scan. |
 | `attempt_count` | number | Number of fetches of this item. |
+| `op_id`, `last_op_id` | string or null | Operation ID of the call that created the item, and of the last abandon or release. |
 | `item` | object or null | The `WorkItem`, if its serialized size is at most 4 KiB. |
 | `has_body` | boolean | True if the `WorkItem` is stored in a `work_body` document. |
 
-A lock write replaces the whole `work_item`. A large activity input would make every lock write expensive. A `WorkItem` above 4 KiB therefore goes to a `work_body` document with the same key parts. The batch that creates or deletes the item also creates or deletes the body.
+A lock write replaces the whole `work_item`. A large activity input would make every lock write expensive. A `WorkItem` above 4 KiB therefore goes to a `work_body` document with the same key parts. The batch that creates or deletes the item also creates or deletes the body. A `work_body` holds the same identity fields, the item's `enqueue_id` and the whole `WorkItem` in `item`.
 
 ### 4.6 Key-value entry (`kv`) and custom status (`custom_status`)
 
@@ -210,22 +224,24 @@ Both types live outside the header, because the header is rewritten on every tur
 
 Duroxide needs two views of the key-value state. Replay starts from the base view. Clients read the base view overlaid with the delta. One `kv` document per key holds both. A delta counts as merged into the base in two cases. Its `delta_execution_id` is below the header's `current_execution_id`, or the header's `status` shows that the execution ended. So the end of an execution rewrites no `kv` document. The [orchestration turn specification](12-orchestration-turn.md) defines the rules.
 
-### 4.7 Outbox message (`outbox`) and delivery record (`delivery`)
+### 4.7 Outbox message (`outbox`) and stream record (`delivery`)
 
-An `outbox` document is a message for an instance that is not co-located with its emitter. A `delivery` document proves that one outbox message arrived.
+An `outbox` document is a message for an instance that is not co-located with its emitter. A **stream** is the sequence of messages from one incarnation of one emitter to one receiver. A `delivery` document is the receiver's record of one stream. It holds the highest sequence number that arrived.
 
 | Type | Field | Meaning |
 |---|---|---|
-| `outbox` | `source_instance_id`, `seq` | The emitter and its `next_emit_seq` value for this message. |
-| `outbox` | `delivery_id` | `<incarnation of the emitter>.<seq>`. Fixed when the turn commits. |
+| `outbox` | `source_instance_id`, `source_incarnation`, `seq` | The emitter, its incarnation and its `next_emit_seq` value for this message. |
 | `outbox` | `dest_instance_id`, `dest_pk` | The receiver and its partition key. |
-| `outbox` | `item` | The `WorkItem` to deliver. |
-| `outbox` | `visible_at_ms` | Visible-at time for the delivered message. |
-| `delivery` | `delivery_id` | The same value. Part of the ID. |
-| `delivery` | `source_instance_id`, `dest_instance_id`, `received_at_ms` | For diagnostics. |
-| `delivery` | `ttl` | Absent until the sender confirms. Then a grace period. |
+| `outbox` | `kind` | `message`, or `link` for the registration of a child link. |
+| `outbox` | `item` | The `WorkItem` to deliver. Null for the kind `link`. |
+| `outbox` | `visible_at_ms`, `dest_incarnation`, `from_parent` | Values for the delivered message. |
+| `delivery` | `source_instance_id`, `source_incarnation`, `dest_instance_id` | The stream. Part of the ID. |
+| `delivery` | `last_seq` | The highest sequence number that was delivered on this stream. |
+| `delivery` | `last_enqueue_id` | The `enqueue_id` of the last delivered message. The next one is larger. |
+| `delivery` | `closed` | True after a deletion closed the stream. A closed stream accepts no message. |
+| `delivery` | `updated_at_ms`, `ttl` | Writer clock, and a time to live of 30 days from the last write. |
 
-An `outbox` document lives in the emitter's partition. A `delivery` document lives in the receiver's partition.
+An `outbox` document lives in the emitter's partition. A `delivery` document lives in the receiver's partition. Deletion of the receiver does not remove it. The [cross-partition messaging specification](15-cross-partition-messaging.md) defines both.
 
 ### 4.8 Child link (`child_link`)
 
@@ -233,7 +249,7 @@ One document in the parent's partition for each child that is not co-located. Tr
 
 | Field | Type | Meaning |
 |---|---|---|
-| `parent_instance_id`, `child_instance_id` | string | The two ends. |
+| `parent_instance_id`, `parent_incarnation`, `child_instance_id` | string | The two ends. |
 | `child_pk` | string | Partition key of the child. |
 | `created_at_ms` | number | Writer clock. |
 
@@ -265,33 +281,33 @@ The [leases and locks specification](11-leases-and-locks.md) defines how these d
   { "id": "instance|order-42", "pk": "tree:order-42", "type": "instance", "v": 1,
     "instance_id": "order-42", "incarnation": "0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11",
     "state": "active", "orchestration_name": "ProcessOrder", "orchestration_version": "1.0.0",
-    "pinned_duroxide_version": "0.3.0", "parent_instance_id": null,
+    "pinned_duroxide_version": "0.3.0", "parent_instance_id": null, "parent_incarnation": null,
     "current_execution_id": 1, "status": "Running", "output": null,
     "history_pages": 1, "next_event_id": 3, "kv_version": 0, "custom_status_version": 0,
     "next_emit_seq": 1, "lock_token": null, "locked_until_ms": null,
     "locked_messages": [], "message_attempts": {},
-    "last_ack_token": "i.dHJlZTpvcmRlci00Mg.3f6c1d0a",
+    "last_op_id": "3f6c1d0a-2b7e-4c1d-8a55-0e9d4f6b1c22",
     "created_at_ms": 1797703200450, "updated_at_ms": 1797703200980 },
 
-  { "id": "history|order-42|1|00000000", "pk": "tree:order-42", "type": "history", "v": 1,
+  { "id": "history|order-42|0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11|1|00000000", "pk": "tree:order-42", "type": "history", "v": 1,
     "instance_id": "order-42", "execution_id": 1, "page": 0,
     "first_event_id": 1, "last_event_id": 2,
     "events": [ { "event_id": 1, "kind": "OrchestrationStarted" },
                 { "event_id": 2, "kind": "ActivityScheduled" } ],
     "created_at_ms": 1797703200980 },
 
-  { "id": "work_item|order-42|1|2", "pk": "tree:order-42", "type": "work_item", "v": 1,
-    "instance_id": "order-42", "execution_id": 1, "activity_id": 2,
-    "enqueue_id": "01KD3Q8V0M7Z4T1N9W2C5X6B8A-000", "session_id": null, "tag": null,
+  { "id": "work_item|order-42|0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11|1|2", "pk": "tree:order-42", "type": "work_item", "v": 1,
+    "instance_id": "order-42", "incarnation": "0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11", "execution_id": 1, "activity_id": 2,
+    "enqueue_id": "01KD3Q8V0M7Z4T1N9W2C5X6B8A", "session_id": null, "tag": null,
     "visible_at_ms": 1797703200980,
-    "lock_token": "w.dHJlZTpvcmRlci00Mg.5f0e2b9c", "locked_until_ms": 1797703231200, "due_at_ms": 1797703231200,
+    "lock_token": "w.<partition key and ID>.5f0e2b9c-7a41-4f0e-9d2b-3c6a1e8f4b10", "locked_until_ms": 1797703231200, "due_at_ms": 1797703231200,
     "attempt_count": 1, "has_body": false,
     "item": { "ActivityExecute": { "instance": "order-42", "execution_id": 1, "id": 2,
                                    "name": "ReserveLamp", "input": "{\"sku\":\"lamp-7\"}" } } }
 ]
 ```
 
-The events are shortened. The instance lock is free, because the turn that scheduled the activity has finished.
+The events are shortened, and so is the middle part of the lock token. The instance lock is free, because the turn that scheduled the activity has finished.
 
 ## 7. Indexing and queries
 
@@ -306,13 +322,12 @@ The `Work` container indexes only the fields that queries filter or sort on. All
 | `/due_at_ms` | Due and expired work items. |
 | `/session_id` | Pending items of a session, for session cleanup. |
 | `/parent_instance_id` | Co-located children of an instance. |
-| `/status`, `/state`, `/orchestration_name` | Instance lists and filters of management calls. |
+| `/status`, `/state`, `/orchestration_name` | Instance lists and filters of management calls. The range scan finds tombstones by `/state`. |
 | `/created_at_ms`, `/completed_at_ms` | Bulk deletion and bulk pruning by age. |
 | `/locked_until_ms` | Queue depths: items with a valid lock. |
 | `/event_count` | Event totals of management calls. |
 | `/source_instance_id`, `/seq` | Pending outbox messages of one emitter, in order. |
 | `/dest_instance_id` | Outbox messages for one receiver, during deletion. |
-| `/received_at_ms`, `/ttl` | Delivery records that no sender confirmed. |
 
 One composite index serves the outbox scan, which sorts on two fields: `/source_instance_id` and `/seq`, both ascending.
 
@@ -324,11 +339,14 @@ One composite index serves the outbox scan, which sorts on two fields: `/source_
 | Range scan: pending messages | One feed range | `type = orch_msg`, `visible_at_ms <= now + period`. |
 | Range scan: pending work items | One feed range | `type = work_item`, `due_at_ms <= now + period`. |
 | Range scan: outbox | One feed range | `type = outbox`, ordered by `source_instance_id`, `seq`. |
+| Range scan: tombstones | One feed range | `type = instance`, `state = deleted`. |
 | Children of an instance | One partition key | `type = instance`, `parent_instance_id`, plus `type = child_link`. |
 | Pending items of sessions | All partitions | `type = work_item`, `session_id` in a list. Used only by session cleanup. |
 | Instance lists and counts | All partitions | `type = instance`, optional `status`. Used only by management calls. |
 
 A reference from a query or from the change feed holds `pk`, `id`, `_etag` and the scheduling fields. The node reads the full document only if it lacks the body.
+
+The `Leases` container indexes `/type` and `/locked_until_ms`. Session cleanup uses them to find expired session locks.
 
 ## 8. Size and expiry rules
 
@@ -341,7 +359,7 @@ A reference from a query or from the change feed holds `pk`, `id`, `_etag` and t
 | History page target | 1 MiB | This design. A larger turn writes more pages. |
 | Inline work item | 4 KiB | This design. A larger `WorkItem` uses a `work_body`. |
 | `node` record `ttl` | 3 heartbeat intervals | This design. |
-| `delivery` record `ttl` | Set at confirmation, to a grace period | This design. Open decision 5 of the high-level design. |
+| `delivery` record `ttl` | 30 days from the last write | This design. Open decision 5 of the high-level design. |
 
 No other document expires by time to live. Pruning and deletion remove instance data.
 
@@ -353,8 +371,9 @@ No other document expires by time to live. Pruning and deletion remove instance 
 4. A `work_item` exists exactly while its activity is scheduled and not completed or cancelled.
 5. A `work_item` has `lock_token` and `locked_until_ms` both set or both null. The same holds for a header.
 6. An `outbox` document exists exactly while its message is not confirmed as delivered.
-7. A `delivery` document without `ttl` means that its sender has not confirmed yet.
+7. The `last_seq` of a `delivery` document never decreases. A closed `delivery` document never opens again.
 8. The header is the only document that every turn of an instance writes.
+9. Every document that an instance owns holds the incarnation of the header that existed when it was written.
 
 ## 10. Open points
 
@@ -366,7 +385,7 @@ No other document expires by time to live. Pruning and deletion remove instance 
 | 4 | Length limit of instance and session IDs | The hash form removes the storage limit. Confirm whether Duroxide sets its own limit. |
 | 5 | Index on `locked_until_ms` | Every lock write changes it, so every lock write pays for the index. Measure it. The alternative excludes the path, and queue-depth calls scan. |
 | 6 | Composite indexes | The outbox scan needs one. Confirm whether the due-message query needs one for its filter and its order. |
-| 7 | Fields for turns above one batch | Open decision 1 of the high-level design. A staged commit would add a marker on the header. |
+| 7 | Fields for turns above one batch | Open decision 1 of the high-level design. A design needs page IDs for each stage and a manifest that the header's ETag protects. |
 | 8 | Mailbox document for hints | Open decision 6 of the high-level design. Needed only if the peer channel uses Cosmos DB. |
 
 ## Source references

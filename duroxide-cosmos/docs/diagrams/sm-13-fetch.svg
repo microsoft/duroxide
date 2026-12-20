@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 596" width="560" role="img" aria-label="The node checks eligibility, locks the item and writes the session lock before dispatch. A failed condition or lost item ends the fetch without dispatch.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 596" width="560" role="img" aria-label="A checked candidate needs an item lock and a confirmed session write. A failed attempt releases the reference without dispatch.">
   <rect width="560" height="596" rx="14" fill="#0d1117"/>
   <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
     <text x="16" y="30" font-size="16" font-weight="bold">Strict session fetch</text>

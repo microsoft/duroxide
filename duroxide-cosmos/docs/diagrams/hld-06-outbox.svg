@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 438" width="560" role="img" aria-label="Outbox sequence. The turn batch in tree:order-42 writes history and an outbox message. The relay delivers it to tree:audit-9 in one batch that creates the start message and a delivery record. The relay then deletes the outbox message. A retry repeats the delivery, fails with a conflict on the delivery record, and counts as delivered.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 438" width="560" role="img" aria-label="Outbox sequence. The turn batch in tree:order-42 writes history and an outbox message. The relay delivers it to tree:audit-9 in one batch that creates the start message and advances a stream record. The relay then deletes the outbox message. A retry repeats the delivery, finds the sequence number in the stream record, and counts as delivered.">
   <rect width="560" height="438" rx="14" fill="#0d1117"/>
   <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
     <g stroke="#45586c" stroke-width="1.5" stroke-dasharray="4 4">
@@ -29,11 +29,11 @@
     <text x="370" y="178" fill="#fed7aa">2 Deliver</text>
     <rect x="376" y="200" width="168" height="58" rx="8" fill="#112820" stroke="#83dfb9"/>
     <text x="460" y="224">Start message</text>
-    <text x="460" y="246" fill="#a7f3d0">+ delivery record</text>
+    <text x="460" y="246" fill="#a7f3d0">+ stream record</text>
     <text x="190" y="288" fill="#a7f3d0">3 Delete message</text>
     <rect x="16" y="330" width="528" height="92" rx="8" fill="#202a37"/>
     <text x="280" y="356">4 Crash or lost reply: the relay repeats step 2.</text>
-    <text x="280" y="380">The delivery record exists, so the batch fails</text>
-    <text x="280" y="404">with a conflict. The relay treats that as delivered.</text>
+    <text x="280" y="380">The stream record already holds the sequence</text>
+    <text x="280" y="404">number. The relay treats the message as delivered.</text>
   </g>
 </svg>

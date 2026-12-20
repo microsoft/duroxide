@@ -1,443 +1,585 @@
 # Cross-partition messaging
 
-**Detailed specification 15 · Duroxide provider for Azure Cosmos DB · Draft 1 (December 19, 2026)**
+**Detailed specification 15 · Duroxide provider for Azure Cosmos DB · Draft 2 (December 19, 2026)**
 
-When a turn addresses an instance in another logical partition, it writes an `outbox` document in its commit batch. A relay delivers messages in sequence order via one destination batch creating both `orch_msg` and a `delivery` record. After deleting `outbox`, the relay sets a grace-period `ttl` on `delivery`.
+A turn cannot insert a message in another logical partition as part of its commit. It commits an outbox entry instead. A relay sends entries in order and updates one delivery record per stream in the same batch as the destination effect.
 
-This specification depends on the [high-level design](01-high-level-design.md), [data model](10-data-model.md), [leases and locks](11-leases-and-locks.md), [orchestration turn](12-orchestration-turn.md), [work discovery](14-work-discovery.md) and [management and deletion](16-management-and-deletion.md).
+Related specifications: [data model](10-data-model.md), [leases and locks](11-leases-and-locks.md), [orchestration turn](12-orchestration-turn.md), [activities](13-activities-and-sessions.md), [work discovery](14-work-discovery.md), [management and deletion](16-management-and-deletion.md) and [failure model](17-invariants-and-failure-model.md).
 
 ## 1. Scope
 
-This specification defines cross-partition turn messaging: outbox staging, destination delivery, confirmation, ordering and retention. The turn batch belongs to [orchestration turn](12-orchestration-turn.md), and tree deletion belongs to [management and deletion](16-management-and-deletion.md).
+All three paths use the same delivery algorithm.
 
-| Call or background task | Owner | Partition scope | Purpose |
-|---|---|---|---|
-| `ack_orchestration_item` (staging) | `Provider` | Source partition | Routes outgoing items and stages `outbox` and `child_link` documents. |
-| `ack_orchestration_item` (immediate relay) | `Provider` | Source and destination | Delivers eligible `outbox` items before `ack_orchestration_item` returns. |
-| `fetch_orchestration_item` (source order) | `Provider` | Destination partition | Sorts same-source arrivals by `source_seq` inside one fetched batch. |
-| `delete_instances_atomic` (Phase 2 drain) | `ProviderAdmin` | Source and destination | Delivers external `outbox` items before removing tombstones. |
-| Background outbox relay | Lease owner | Source range and destinations | Retries pending `outbox` items discovered via change feed and range scan. |
-| Orphan `delivery` sweep | Lease owner | Leased feed range | Sets `ttl` on old `delivery` records whose `outbox` is gone. |
+| Call or task | Purpose here |
+|---|---|
+| `ack_orchestration_item` (ack) | Plan outputs in 12 §3.4 and attempt immediate delivery. |
+| Background relay | Recover pending outputs. |
+| Deletion | Serve the outbox step of 16 §3.7. |
 
-### 1.1 Which messages use the outbox
+### 1.1 Placement and routing
 
-Only `orchestrator_items` passed to `ack_orchestration_item` can use the outbox. `worker_items` always belong to the emitting instance and stay in `source_pk`. Client calls to `enqueue_for_orchestrator` write `orch_msg` directly into `dest_pk` without an outbox.
+Let `S` be the source instance ID, `I` its incarnation and `D` the destination instance ID. Write `source_pk = partition_key(S)` and `dest_pk = partition_key(D)`. Use 10 §2, not the parent relationship, to compute them.
 
-For a turn of `source_instance_id` (`S`) with `source_pk = partition_key(S)`, the sender routes each `WorkItem` as follows.
+| Input | Destination | Path |
+|---|---|---|
+| `ActivityExecute` in `worker_items` | The scheduling instance | Activity in `source_pk`, under 13. Never an outbox item. |
+| `SubOrchCompleted`, `SubOrchFailed` | `parent_instance` | Compare partition keys. |
+| Other `orchestrator_items` except `ActivityExecute` | `instance` | Compare partition keys. |
+| `ActivityExecute` in `orchestrator_items` | Invalid | Permanent error before commit. |
+| Direct `enqueue_for_orchestrator` | As in 12 §3.1 | Write directly to `dest_pk`. No source turn. |
+| Direct child registration | Parent ID | Internal `link` output, only for a non-co-located parent. |
 
-1. If the variant is `SubOrchCompleted` or `SubOrchFailed`, set `dest_instance_id = parent_instance`.
-2. For every other `WorkItem` variant, set `dest_instance_id = instance`.
-3. Compute `dest_pk = partition_key(dest_instance_id)` from the [data model](10-data-model.md).
-4. Compare `dest_pk` against `source_pk`.
-5. If `dest_pk == source_pk`, the target is co-located: create `orch_msg` directly in the `source_pk` turn batch.
-6. If `dest_pk != source_pk`, the target is not co-located: create an `outbox` document in the `source_pk` turn batch.
-
-Four runtime flows produce `dest_pk != source_pk`.
-
-| Flow | `WorkItem` variant | Emitter | Receiver | `child_link` |
-|---|---|---|---|---|
-| Detached start | `StartOrchestration` (`parent_instance = null`) | Any instance `S` | Root `D` (`dest_pk != source_pk`) | No |
-| Caller-chosen child start | `StartOrchestration` (`parent_instance = Some(S)`) | Parent `S` | Child `D` (`dest_pk != source_pk`) | Yes, in `source_pk` |
-| Child completion or failure | `SubOrchCompleted` or `SubOrchFailed` | Non-co-located child `D` | Parent `S` (`dest_pk != child_pk`) | No |
-| Child cancellation | `CancelInstance` | Parent `S` | Non-co-located child `D` | No |
-
-Placement uses `partition_key` alone, not ancestry. An explicit child ID `order-42::sub::custom` hashes to `tree:order-42` and stays co-located with `order-42`. A generated child `shipment-8::sub::3` hashes to `tree:shipment-8` and is co-located with `shipment-8`, not `order-42`. Direct test calls to `ack_orchestration_item` can pass any `WorkItem` for another partition, and step 6 routes all of them through the outbox.
+Equal keys mean a co-located `orch_msg`; different keys require `outbox`. Both `order-42::sub::4` and `order-42::sub::custom` share `tree:order-42`. Placement alone says nothing about ancestry.
 
 ## 2. Stored state
 
-All documents below live in the `Work` container defined in the [data model](10-data-model.md).
+All requests use the `Work` container. One stream is the tuple `(S, I, D)`. A delivery record belongs to this stream, not to the current incarnation of `D`.
 
-| Document | Partition key | Written by | Read by | Deleted by |
-|---|---|---|---|---|
-| `instance` | `source_pk` or `dest_pk` | Fetch, ack, delete | Fetch, `list_children`, delete | Phase 3 delete |
-| `outbox` | `source_pk` | Source turn batch | Relays, Phase 2 delete, orphan sweep | Confirmation or co-deletion |
-| `delivery` | `dest_pk` | Delivery batch, co-deletion, confirmation | Conflict check, orphan sweep | Cosmos DB TTL purge |
-| `orch_msg` | `dest_pk` | Delivery batch | `fetch_orchestration_item` | Turn ack or delete |
-| `child_link` | `source_pk` | Parent turn batch, child first ack | `list_children`, `delete_instances_atomic` | Phase 2 delete |
-
-### 2.1 The `outbox` document and `delivery_id`
-
-Each turn of `S` assigns sequence numbers from `header.next_emit_seq` in `orchestrator_items` order. Every emitted orchestrator message—co-located or cross-partition—takes `seq = next_emit_seq` and increments `next_emit_seq` by `1`. The updated `next_emit_seq` commits on `instance|<key(S)>` in the same batch.
-
-Each cross-partition item writes `"outbox|" + key(S) + "|" + format("{:012}", seq)` in `source_pk`:
-
-- `source_instance_id` is `S`, and `seq` is the allocated integer.
-- `delivery_id` is `format!("{}.{}", header.incarnation, seq)`, fixed at turn commit.
-- `dest_instance_id` is `D`, and `dest_pk` is `partition_key(D)`.
-- `item` holds the serialized `WorkItem` unchanged.
-- `visible_at_ms` is `fire_at_ms` for `TimerFired`, and the committing node's `now_ms` otherwise.
-
-`delivery_id` survives instance deletion and ID reuse for two reasons. First, the runtime drops the scheduling event ID on detached `StartOrchestration` items, and providers must not parse `history_delta`. Allocating `seq` from `next_emit_seq` needs no history inspection. Second, every newly created `instance` header gets a fresh UUID v4 `incarnation`. If `order-42` is deleted and recreated, its new `next_emit_seq = 1` pairs with a new `incarnation` and never collides with earlier `delivery` records.
-
-### 2.2 Cross-partition parent and child links (`child_link`)
-
-Co-located children share `source_pk` and are found by querying `type = "instance"` on `parent_instance_id`. A non-co-located child lives in `child_pk`, so `source_pk` stores `"child_link|" + key(P) + "|" + key(child)` with `parent_instance_id`, `child_instance_id`, `child_pk` and `created_at_ms`. Detached starts (`parent_instance = null`) never write `child_link`.
-
-1. When parent `P` commits a cross-partition `StartOrchestration` with `parent_instance == Some(P)`, the turn batch upserts `child_link` in `partition_key(P)`. Upsert avoids `409 Conflict` if `P` schedules the same explicit child ID again in a later execution.
-2. When a child's first `ack_orchestration_item` sets `parent_instance_id = Some(P)` with `partition_key(P) != child_pk`, the provider creates `child_link` in `partition_key(P)` and ignores `409`. That covers tests that call `enqueue_for_orchestrator` directly.
-
-A `child_link` is a candidate pointer, not proof of ownership. In [management and deletion](16-management-and-deletion.md), `list_children`, `get_instance_tree`, `delete_instance` and `delete_instances_atomic` point-read `instance|<key(child)>` in `child_pk`. They keep the child only if `state == "active"`, `orchestration_name` is non-null, and `parent_instance_id == Some(P)`. `get_parent_id` reads the child header directly.
-
-### 2.3 Required index additions
-
-No new document fields are needed beyond Draft 1 of the [data model](10-data-model.md). Five index entries in the `Work` container are required so outbox queries, `child_link` lookups and orphan sweeps use the index.
-
-| Kind | Path or composite tuple | Used by |
+| Document | Partition | Role |
 |---|---|---|
-| Included path | `/source_instance_id/?` | Outbox order check, Phase 2 outbox drain and outbox range scan. |
-| Included path | `/dest_instance_id/?` | Per-destination ordering query in `source_pk`. |
-| Included path | `/received_at_ms/?` | Orphan `delivery` sweep for records older than 24 hours. |
-| Included path | `/ttl/?` | Filtering `NOT IS_DEFINED(c.ttl)` in the orphan `delivery` sweep. |
-| Composite index | `(/source_instance_id ASC, /seq ASC)` | `ORDER BY c.source_instance_id ASC, c.seq ASC` in the outbox range scan. |
+| Source `instance` | `source_pk` | Supplies `incarnation`, `next_emit_seq` and the instance lock ETag. |
+| `outbox` | `source_pk` | Immutable output waiting for confirmation. No `ttl`. |
+| `delivery` | `dest_pk` | Highest accepted sequence, last inserted queue ID and closure flag for this stream. |
+| `orch_msg` | `dest_pk` | Original `WorkItem` plus addressing and visibility information. |
+| `child_link` | Parent's partition | Records a non-co-located child under the parent's incarnation. |
+
+### 2.1 Identity and initial values
+
+Use the ID encoding in 10 §3. `key` can shorten a long string. Retain the original IDs in the fields and compare them on reads. Do not parse an encoded key to recover a name.
+
+| Identity | Address or meaning |
+|---|---|
+| Source output | `outbox\|<key(S)>\|<I>\|<seq, 12 digits>` |
+| Delivery record | `delivery\|<key(S)>\|<I>\|<key(D)>` |
+| Destination input | `orch_msg\|<key(D)>\|<enqueue_id>` |
+| Parent edge | `child_link\|<key(parent_instance_id)>\|<parent_incarnation>\|<key(child_instance_id)>` |
+
+The source starts `next_emit_seq` at 1. It spends a number on every emitted orchestration message, including co-located ones. A different destination also consumes a number. Sequence numbers are increasing but need not be consecutive within a stream.
+
+For a missing delivery record use `last_seq = 0`, `last_enqueue_id = null` and `closed = false` in memory. Do not write a separate initial record. A close before first delivery uses those initial cursor values with `closed = true`. A registration can advance `last_seq` without changing `last_enqueue_id`.
+
+Recreating `S` yields a fresh UUID and a new sequence space. Never compare sequence numbers across incarnations.
+
+### 2.2 Parent and child registration
+
+The parent's turn knows the intended child before the child has an instance header. A client can also enqueue a child start without any parent turn. Only the latter path needs registration from the child.
+
+| Start | Writer of the link | Durable evidence before registration |
+|---|---|---|
+| Co-located child | None. Management uses local parent fields. | Local start in the parent's batch, or a direct message. |
+| Remote child from the parent | Parent upserts the link in its turn batch. | The link commits with the outbox start. |
+| Direct remote child from a client | First materializing ack emits `link`. The relay writes the parent-side link. | The child and registration intent commit together. |
+| Detached start | None | No parent relationship |
+
+For a parent-emitted child start, `parent_instance` equals `S`. At first materialization use the parent binding from 12 §3.4. Only `metadata.parent_instance_id = Some(parent)` can establish ancestry. A rejected competing start cannot supply it. A parent-bound remote start already has its link.
+
+For a remote parent with a null parent incarnation, prepend one registration to the child's ordinary outputs at first materialization. Set `kind = "link"`, `item = null`, source to the child pair and destination to `parent`. Never register a root or detached start. Later acks preserve the binding without registering again.
+
+### 2.3 Message bindings
+
+Keep runtime correlation fields unchanged. `parent_execution_id` and `parent_id` select a scheduling execution and event. They do not identify a storage incarnation.
+
+| Message origin | `dest_incarnation` | Other binding |
+|---|---|---|
+| Client, including a client-submitted start | Null | No source pair. `from_parent = false`. |
+| Start from another instance, including detached start | Null | Actual source pair. `from_parent = false`. |
+| Activity completion or failure from 13 | Scheduling `work_item` incarnation | Not an outbox send. |
+| Turn's timer, `ContinueAsNew` wake or other non-start output to itself | `I` | No other instance is the source. |
+| Completion or failure to the child's recorded parent | Child header's `parent_incarnation` | Child source pair. Preserve the runtime's parent correlation. |
+| `WorkItem::CancelInstance` in `orchestrator_items` with `instance != S` | Null | Parent source pair and `from_parent = true`. With `instance == S` use the self-output rule and `from_parent = false`. |
+| Other turn output to another name | Null unless a binding above applies | Actual source pair. `from_parent = false`. |
+
+For `SubOrchFailed`, compare the matching start's `(parent_instance, source_incarnation)` with the merged header's `(parent_instance_id, parent_incarnation)`. IDs must match. If both incarnations are non-null, they must also match. If either is null, compare IDs only.
+
+On a match use the recorded parent row above. Otherwise set `dest_incarnation` to the colliding start's `source_incarnation`, including null. For example, a start from `(P, J)` against recorded `(P, I)` routes the failure to `J`, not `I`. Never infer an incarnation from the current owner of a reused name.
+
+Set `source_instance_id` and `source_incarnation` on every message from another instance, including co-located messages. Only outbox delivery sets `source_seq`. A delivery copies the binding values fixed at emission. Do not recompute them from destination metadata on retry.
 
 ## 3. Algorithms
 
-Every request uses Session consistency and passes and updates the provider's session tokens per partition. Transient status codes (`429`, `408`, `503` and transport timeouts) retry with backoff as stated per algorithm.
+The two partitions have distinct session tokens and can fail independently.
 
-### 3.1 Outbox staging inside `ack_orchestration_item`
-
-Before submitting the turn commit batch in `source_pk` ([orchestration turn](12-orchestration-turn.md)), the provider stages cross-partition items as follows.
-
-1. Read `incarnation` and `seq_cursor = next_emit_seq` from the locked `instance` header of `source_instance_id` (or `1` on first ack).
-2. Record `turn_first_seq = seq_cursor`.
-3. Iterate through `orchestrator_items` in index order. For each `item`, assign `seq = seq_cursor` and set `seq_cursor = seq_cursor + 1`.
-4. Determine `dest_instance_id` and `dest_pk` by section 1.1.
-5. If `dest_pk == source_pk`, add a `create` of `orch_msg` in `source_pk` with `source_instance_id = Some(S)` and `source_seq = Some(seq)`.
-6. If `dest_pk != source_pk`, build the `outbox` document of section 2.1.
-7. Verify that the serialized `outbox` size plus `512` bytes of `delivery` envelope overhead does not exceed `2,097,152` bytes (2 MB). If it exceeds that bound, return `ProviderError::permanent` before submitting the turn batch so no undeliverable `outbox` document can commit.
-8. Append the `outbox` creation to the turn batch. If `item` is `StartOrchestration` with `parent_instance == Some(S)`, also append an unconditional `upsert` of `child_link` in `source_pk`.
-9. Store `next_emit_seq = seq_cursor` on the `instance` header replace (which carries `If-Match` with the instance lock ETag).
-
-| Order in turn batch (`source_pk`) | Operation | Document ID | Precondition |
-|---|---|---|---|
-| With header update | Replace | `instance\|<key(S)>` | `If-Match` on lock ETag |
-| Per cross-partition item | Create | `outbox\|<key(S)>\|<seq, 12 digits>` | Create-only (fails on `409`) |
-| Per non-co-located child start | Upsert | `child_link\|<key(S)>\|<key(child)>` | None |
-
-If the turn batch reply is lost, the retry rule in [leases and locks](11-leases-and-locks.md) reads `instance|<key(S)>`. When `last_ack_token` equals the turn's lock token, the `outbox` documents are committed, and `ack_orchestration_item` proceeds to the immediate relay of section 3.4.
-
-### 3.2 Destination delivery batch and conflict rule
-
-Given one `outbox` document `m` (and its `_etag` in `source_pk`), a relay delivers `m` to `m.dest_pk` as one transactional batch.
-
-1. Generate a fresh 26-character time-ordered `enqueue_id` using the relay node's clock `now_ms`.
-2. Build `delivery` with `id = "delivery|" + m.delivery_id`, `pk = m.dest_pk`, `delivery_id = m.delivery_id`, `source_instance_id = m.source_instance_id`, `dest_instance_id = m.dest_instance_id`, `received_at_ms = now_ms` and no `ttl` field.
-3. Build `orch_msg` with `id = "orch_msg|" + key(m.dest_instance_id) + "|" + enqueue_id`, `pk = m.dest_pk`, `instance_id = m.dest_instance_id`, `enqueue_id`, `visible_at_ms = m.visible_at_ms`, `kind` set to the `WorkItem` variant name, `item = m.item`, `source_instance_id = m.source_instance_id` and `source_seq = m.seq`.
-4. Submit one transactional batch in `m.dest_pk` with the two operations below.
-
-| # | Operation in `m.dest_pk` | Document ID | Precondition |
-|---|---|---|---|
-| 1 | Create | `delivery\|<m.delivery_id>` | Create-only |
-| 2 | Create | `orch_msg\|<key(m.dest_instance_id)>\|<enqueue_id>` | Create-only |
-
-5. If the batch returns `200` or `201`, capture the `dest_pk` session token, mark `m` as Delivered, notify discovery (step 10), and proceed to section 3.3.
-6. If the batch returns per-operation statuses showing `424 Failed Dependency` on operation 1 and `409 Conflict` on operation 2, `enqueue_id` collided and the batch rolled back. Repeat from step 1 with a fresh `enqueue_id`.
-7. If the batch fails with `409 Conflict` on operation 1, an unsplit batch `409`, `408`, `503`, or a transport timeout, the outcome is ambiguous or conflicted. Never treat a failed batch as delivered without inspecting storage.
-8. Issue a point read for `"delivery|" + m.delivery_id` in `m.dest_pk` with no precondition.
-9. If the point read returns `200`, verify `doc.delivery_id == m.delivery_id`, `doc.source_instance_id == m.source_instance_id` and `doc.dest_instance_id == m.dest_instance_id`. When all three match, mark `m` as Delivered and proceed to section 3.3. If any field mismatches, quarantine `m` as permanent data corruption (section 3.5).
-10. When step 5 commits `orch_msg`, update discovery for `m.dest_pk`. If this node leases `m.dest_pk`, queue the reference locally; otherwise send a peer hint with `m.dest_pk`'s session token ([work discovery](14-work-discovery.md)).
-11. If step 8 returns `404 Not Found` (or the batch failed with `429`), nothing committed in `m.dest_pk`. Keep `m` in Pending for retry.
-
-**Destination instance deleted or tombstoned.** The delivery batch never reads or writes the destination `instance` header.
-
-- **Absent header (new or deleted).** A `StartOrchestration` triggers header creation on the next fetch. `fetch_orchestration_item` drops orphan `QueueMessage`-only batches. Other non-start variants (`CancelInstance`, `SubOrchCompleted`, `SubOrchFailed`, `ExternalRaised`) lack a header or start item, so fetch leaves them unconsumed.
-- **Tombstone header (`state == "deleted"`).** `fetch_orchestration_item` skips tombstoned instances. Phase 2 deletion or the tombstone sweep ([management and deletion](16-management-and-deletion.md)) deletes every `orch_msg` for `m.dest_instance_id` before Phase 3. It keeps `delivery` documents so concurrent relays cannot insert another `orch_msg`.
-
-### 3.3 Confirmation and grace-period retention
-
-Once `m` reaches Delivered, the relay confirms it in two ordered writes across the two partitions.
-
-1. Issue `delete_item` for `m.id` in `m.source_pk` with `If-Match` on `m._etag`.
-2. Treat `204`, `404` and `412` as confirmed. `404` means another relay deleted `m`. `412` means `S` was recreated under a new `incarnation` at the same `seq`, and `If-Match` protects the new document.
-3. On a transient error (`429`, `408`, `503` or timeout), stop confirmation for retry. Never set `ttl` on `delivery` before step 1 succeeds.
-4. Issue `replace_item` on `"delivery|" + m.delivery_id` in `m.dest_pk` with no precondition, setting `ttl = delivery_grace_period_s` (proposed: `3,600` seconds). Ignore `404`.
-5. If step 4 fails transiently, `m` stays Confirmed because `m` is gone from `m.source_pk`. The orphan sweep (section 3.7) sets `ttl` later.
-
-**Why `delivery` has no `ttl` before confirmation.** Both containers enable time to live with no default expiry, so a `delivery` document without `ttl` never expires. Suppose a relay delivers `m`, loses the reply, and the source range stays offline for hours. The `delivery` record remains in `m.dest_pk` throughout the outage. When the relay recovers, step 4 of section 3.2 gets `409` and step 8 confirms the record, preventing a duplicate `orch_msg`. Expiring unconfirmed receipts or dropping old `outbox` items would break single-enqueue or at-least-once guarantees.
-
-**Why a grace period is required.** After Relay A deletes `m`, a stalled Relay B that read `m` earlier can still send its batch. Cosmos DB caps batch execution at 5 seconds, and the Rust SDK retry window stays below 5 minutes. Retaining `delivery` for `3,600` seconds outlives every in-flight retry.
-
-**Batching and deferring confirmation writes.** Because `m.source_pk` and `m.dest_pk` differ, steps 1 and 4 cannot share one batch.
-
-- **`outbox` delete (`source_pk`).** Ordering (section 3.6) waits for `outbox` deletion, so step 1 runs without deferral. If one relay pass confirms items for several destinations in `source_pk`, it may batch their `If-Match` deletes together.
-- **`delivery` `ttl` update (`dest_pk`).** Setting `ttl` is off the critical path. The default path runs one `replace_item` after step 1. Under high fan-in, a node may buffer confirmed `delivery` IDs per `dest_pk` and flush up to `50` `upsert` writes every `1` second. If the node crashes before flushing, the orphan sweep sets `ttl` later.
-
-### 3.4 Immediate relay during `ack_orchestration_item`
-
-After the `source_pk` turn batch commits with session token `st_source`, the committing node runs immediate delivery. It uses a bounded `immediate_relay_budget` (proposed: `2,000` ms) before `ack_orchestration_item` returns `Ok(())`.
-
-1. If the turn staged no `outbox` documents, return `Ok(())`.
-2. Group the turn's staged `outbox` documents by `dest_instance_id`, sorted by `seq ASC` inside each group.
-3. If `turn_first_seq == 1`, set `prior_blocked = empty` with zero queries.
-4. If `turn_first_seq > 1`, run one single-partition query in `source_pk` with `session_token = st_source`:
-   `SELECT DISTINCT VALUE c.dest_instance_id FROM c WHERE c.type = 'outbox' AND c.source_instance_id = @s AND c.seq < @turn_first_seq`
-5. If step 4 fails or exceeds `immediate_relay_budget`, skip immediate delivery. Notify the `source_pk` lease owner (step 9) and return `Ok(())`. Otherwise set `prior_blocked` to the returned IDs.
-6. Run each destination group `D` concurrently within `immediate_relay_budget`.
-7. If `D` is in `prior_blocked`, send nothing for `D` in this call and leave `D` for the background relay.
-8. Otherwise iterate `m` in `D` by `seq ASC`, running section 3.2 and section 3.3. If any step before `outbox` deletion fails or the `2,000` ms budget expires, stop `D` immediately.
-9. If any `outbox` item remains unconfirmed, queue `(S, D)` locally if this node leases `source_pk`. Otherwise send a peer hint carrying `st_source` to `source_pk`'s lease owner.
-10. Return `Ok(())`. Once the `source_pk` batch commits, outbox delivery failures never fail `ack_orchestration_item`.
-
-### 3.5 Background relay and concurrent relays
-
-Each feed-range lease owner runs a background outbox relay for its leased `Work` ranges.
-
-**Discovery.** Three sources feed the owner's map `(source_instance_id, dest_instance_id) -> BTreeMap<seq, OutboxRef>`:
-
-1. **Local handoff and peer hints** from step 9 of section 3.4.
-2. **Change feed** (`LatestVersion` mode): every observed `type == "outbox"` item enters its pair's `BTreeMap`.
-3. **Range scan** ([work discovery](14-work-discovery.md)): on lease acquisition and every `30` seconds, the owner queries `SELECT * FROM c WHERE c.type = 'outbox' ORDER BY c.source_instance_id ASC, c.seq ASC` on the `FeedRange`.
-
-**Worker loop.** Up to `max_concurrent_pairs` (proposed: `16`) distinct `(S, D)` pairs run concurrently, with at most **one** active task per `(S, D)` pair.
-
-1. Pick an idle pair `(S, D)` with `next_attempt_at_ms <= now_ms` and no active `dest_pk` throttle delay.
-2. Query `source_pk = partition_key(S)` for unconfirmed items:
-   `SELECT * FROM c WHERE c.type = 'outbox' AND c.source_instance_id = @s AND c.dest_instance_id = @d ORDER BY c.seq ASC`
-3. If empty, remove `(S, D)` from memory and finish.
-4. Process each `m` in `seq ASC` order through sections 3.2 and 3.3. Advance to the next `m` only after `m`'s `outbox` delete succeeds.
-5. On `429` from `m.dest_pk`, set `dest_pk`'s throttle deadline to `now_ms + retry_after_ms` and yield the slot.
-6. On `408`, `503` or network failure, keep `m` Pending and back off `(S, D)` by `min(200 * 2^(failures - 1), 30_000)` ms with jitter. Never drop `m`.
-7. On permanent `400`, `413`, or `403` (partition full), log an error naming `S`, `D`, `seq`, `delivery_id` and status. Set `next_attempt_at_ms = now_ms + 300_000` ms without deleting `m` or advancing `(S, D)`.
-
-**Two relays working on one message at once.** The immediate relay can overlap the lease owner's background relay, or two lease owners can overlap briefly during lease handoff. Both stay safe without locking `outbox`:
-
-- Both start from the lowest unconfirmed `seq` in `source_pk` for `(S, D)`.
-- Both execute `create delivery|<m.delivery_id>` inside the `m.dest_pk` batch. One commits (`201`) and inserts one `orch_msg`. The other gets `409` and rolls back.
-- The second relay point-reads `delivery`, confirms the match, deletes `m` (`204` or `404`), and sets `ttl`. Neither relay touches a higher `seq` until `m` is committed in `dest_pk` and deleted from `source_pk`.
-
-### 3.6 Ordering, destination fetch order and head-of-line bounds
-
-**Per-pair causal order.** Messages from `S` to `D` are delivered one at a time in `seq` order, waiting until every earlier message for `(S, D)` is confirmed. A cancellation (`seq = 2`) never overtakes its start (`seq = 1`), even if the start's first attempt failed and `dest_pk` recovered before Turn 2:
-
-1. Turn 1 updated `instance|S` (`next_emit_seq = 2`) and created `outbox` `seq = 1` atomically at `LSN_1` in `source_pk`.
-2. Turn 2 locked `instance|S` and wrote `outbox` `seq = 2` at `LSN_2 > LSN_1`, returning session token `st_2`.
-3. Querying `source_pk` with `st_2` reads `LSN >= LSN_2 > LSN_1`. Single-partition logs apply in prefix order, so `seq = 1` is visible unless already confirmed and deleted.
-
-**Order inside one fetch at the destination (`source_seq`).** Two relay nodes can have skewed clocks. Because `enqueue_id` starts with the relay node's clock, `enqueue_id(seq = 2)` can sort before `enqueue_id(seq = 1)`. `fetch_orchestration_item` restores causal order in memory:
-
-1. Read due `orch_msg` items for `dest_instance_id` ordered by `enqueue_id ASC`.
-2. For each non-null `source_instance_id` appearing at two or more positions `[i_1, ..., i_k]`, sort those `k` items by `source_seq ASC` and write them back into `[i_1, ..., i_k]`.
-3. Client items (`source_instance_id == null`) and relative positions across distinct emitters keep their `enqueue_id` order.
-
-**Head-of-line blocking and its bound.** Blocking is isolated to a single `(source_instance_id, dest_instance_id)` pair:
-
-- **Across pairs.** A throttled `dest_pk` or quarantined `(S, D)` pair blocks zero messages to other destinations, even from the same `S`.
-- **Within one pair.** Later messages from `S` to `D` wait behind the unconfirmed head. A caller-chosen child start plus cancel has depth at most `2`, and a child reply has depth `1`. After recovery, `B` queued messages drain in `B` sequential cycles.
-
-### 3.7 Source deletion, late delivery after ID reuse, ID collisions and orphan sweep
-
-**Source tree deleted with pending `outbox` documents.** When deletion removes `S` ([management and deletion](16-management-and-deletion.md)):
-
-1. Phase 1 sets `state = "deleted"` on `instance|<key(S)>`, fencing further turns.
-2. Phase 2 queries `c.type = 'outbox' AND ARRAY_CONTAINS(@ids, c.source_instance_id) ORDER BY c.seq ASC` in `source_pk`.
-3. When `m.dest_instance_id` is **outside** the delete set (such as detached `audit-9`), Phase 2 delivers and confirms `m` before Phase 3 removes `S`'s tombstone. If `dest_pk` is down, deletion returns a retryable error, and both `m` and `S`'s tombstone survive for background retry.
-4. When `m.dest_instance_id` is **inside** the delete set, both `S` and `D` are already tombstoned. Phase 2 upserts `delivery|<m.delivery_id>` with `ttl = 3,600` in `m.dest_pk` to fence stalled relays, then deletes `m` with `If-Match`.
-
-**Late delivery to an instance ID that was deleted and created again.** Suppose `D` completed, finished Phase 3 deletion, and was created again before a delayed cross-partition message arrived:
-
-| Arriving `WorkItem` | Behavior at recreated `D` |
+| Request convention | Meaning |
 |---|---|
-| Detached `StartOrchestration` | Starts `D` if `D` has no history yet; ignored by `WorkItemReader` if `D` already has history. |
-| Child `StartOrchestration` | Ignored if `D` already has history; runtime emits `SubOrchFailed` (`"already exists"`) to `parent_instance`. |
-| `SubOrchCompleted` or `SubOrchFailed` | Cascading delete drains linked children before recreation. If a stalled relay delivers one past 1 hour, replay drops mismatched `parent_execution_id` or fails with `Nondeterminism` unless `parent_id` awaits a child. |
-| `CancelInstance`, `ExternalRaised`, `QueueMessage` | Duroxide's `WorkItem` carries no target incarnation or execution ID on these variants, so a running recreated `D` processes them as current inputs. |
+| Source read | Point read or query on `source_pk`, no condition. |
+| Destination read | Point read or query on `dest_pk`, no condition. |
+| Create | Create-only. A conflict does not replace an existing document. |
+| Replace | Full document with `If-Match` on the ETag just read or cached for that document. |
+| Transactional batch | One partition key, at most 100 operations and 2 MB encoded. No patch or distributed transaction. |
 
-**ID collisions between two parents choosing the same child ID.** Suppose `order-42` and `order-71` both schedule child ID `shipment-8`. Their `delivery_id` values differ, so both `StartOrchestration` messages enter `shipment-8`'s queue without provider reservation, matching SQLite and PostgreSQL. The Duroxide runtime decides by fetch timing:
+Use Session consistency on every request. Carry the latest applicable token for that partition, including through continuations. Merge returned tokens before publishing references. Never treat a peer hint, a lease or a timeout as evidence of a write.
 
-1. **Second start fetched while `shipment-8` has non-empty running history.** `WorkItemReader` ignores the duplicate start. `terminal_collision_notifications` emits `SubOrchFailed` (`"already exists"`) to the second parent via `shipment-8`'s outbox.
-2. **Second start fetched after `shipment-8` is `Completed` or `Failed`.** The terminal fast-ack path appends no events, consumes the message, and emits `SubOrchFailed` (`"... already exists and is terminal"`) via `shipment-8`'s outbox.
-3. **Both starts fetched together in the initial batch while `item.history` is empty.** `WorkItemReader` keeps the first start and skips the second. Because `item.history` is empty, the dispatcher skips `terminal_collision_notifications` and acks all locked messages. The second parent receives no `SubOrchFailed` and waits indefinitely. That behavior lives in the Duroxide runtime across all providers.
+### 3.1 Plan outputs in the source turn
 
-**Orphan `delivery` sweep.** Hourly, each lease owner queries `c.type = 'delivery' AND NOT IS_DEFINED(c.ttl) AND c.received_at_ms <= @now_minus_24h` on its range. It parses `seq` from `delivery_id` and point-reads `"outbox|" + key(source_instance_id) + "|" + format("{:012}", seq)` in `partition_key(source_instance_id)`. Only if `outbox` is `404` or holds a different `delivery_id` does the owner replace `delivery` with `ttl = 3,600`.
+Return a plan to 12 §3.4 without independent writes. Use the locked header, merged parent fields, original outputs and ack `op_id`.
+
+For each `SubOrchFailed`, use the inputs loaded by 12 §3.4 even when the parent IDs agree. In queue order find the first `StartOrchestration` matching `(parent_instance, parent_execution_id, parent_id)`. If found, apply the pair test in §2.3. Without a matching start, route an ordinary failure to the recorded parent only if the ID matches. Otherwise reject invalid correlation. A missing locked input follows 12 §3.4 instead.
+
+1. Copy `I` and `next_emit_seq` from the locked header.
+2. Save the initial cursor as `turn_first_seq`.
+3. Prepend any internal registration required by §2.2 to the planning list.
+4. Visit `orchestrator_items` in supplied order after that registration.
+5. For each output allocate the current cursor as `seq`.
+6. Advance the cursor by one without wrapping.
+7. Resolve `D` and `dest_pk` using §1.1.
+8. Apply §2.3 to determine the binding fields.
+9. Set `visible_at_ms` to `fire_at_ms` for a turn's `TimerFired`, otherwise to the source node's current time.
+10. Add the operations below to the source plan.
+11. Preflight the plan and destination requests as specified below.
+12. Return the final cursor as the new `next_emit_seq` with the plan.
+
+An internal registration spends a sequence number like any remote output. It has no user-visible timer. Its visibility field records the emission time. Reject an unrepresentable sequence or timestamp permanently, rather than changing the ID on retry.
+
+| Position in 12 §3.4 | Operation on `source_pk` | Condition |
+|---|---|---|
+| First operation of the whole batch | Include the cursor in the existing header replacement. Do not add another header write. | `If-Match` on the instance lock ETag |
+| Local messages | Create one `orch_msg` per co-located output with a fresh ordered `enqueue_id` and the call's `op_id`. | Create-only |
+| Remote outputs | Create one immutable `outbox` with the identity in §2.1 for each remote output. | Create-only |
+| Remote child starts | Upsert one `child_link` per distinct parent-incarnation and child pair. | None, under the header condition |
+
+The link carries both IDs, `parent_incarnation`, `child_pk` and `created_at_ms`. Coalesce repeated edges, not repeated start messages. Serialize each ordinary `outbox` with `kind = "message"`, the exact `item`, source pair, `seq`, destination, visibility and bindings. Do not derive an output ID by inspecting history or by assuming the runtime supplies a detached scheduling ID.
+
+#### Size admission
+
+Check the bytes of each proposed request, not the sum of user input lengths. The source and destination encode different documents. A source that can accept an outbox entry may still produce an unsendable destination batch.
+
+1. Encode every source document with its final ID, partition key and serialized payload.
+2. Encode the complete source batch as required by 12 §3.4.
+3. For each remote output construct both the first-delivery and subsequent-delivery batch shapes of §3.2.
+4. Substitute maximum encoded lengths for generated IDs, timestamps, revisions and operation conditions.
+5. Include repeated names, escaped values, operation headers and framing.
+6. For registration include a maximum-size parent header replacement, its condition and the largest legal link.
+7. Check each document, operation count and request size separately.
+8. Check every local and destination `orch_msg` against 12 §2, including maximum visibility and the stricter start limit.
+
+| Failure before source commit | Result |
+|---|---|
+| Source or destination exceeds a document, ID, operation or byte limit | Permanent `ProviderError` on the ack. Submit no source batch. |
+| No reliable encoded upper bound for the configured SDK | Do not admit the affected request shape. Verify the encoder before enabling it, as in §10. |
+| Serialization failure or invalid routing fields | Permanent error. Do not truncate the message or silently discard the output. |
+
+Count full replacements, not a fixed overhead. Check registration and ordinary outputs separately. Recheck actual bytes and 12 §2 at delivery.
+
+#### Source commit result
+
+Reserve the local stream flags under §3.4 before sending the source batch. Failure rolls back the cursor, entries and links. After reply loss reconcile `last_op_id` under 12 §3.9 before immediate delivery.
+
+### 3.2 Deliver one stream head
+
+| Caller | Procedure | Source check at step 5 |
+|---|---|---|
+| Relay | Follow all steps for immediate or background delivery. | Require an active source. Leave a tombstoned source's outbox to deletion. |
+| Deletion drain | Follow the same steps for external destinations under [16 §3.7](16-management-and-deletion.md). | Require a tombstone with the `delete_id` this deletion holds. Otherwise stop without sending or confirming. |
+
+The input `m` is the lowest outstanding sequence for its stream. Select it under §3.4, §3.5 or 16 §3.7.
+Both callers use the paired source read and the five-minute monotonic-clock check below. For a deletion drain, return unresolved work to 16 §3.7 instead of scheduling a relay under §3.5. This also applies during confirmation.
+
+#### Validate the source and read the delivery record
+
+1. Read the source header and exact `outbox` together in `source_pk` using two unconditional reads in one transactional batch.
+2. On absence restart source selection without sending.
+3. Verify the header incarnation, full output ID, destination, kind and payload against `m`.
+4. On mismatch stop this attempt under §3.5.
+5. Apply the caller's source check above to the paired read.
+6. Read `delivery` by stream ID in `dest_pk` or use a fresh cached observation.
+7. Verify the stream tuple before applying this table.
+
+Check a monotonic clock immediately before each delivery batch send, including retries. Measure each age from the start of its read. Both the paired source read and the stream read must be at most five minutes old. This includes cached absence of `delivery`. If either age is unknown or too old, repeat the reads and rebuild the decision. Never send from an older cached value or absence.
+
+| Observation | Action |
+|---|---|
+| `closed = true` | Do not insert. Confirm under §3.3 as suppressed. |
+| Open and `m.seq <= last_seq` | Do not insert. Perform the hand-off for an already accepted message, then confirm. |
+| Missing delivery record | Use initial values from §2.1 and plan a create. |
+| Open and `m.seq > last_seq` | Plan a replace with the observed ETag. |
+| Read error or invalid identity | Stop this attempt. Follow §3.5. Never confirm from an unverified read. |
+
+Advance `last_seq = m.seq`, `closed = false`, `updated_at_ms = now_ms` and `ttl = 2592000` with the destination effect.
+
+#### Ordinary message
+
+1. Generate a fresh 26-character `enqueue_id` using 10 §3.
+2. If `last_enqueue_id` exists, take the larger of the fresh ID and `successor(last_enqueue_id)`.
+3. Save this result as the proposed `last_enqueue_id`.
+4. Encode `orch_msg` with `instance_id = D`, that ID, the original `item`, its variant `kind` and original `visible_at_ms`.
+5. Copy `source_instance_id`, `source_incarnation`, `dest_incarnation` and `from_parent` from the output.
+6. Set `source_seq = m.seq` and `op_id` to the delivery attempt's operation UUID.
+7. Submit the following transactional batch on `dest_pk`.
+
+| Order | Operation | Condition |
+|---|---|---|
+| 1 | Create or replace `delivery` with the proposed cursor and queue ID. | Create-only if absent, otherwise `If-Match` on its ETag |
+| 2 | Create `orch_msg\|<key(D)>\|<enqueue_id>`. | Create-only |
+
+The successor is the next representable value of `last_enqueue_id` in the fixed-width ordering of 10 §3. Carry a suffix overflow into the time part. Never append a textual suffix or wrap to a smaller ID. If no successor exists, stop this stream and report the encoding limit.
+
+This batch never touches the destination header. A locked turn keeps its membership.
+
+#### Registration instead of a queue message
+
+A `link` output uses `D` as the parent and `S` as the child. It consumes its position in the stream but leaves `last_enqueue_id` unchanged. Never enqueue a synthetic start, activity or completion for registration.
+
+1. Point-read `instance|<key(D)>` in `dest_pk`.
+2. For an absent or tombstoned parent choose the discard path at step 5.
+3. If active, obtain the parent incarnation and header ETag.
+4. Construct the `child_link` ID using the parent incarnation, not `I`.
+5. Submit the applicable transactional batch on `dest_pk` below.
+
+| Order | Active parent | Absent or tombstoned parent |
+|---|---|---|
+| 1 | Replace the complete parent header unchanged with `If-Match` on its ETag. | Create or replace `delivery` only, using the stream condition below. |
+| 2 | Create or replace `delivery` with the new sequence. | No operation |
+| 3 | Upsert `child_link` unconditionally with parent pair, child ID, `child_pk = source_pk` and creation time. | No operation |
+
+The stream condition is create-only if missing, otherwise `If-Match` on its ETag. A failed parent condition rolls back everything. Replacement changes the parent's ETag but preserves its lock, membership and `last_op_id`. A parent turn follows the holder's 412 rule in 12 §3.9.
+
+The discard path records the decision without creating a link. A stale absence under Session consistency can discard a legitimate registration. The parent can also change between collecting a tree and writing its deletion fence. Section 8 states the resulting visibility limits.
+
+#### Resolve the batch
+
+On a conflict discard the cached delivery record. On an unknown outcome repeat the destination read before making any decision. The new read can still be stale. Only a successful conditional write or a covering record permits progress.
+
+| Result | Next action |
+|---|---|
+| Successful whole batch | Merge its destination session token and remember the committed record and ETag if available. Continue to hand-off. |
+| 409 or 412 on the stream operation | Point-read `delivery` in `dest_pk` again. Repeat the decision table. |
+| 409 on queue create | Read `delivery` again. If still eligible, regenerate the colliding queue ID above both prior candidates. |
+| Parent 412 | Reread the stream first. If still eligible, repeat registration against the current parent. |
+| 404 on replace | Reread the affected documents and stream. Never infer the prior outcome. |
+| 408, 503, timeout or dropped connection | Read the stream again. If uncovered retry under the observed stream condition and source age rule. |
+| 424 on another operation | Inspect the failing operation. Failed dependencies have no independent effect. |
+| Indistinct failed batch | Read the stream again. If uncovered inspect the proposed queue ID or edge before rebuilding. |
+| 429 or exhausted local budget | Yield to §3.5 without confirmation. |
+
+Keep the operation UUID and proposed message ID through retransmission of the same request. A new plan after a proven collision can choose a new queue ID. If another relay advanced the stream, use that relay's stored result, not the losing proposal. The stream record supplies the evidence across nodes.
+
+#### Hand-off after insertion or recognition
+
+Merge the destination session token from the commit or verifying read before any lookup. For `link` or closure go directly to confirmation.
+
+| Ordinary message | Reference lookup in `dest_pk` |
+|---|---|
+| Just inserted | Use the committed row. If its ETag is unavailable, point-read it. |
+| `m.seq = last_seq` | Point-read the row at `last_enqueue_id`. |
+| `m.seq < last_seq`, missing ID or lookup 404 | With the merged token run `SELECT TOP 1 * FROM c WHERE c.type = "orch_msg" AND c.instance_id = @d ORDER BY c.enqueue_id ASC` for `@d = D`. Follow empty pages to completion. |
+
+Only with a row, pass its actual `pk`, `id`, `_etag`, `enqueue_id` and `visible_at_ms` to 14 §3.5 regardless of lease ownership. Hint the owner under 14 §3.8 with that reference and token. Never attribute a different row to `m`. Without a row send neither hand-off nor hint. Report lookup failures and rely on discovery. Never recreate an input. Confirm from the stream proof.
+
+### 3.3 Confirm an outbox entry
+
+Confirmation removes exactly one source document. Only a successful destination batch, a covering stream record or a closed stream authorizes this operation. A timeout, missing queue row or peer acknowledgement does not.
+
+1. Retain the full immutable source ID from the selected entry, including `I`.
+2. Point-delete that `outbox` ID in `source_pk` with no condition.
+3. Apply the response table.
+
+| Result | Meaning and action |
+|---|---|
+| 204 | This delete removed the output. Advance to the next head. |
+| 404 | The exact ID is already absent. Advance to the next head. |
+| Timeout, 408, 503 or lost connection | Repeat this same point delete while the proof is available. Otherwise recover by ordered selection. |
+| 429 | Honor the response delay. Leave the stream at this head. |
+| Other status, including an unexpected 412 | Do not advance. Diagnose and retry under §3.5. |
+
+Only the point delete has this 404 rule. Do not batch deletes or rewrite `delivery` on confirmation.
+
+### 3.4 Immediate relay before ack returns
+
+The committing node attempts remote delivery after proof of the source commit. Propose a shared budget of 2,000 ms per ack across all streams, not per output. A slow destination cannot cause a second source commit.
+
+#### Ordered source queries
+
+Run both queries in `source_pk` without an ETag condition. `@s` and `@d` are raw instance IDs. Project `source_incarnation` and verify the full ID using §2.1. Keep only rows of `I` before any limit or ordering decision. Use the index policy in 10 §7.
+
+| Name | Scope | Predicate | Order |
+|---|---|---|---|
+| Prior | `source_pk` | `c.type = "outbox" AND c.source_instance_id = @s AND c.seq < @turn_first_seq` | `c.seq ASC` |
+| Head | `source_pk` | `c.type = "outbox" AND c.source_instance_id = @s AND c.dest_instance_id = @d` | `c.seq ASC` |
+
+Prior needs only the source identity, sequence, ID and destination ID. Head returns the full first matching document. Follow continuations through empty pages and rows for other incarnations. Do not infer an empty result from a partial page or a failed query.
+
+#### Immediate path
+
+1. Before source submission, group remote outputs by stream in allocation order.
+2. Atomically reserve each free local in-flight flag, deferring busy streams without taking their flags.
+3. After commit proof perform 14 §3.5's token merge and local hand-off without scheduling these streams.
+4. If `turn_first_seq > 1`, query Prior using at least the source commit's session token.
+5. Mark streams with earlier pending rows as blocked.
+6. While holding each eligible stream's flag, attempt §3.2 on its first output within budget.
+7. After §3.3 confirms that output, advance to the next output of that stream.
+8. Release this attempt's flags on every exit.
+9. Hand only unresolved or blocked streams to §3.5 through 14 §3.5.
+10. Return to the successful ack.
+
+Skip this procedure without remote outputs. A feed or scan can merge references while a flag is held, never wake a competing local relay. Serialize release and hand-off locally. Preserve pending references from other turns, including behind a busy flag. On failed or unproved source commit release flags without publishing proposed rows. Discovery can recover committed rows.
+
+| Condition | Decision |
+|---|---|
+| `turn_first_seq = 1` | No prior sequence can exist for this incarnation. Omit Prior. |
+| Source token unavailable, or Prior fails or times out | Do not bypass the check. Leave all affected streams for ordered recovery. |
+| Earlier unconfirmed output for this stream | Do not attempt the newer output. The background relay selects the earlier head. |
+| No predecessor, but delivery or confirmation unresolved | Stop only this stream. Other eligible streams may continue. |
+| Budget expires during a request | Stop new sends. The outstanding request may still commit. Recover by the same stream rule. |
+
+Prior applies even if all previous emissions were local. The first turn still sends sequentially within a stream.
+
+### 3.5 Background relay and recovery
+
+Any node can process a reference from 14's discovery paths. Use its scans, not a separate schedule. Bound local stream entries containing the earliest sequence, source session token, in-flight flag and retry time.
+
+1. Merge a reference by the full stream tuple, not by `D` alone.
+2. Acquire the same local in-flight flag as §3.4 for an eligible stream.
+3. Query Head with the latest applicable source session token, not a destination token.
+4. If an observation lacks a usable token, refresh the exact source output by point read before relying on its order.
+5. If that read supplies a newer token, repeat Head with that token.
+6. If Head is empty, discard this scheduling entry unless another reference arrived during selection.
+7. Otherwise select only the lowest unconfirmed sequence for that incarnation.
+8. Apply §3.2 to the selected document.
+9. Only after confirmation, repeat Head or yield for another eligible stream.
+10. On failure set the next retry time by the table below.
+
+Head must see at least the candidate's creation. A hint for sequence 9 says nothing about pending sequence 4.
+
+Propose 16 concurrent streams per node. Release the flag on every exit. Rotate after confirmation. Never evict held flags. Specification 14 rediscovers evicted entries.
+
+| Outcome after SDK handling | Relay action |
+|---|---|
+| 429 | Respect the returned delay on the affected partition. Yield the slot. |
+| Transient transport, 408, 449 or 503 | Reconcile writes first. Retry with jitter, starting at 200 ms and doubling up to 30 seconds. |
+| Competing 409 or 412 | Recheck the delivery record and source observation age. Yield after bounded contention rather than spinning. |
+| Permanent 400, 403, 413, invalid encoding or mismatched identity | Report the stream, sequence, operation and status without user payloads. Retry every five minutes without skipping the head. |
+| Repeated failure to establish a causal source read | Stop sends for that stream and refresh discovery. Never substitute an unverified sequence. |
+
+Never truncate a payload, drop a source row or manually raise `last_seq`. Relay failures cannot reverse a committed ack.
+
+### 3.6 Ordering and retention
+
+The order guarantee concerns **insertion** into the destination queue. Neither the source turn nor the relay controls when a handler finishes.
+
+| Boundary | Reason |
+|---|---|
+| Two turns of `S` | The second turn depends on the first header update. A source query carrying the second commit's session token sees earlier outstanding outputs. |
+| Two relays with the same head | Both can read the old record. At most one create or conditional replacement of that version succeeds. |
+| Two outputs for `D` | The relay confirms the earlier output before advancing. The next batch allocates a larger `enqueue_id`. |
+| Gaps in `seq` | Other destinations and local messages consume numbers. Never wait for `last_seq + 1` without checking the source. |
+| Different streams | No relative order, even for two incarnations of the same source ID. |
+| Destination fetch | Use `enqueue_id` under 12 §3.2. Do not sort an already bounded subset by source sequence. |
+
+Due inputs normally follow queue order. A delayed abandon can make a later input eligible first, as in the SQL providers. Absolute timer visibility also applies independently of insertion order. A future timer does not block delivery of later messages. Partial fetch and the mandatory start and wake rules remain those of 12.
+
+#### Bounds that promise 8 needs
+
+Destination deletion preserves the stream record. Reads and confirmations do not extend its lifetime. Promise 8 in specification 17 depends on all five bounds.
+
+| Condition | Required bound |
+|---|---|
+| Record lifetime | `ttl` is 30 days from the last write, including closure. |
+| Request lifetime | No storage request applies more than 29 days after send. |
+| Read age | Check a monotonic clock before each send. The `outbox` and stream reads must each be at most five minutes old, including cached absence. |
+| Confirmation | Confirm each delivered message within 29 days of delivery. |
+| Read staleness | A read used for a delivery decision misses no write more than 1 hour old. |
+
+Session consistency alone does not bound replica lag across sessions. The staleness bound is an operating assumption, not a guarantee of the monotonic clock check.
+
+A relay that misses an earlier delivery reads state at most 1 hour old. It sends within 5 minutes of that read. Storage applies the request at most 29 days later. Since `1 hour + 5 minutes + 29 days < 30 days`, the stream record still rejects the duplicate. Scans retry pending outputs and confirm covered sequences.
+
+### 3.7 Deletion and late arrivals
+
+[Deletion §3.7](16-management-and-deletion.md) owns a tombstoned source's outbox. Its set includes pending children without headers. On recovery close internal streams again, recreating expired closures before deleting their source outputs.
+
+After the first tombstone, deletion fences every member it finds without waiting for running children. Even without `force`, it can remove a child that started running after the initial check.
+
+| Observation | Effect at the boundary |
+|---|---|
+| Closure wins against delivery | The losing batch rolls back. Deletion confirms without insertion. |
+| Delivery wins against closure | The inserted message exists before the winning closure. The deletion path accounts for it in the destination sweep. |
+| External destination | Deletion follows the Deletion drain row in §3.2 and confirms before purge. |
+| Destination holds a turn lock | Delivery can append an input. It cannot amend the lock's membership. |
+| Destination has no header | Delivery does not create one. The next fetch uses the lock-first path in 12 §3.2. |
+| Destination has a tombstone | Fetch skips it. Purge handles queued inputs under 16. An arrival after the final query can survive release. |
+| Destination is recreated | Bound messages face the stale test in 12 §3.2. Name-addressed messages have the exceptions in §8. |
+| Source is recreated | New `I`, new stream and new outbox IDs. A delayed old confirmation cannot remove a new entry. |
+
+Use [12 §3.2](12-orchestration-turn.md) for the parent test, stale messages and inputs that arrive before a start. For tree membership use [16 §3.6](16-management-and-deletion.md).
 
 ## 4. State machines
 
-### 4.1 Outbox message
+Each state below is a predicate on stored documents. Relay tasks can disagree about cached values. An in-flight request is not a new durable state.
 
-The state of one cross-partition message spans its `outbox` document in `source_pk`, in-flight relay requests, and `delivery` in `dest_pk`.
+### 4.1 One output
 
-| State | Stored representation | Meaning |
-|---|---|---|
-| `Pending` | `outbox` exists in `source_pk`; `delivery` absent in `dest_pk`; no batch in flight | Committed by the source turn and waiting for delivery or retry. |
-| `Delivering` | `outbox` exists in `source_pk`; destination batch in flight | A relay is executing the 2-item batch in `dest_pk`. |
-| `Delivered` | `outbox` exists in `source_pk`; matching `delivery` exists in `dest_pk` (no `ttl`) | Arrived and enqueued once in `dest_pk`, but not yet confirmed in `source_pk`. |
-| `Confirmed` | `outbox` absent in `source_pk`; `delivery` has `ttl` (or was later purged) | Terminal. No future scan can rediscover `outbox`. |
+Evaluate the following predicates for a fixed output ID and its stream. The record covers a sequence when `closed` is true or `last_seq` is at least that sequence.
 
-<img src="diagrams/sm-15-outbox-message.svg" alt="State diagram of an outbox message. States: Pending, Delivering, Delivered and Confirmed. A turn creates the document as Pending. A relay moves it to Delivering, then to Delivered when the destination batch commits, or back to Pending on failure. Confirmation or co-deletion moves it to Confirmed." width="560">
+| State | Stored test |
+|---|---|
+| Pending | `outbox` exists and the delivery record is absent or does not cover the sequence. |
+| Covered | `outbox` exists and the delivery record covers the sequence. |
+| Absent | No `outbox` at this ID. Absence alone does not prove destination insertion. |
 
-| # | From | To | Trigger | Condition of the write | Effect |
-|---|---|---|---|---|---|
-| 1 | None | Pending | Source turn commits `ack_orchestration_item`. | Turn batch with `If-Match` on `instance` header | `outbox` (and optional `child_link`) created in `source_pk`. |
-| 2 | Pending | Delivering | Immediate or background relay selects head `seq` for `(S, D)`. | No storage write yet (all prior `seq` for `(S, D)` absent) | Destination batch sent to `dest_pk`. |
-| 3 | Delivering | Pending | Batch throttled (`429`), rolled back (`424`/`409` on `orch_msg`), or lost reply with `delivery` `404`. | Point read of `delivery` confirms absence when ambiguous | Backoff scheduled; nothing written in `dest_pk`. |
-| 4 | Delivering | Delivered | Destination batch commits (`200`/`201`), or lost reply confirmed by point read of `delivery`. | Create-only on `delivery` and `orch_msg` in `dest_pk` batch | Single `orch_msg` and `delivery` (no `ttl`) exist in `dest_pk`. |
-| 5 | Delivered | Delivered | Concurrent or retrying relay hits `409` on `delivery` and point-reads it. | Create-only fails with `409`; batch rolls back | No second `orch_msg` inserted; relay proceeds to confirm. |
-| 6 | Delivered | Confirmed | Relay deletes `outbox` in `source_pk`, then sets `ttl` on `delivery`. | `If-Match` on `outbox._etag` (`204`, `404` or `412` accepted) | `outbox` removed; next `seq` for `(S, D)` unblocked; `delivery` starts grace period. |
-| 7 | Pending | Confirmed | `delete_instances_atomic` Phase 2 co-deletes tombstoned `S` and `D` together. | Upsert `delivery` with `ttl` in `dest_pk`, then `If-Match` delete of `outbox` | `outbox` removed without creating `orch_msg`; late relays fenced. |
-
-### 4.2 Delivery record
-
-The `delivery` document in `dest_pk` tracks deduplication state for one `delivery_id`.
-
-| State | Stored representation | Meaning |
-|---|---|---|
-| `Absent` | No `delivery\|<delivery_id>` document in `dest_pk` | Message has never been delivered (or expired after confirmation plus grace period). |
-| `Recorded` | `delivery\|<delivery_id>` exists with no `ttl` field | Message arrived; document never expires while sender confirmation is incomplete. |
-| `Expiring` | `delivery\|<delivery_id>` exists with `ttl = 3,600` | Sender deleted `outbox`; document blocks stale concurrent relays during the grace period. |
-| `Gone` | Document removed by Cosmos DB background TTL purge | Terminal after `ttl` elapses with `outbox` already deleted. |
-
-<img src="diagrams/sm-15-delivery-record.svg" alt="State diagram of a delivery record. States: Absent, Recorded, Expiring and Gone. The record starts as Absent. Delivery creates it as Recorded with no expiry. Confirmation or co-deletion sets its time to live and moves it to Expiring. After the grace period Cosmos DB removes it as Gone." width="560">
+<img src="diagrams/sm-15-outbox-message.svg" alt="Source commit creates a pending output. Delivery or closure covers it. Confirmation removes it. Expiry before confirmation can remove coverage." width="560">
 
 | # | From | To | Trigger | Condition of the write | Effect |
 |---|---|---|---|---|---|
-| 1 | Absent | Recorded | Relay executes destination delivery batch. | Create-only on `delivery` and `orch_msg` in `dest_pk` batch | `delivery` stored without `ttl`; `orch_msg` enqueued. |
-| 2 | Recorded | Recorded | Retry or second relay submits duplicate delivery batch. | Create-only on `delivery` fails with `409` | Batch rolls back; point read confirms matching `delivery`. |
-| 3 | Recorded | Expiring | Relay confirms after deleting `outbox` (or 24-hour orphan sweep). | Unconditional replace/upsert of `delivery` setting `ttl = 3,600` | Grace-period countdown starts in `dest_pk`. |
-| 4 | Expiring | Expiring | Stalled concurrent relay retries delivery (`409`) or repeats `ttl` write. | Create-only fails with `409`, or replace refreshes `ttl = 3,600` | Duplicate `orch_msg` rejected; record stays in `Expiring`. |
-| 5 | Absent | Expiring | Co-deletion in `delete_instances_atomic` Phase 2 for tombstoned `S` and `D`. | Unconditional upsert of `delivery` with `ttl = 3,600` before `outbox` delete | Fences any stalled relay without inserting `orch_msg`. |
-| 6 | Expiring | Gone | Cosmos DB TTL background purge after `3,600` seconds. | Automatic engine expiry (`_ts + ttl` passed) | Document removed after no live relay can hold `outbox`. |
+| 1 | Entry | Pending | Source commit | Header `If-Match` and output create-only | Store immutable intent |
+| 2 | Pending | Covered | Destination acceptance or closure | Stream create-only or `If-Match` | Advance or close |
+| 3 | Covered | Absent | Confirmation | Unconditional point delete | Remove one source row |
+| 4 | Covered | Pending | Delivery record expires first | Service expiry | Lose duplicate rejection evidence |
+| 5 | Absent | Absent | Duplicate confirmation | Unconditional point delete | 404 completes confirmation |
+| 6 | Pending | Absent | Delayed confirmation authorized before expiry | Unconditional point delete | Remove the original output |
+
+The last transition requires a previously authorized delete. A relay observing only Pending cannot initiate it. The fourth transition is the risk in §3.6, not a normal retry signal.
+
+### 4.2 One stream
+
+The destination keeps one record regardless of message count. Registration changes the sequence without allocating a queue ID.
+
+| State | Stored test |
+|---|---|
+| Absent | No `delivery` at this stream ID |
+| Open | `delivery` exists and `closed = false` |
+| Closed | `delivery` exists and `closed = true` |
+
+<img src="diagrams/sm-15-delivery-record.svg" alt="The first accepted sequence creates an open record. Each advance replaces it. Deletion can close a new or open stream. Expiry removes either record." width="560">
+
+| # | From | To | Trigger | Condition of the write | Effect |
+|---|---|---|---|---|---|
+| 1 | Absent | Open | First accepted output | Create-only | Establish cursor and expiry |
+| 2 | Open | Open | Higher eligible sequence | `If-Match` | Advance cursor and reset expiry |
+| 3 | Absent | Closed | Close before delivery | Create-only | Store closed initial values |
+| 4 | Open | Closed | Close by 16 | `If-Match` | Preserve cursor and reset expiry |
+| 5 | Closed | Closed | Any delivery attempt | No write | Suppress |
+| 6 | Open | Absent | Time to live expires | Service expiry | Remove cursor |
+| 7 | Closed | Absent | Time to live expires | Service expiry | Remove closure evidence |
 
 ## 5. Traces
 
-All four traces use the running example on December 19, 2026, Pacific time. `order-42` has `incarnation = "0b6f3c2e-5a1d-4a7e-9c51-2f4f0c9a7d11"` (shortened below to `0b6f...7d11`) and `pk = "tree:order-42"`. Node A leases `tree:order-42`, and Node B leases `tree:audit-9` and `tree:shipment-8`.
+Times are Pacific. `J` abbreviates the same source incarnation throughout each trace. Sequence numbers in document IDs have twelve digits.
 
-### 5.1 Normal detached start (`order-42` starts `audit-9`)
+### 5.1 Detached start
 
-`order-42` runs its first emitting turn on Node A (`next_emit_seq = 1`) and schedules detached orchestration `audit-9` (`pk = "tree:audit-9"`).
+The immediate attempt yields before sending. A's background relay takes over.
 
-| Time | Actor and step | Storage request | Documents after the step |
-|---|---|---|---|
-| 10:00:05.100 | Node A commits Turn 1 of `order-42` (`turn_first_seq = 1`). | Batch in `tree:order-42` (`If-Match` on `instance\|order-42`): update header (`next_emit_seq = 2`), create `history`, create `outbox\|order-42\|000000000001` (`delivery_id = "0b6f...7d11.1"`, `dest_pk = "tree:audit-9"`). No `child_link`. | `outbox\|order-42\|000000000001` is `Pending` (ETag `e_ob1`). |
-| 10:00:05.112 | Node A runs immediate relay (`turn_first_seq == 1`, so 0 order queries). | Batch in `tree:audit-9`: create `delivery\|0b6f...7d11.1` (no `ttl`) and create `orch_msg\|audit-9\|01KD...A01-000` (`source_instance_id = "order-42"`, `source_seq = 1`). Returns `201`. | `delivery\|0b6f...7d11.1` is `Recorded`; `orch_msg` queued in `tree:audit-9`; `outbox` is `Delivered`. |
-| 10:00:05.113 | Node A notifies discovery for `tree:audit-9`. | Peer hint to Node B carrying `tree:audit-9` session token and `orch_msg` reference. | Node B inserts `audit-9` into its ready queue. |
-| 10:00:05.120 | Node A deletes `outbox` first. | `DELETE outbox\|order-42\|000000000001` in `tree:order-42` with `If-Match: e_ob1`. Returns `204`. | `outbox` deleted (`Confirmed`). |
-| 10:00:05.128 | Node A sets `ttl` on `delivery` and returns `Ok(())` from `ack_orchestration_item`. | `REPLACE delivery\|0b6f...7d11.1` in `tree:audit-9` with `ttl = 3600`. Returns `200`. | `delivery\|0b6f...7d11.1` is `Expiring` (purged after 11:00:05). |
+| Time | Action | Stored result |
+|---|---|---|
+| 10:00:05 | A commits the first output of `order-42`, a detached start for `audit-9`. | In `tree:order-42`, `next_emit_seq = 2` and `outbox\|order-42\|J\|000000000001`. No link. |
+| 10:00:06 | A reads no delivery record and submits the destination batch. | In `tree:audit-9`, `delivery\|order-42\|J\|audit-9` has `last_seq = 1` and the new queue ID. The start carries that ID. |
+| 10:00:07 | A hands off locally and hints B, the lease owner. | No change to either header. |
+| 10:00:08 | A confirms by point delete. | Source row gone. The destination record and start remain until expiry and consumption respectively. |
 
-### 5.2 Committing node stops after source commit
+### 5.2 Lost start reply and a slower relay clock
 
-Node A crashes right after committing Turn 1 of `order-42`, before sending the batch to `tree:audit-9`. Node C takes over the expired feed-range lease of `tree:order-42`.
+| Time | Action | Evidence |
+|---|---|---|
+| 10:00:05 | A commits a `shipment-8` start from `order-42` at sequence 4. | Parent batch creates output 4 and `child_link\|order-42\|J\|shipment-8`. |
+| 10:00:06 | A's background relay commits the destination batch but loses the reply. | Record `(order-42, J, shipment-8)` holds 4 and queue ID ending `08`. |
+| 10:00:07 | B commits a cancellation at sequence 6 after a local output 5. | Prior sees 4. B cannot send 6 yet. |
+| 10:00:08 | C selects 4, sees the covering record and confirms. | No second start. Output 4 disappears. |
+| 10:00:09 | C's clock gives a smaller ID for 6. | The destination batch takes the successor ending `09` and advances to 6. |
+| 10:00:10 | A rereads the stream, observes 6 and confirms 4. | Delete of output 4 returns 404. It cannot touch 6. |
 
-| Time | Actor and step | Storage request | Documents after the step |
-|---|---|---|---|
-| 10:00:05.100 | Node A commits Turn 1 of `order-42`, then stops at 10:00:05.102. | Batch in `tree:order-42` commits `instance\|order-42` (`next_emit_seq = 2`) and `outbox\|order-42\|000000000001`. | `order-42` lock released; `outbox` is `Pending`; `tree:audit-9` is empty. |
-| 10:00:35.200 | Node A's `range_lease` expires; Node C acquires the lease in its balance pass. | `REPLACE range_lease` in `Leases` with `If-Match`. | Node C owns `tree:order-42`'s feed range. |
-| 10:00:35.220 | Node C runs the initial outbox range scan on the leased range. | Query `type = 'outbox' ORDER BY source_instance_id ASC, seq ASC` on the range; finds `outbox\|order-42\|000000000001` (ETag `e_ob1`). | Pair `("order-42", "audit-9")` queued in Node C's background relay. |
-| 10:00:35.235 | Node C's background relay delivers `seq = 1` to `tree:audit-9` and hints Node B. | Batch in `tree:audit-9` creates `delivery\|0b6f...7d11.1` and `orch_msg\|audit-9\|01KD...C01-000`. Returns `201`. | `delivery` is `Recorded`; `audit-9` becomes fetchable on Node B (30.1 s after commit). |
-| 10:00:35.250 | Node C confirms delivery. | `DELETE outbox\|order-42\|000000000001` (`If-Match: e_ob1`, `204`), then `REPLACE delivery\|0b6f...7d11.1` (`ttl = 3600`, `200`). | `outbox` is `Confirmed`; `delivery` is `Expiring`. |
-
-### 5.3 Lost reply on destination delivery followed by retry
-
-Node A sends the delivery batch for `audit-9`. Cosmos DB commits it, and a network glitch drops the response.
-
-| Time | Actor and step | Storage request | Documents after the step |
-|---|---|---|---|
-| 10:00:05.100 | Node A commits Turn 1 of `order-42`. | Batch in `tree:order-42` creates `outbox\|order-42\|000000000001` (ETag `e_ob1`). | `outbox` is `Pending`. |
-| 10:00:05.115 | Node A sends delivery batch with `enqueue_id = E_first`; reply times out at 10:00:07.115. | Batch in `tree:audit-9` commits `delivery\|0b6f...7d11.1` and `orch_msg\|audit-9\|E_first` on the server; client sees transport timeout. | Server holds `Recorded` `delivery` and `orch_msg\|audit-9\|E_first`; Node A budget (2 s) expired, so `ack_orchestration_item` returns `Ok(())`. |
-| 10:00:07.130 | Node A's background relay retries `seq = 1` with fresh `enqueue_id = E_second`. | Batch in `tree:audit-9`: create `delivery\|0b6f...7d11.1` and `orch_msg\|audit-9\|E_second`. Fails with `409 Conflict`. | Batch rolls back; `orch_msg\|audit-9\|E_second` is **not** created. |
-| 10:00:07.138 | Node A inspects storage per the conflict rule (section 3.2 step 8). | Point read `delivery\|0b6f...7d11.1` in `tree:audit-9`. Returns `200`; `delivery_id`, `source_instance_id` and `dest_instance_id` all match. | Confirmed as `Delivered` with exactly one `orch_msg` (`E_first`) in `tree:audit-9`. |
-| 10:00:07.152 | Node A deletes `outbox` and sets `ttl` on `delivery`. | `DELETE outbox\|order-42\|000000000001` (`If-Match: e_ob1`, `204`); `REPLACE delivery\|0b6f...7d11.1` (`ttl = 3600`, `200`). | `outbox` is `Confirmed`; `delivery` is `Expiring`. |
-
-### 5.4 Start followed by cancellation while first start delivery fails
-
-`order-42` schedules caller-chosen child `shipment-8` (`pk = "tree:shipment-8"`) in Turn 1 (`seq = 1`), and cancels `shipment-8` in Turn 2 (`seq = 2`) after an external cancellation arrives at `order-42`.
-
-| Time | Actor and step | Storage request | Documents after the step |
-|---|---|---|---|
-| 10:00:05.100 | Node A commits Turn 1 of `order-42` (`StartOrchestration` for `shipment-8`, `turn_first_seq = 1`). | Batch in `tree:order-42` (`LSN 50`): update `instance\|order-42` (`next_emit_seq = 2`), create `outbox\|order-42\|000000000001` (`StartOrchestration`, ETag `e_s1`), upsert `child_link\|order-42\|shipment-8`. | `outbox` `seq = 1` is `Pending`; `child_link` stored in `tree:order-42`. |
-| 10:00:05.115 | Node A's immediate relay attempts `seq = 1`; `tree:shipment-8` returns `503` past the 2 s budget. | Batch in `tree:shipment-8` fails (`503`). At 10:00:07.115 `ack_orchestration_item` returns `Ok(())` and queues `("order-42", "shipment-8")` on Node A's background relay (backoff to 10:00:07.315). | `outbox` `seq = 1` remains `Pending`; `tree:shipment-8` is still empty. |
-| 10:00:07.200 | External `CancelInstance` wakes `order-42`; Node A commits Turn 2 (`CancelInstance` for `shipment-8`, `turn_first_seq = 2`). | Batch in `tree:order-42` (`LSN 53`, session token `st_53`): update `instance\|order-42` (`next_emit_seq = 3`), create `outbox\|order-42\|000000000002` (`CancelInstance`, ETag `e_s2`). | Both `outbox` `seq = 1` and `outbox` `seq = 2` are `Pending` in `tree:order-42`. |
-| 10:00:07.208 | `tree:shipment-8` is now healthy, so `seq = 2` would succeed if sent, **but** Turn 2's immediate relay runs the prior-outbox check (`turn_first_seq = 2 > 1`). | Query in `tree:order-42` with `st_53` (`seq < 2`): returns `"shipment-8"` because `outbox` `seq = 1` (`LSN 50 < 53`) still exists. Turn 2 skips sending `seq = 2` and returns `Ok(())`. | `CancelInstance` (`seq = 2`) does **not** overtake `StartOrchestration` (`seq = 1`). |
-| 10:00:07.315 | Node A's background relay wakes for `("order-42", "shipment-8")` and queries `ORDER BY seq ASC`. | Delivers `seq = 1` (`StartOrchestration`, `source_seq = 1`) to `tree:shipment-8` (`201`), deletes `outbox` `seq = 1` (`204`), sets `ttl = 3600` on `delivery\|0b6f...7d11.1`. | `seq = 1` is `Confirmed`; `StartOrchestration` is in `tree:shipment-8`. |
-| 10:00:07.340 | Only after `outbox` `seq = 1` is deleted does the same worker task advance to `seq = 2`. | Delivers `seq = 2` (`CancelInstance`, `source_seq = 2`) to `tree:shipment-8` (`201`), deletes `outbox` `seq = 2` (`204`), sets `ttl = 3600` on `delivery\|0b6f...7d11.2`, hints Node B. | Both `seq = 1` and `seq = 2` are `Confirmed`; Node B fetches `shipment-8` with `StartOrchestration` (`source_seq = 1`) ordered before `CancelInstance` (`source_seq = 2`). |
+The trace establishes insertion order only. It does not establish that the child has already acknowledged its start.
 
 ## 6. Invariants
 
-1. An `outbox` document exists in `source_pk` only while its turn committed and its delivery is unconfirmed.
-2. Each `outbox` document from one `incarnation` of `S` holds a unique positive `seq < header.next_emit_seq`.
-3. At most one `orch_msg` in `dest_pk` ever carries `(source_instance_id = S, source_seq = seq)` for one `incarnation` of `S`.
-4. While `outbox` `m` exists in `m.source_pk`, any matching `delivery|<m.delivery_id>` in `m.dest_pk` has no `ttl` field.
-5. A `delivery` document carries `ttl` only after the `outbox` document with that `delivery_id` is absent from `source_pk`.
-6. No `delivery` or `orch_msg` for `(S, D, seq_b)` exists in `dest_pk` while `outbox` `(S, D, seq_a)` (`seq_a < seq_b`) exists in `source_pk`.
-7. Inside any `OrchestrationItem.messages` batch, items sharing a non-null `source_instance_id` from one incarnation appear in ascending `source_seq` order.
-8. Every committed cross-partition child start (`parent_instance == Some(P)`) has a `child_link` in `partition_key(P)` until Phase 2 deletes `P`.
-9. Phase 3 of deletion never removes `instance|<key(S)>` while any `outbox` document with `source_instance_id == S` remains in `source_pk`.
+Cursor comparisons apply within one record lifetime. Promise 8 guarantees one insertion per message in stream order under the five bounds in §3.6.
+
+1. Each outstanding output has the source pair and sequence encoded in its ID.
+2. Each stream has at most one delivery record in its destination partition.
+3. An open advance increases `last_seq` and never decreases `last_enqueue_id`.
+4. An ordinary insertion and its stream advance share one destination batch.
+5. A registration never creates an `orch_msg`.
+6. A closed record never changes to open by replacement.
+7. No confirmation changes a delivery record or another source incarnation's output.
+8. Each remote parent start commits its link and output under the same source header condition.
+9. Only deletion processes a tombstoned source's outbox.
 
 ## 7. Failure cases
 
+After a stop, storage determines what remains. Local memory can speed up recovery but cannot authorize a destination effect.
+
 | Failure | Result | Recovery |
 |---|---|---|
-| Node crashes before source turn batch commits. | No history, `outbox` or `child_link` is written. | Instance lock expires; another dispatcher replays the turn. |
-| Node crashes after source turn batch commits, before delivery. | Turn is durable; `outbox` remains `Pending` in `source_pk`. | `source_pk` lease owner finds `outbox` via feed or scan and delivers it. |
-| Node crashes or loses reply after destination batch commits. | `orch_msg` and `delivery` (no `ttl`) exist; `outbox` stays in `source_pk`. | Retry hits `409`, point-reads `delivery`, deletes `outbox`, and sets `ttl`. |
-| Node crashes after deleting `outbox`, before setting `ttl`. | Message is delivered and confirmed; `delivery` lacks `ttl`. | Correctness holds; hourly orphan sweep checks `source_pk` after 24 h and sets `ttl`. |
-| `orch_msg` hits rare `enqueue_id` `409` while `delivery` is `424`. | Whole destination batch rolled back; nothing written in `dest_pk`. | Relay sees `424` or reads `delivery` (`404`), keeps `Pending`, and retries with new `enqueue_id`. |
-| Two relays send the same `outbox` message concurrently. | One batch commits (`201`); the other gets `409` and rolls back. | Second relay point-reads `delivery`, confirms match, and treats `outbox` `404` as confirmed. |
-| Destination returns `429` or `503` for hours. | Immediate relay returns `Ok(())` after 2 s; `outbox` stays `Pending`. | Background relay backs off per `dest_pk` and `(S, D)` without dropping `outbox`. |
-| Stored `outbox` triggers permanent `400` or `413` on delivery. | Destination rejects every identical batch. | Staging rejects `> 2 MB`; on corruption, relay logs error and rechecks `(S, D)` every 5 min. |
-| Source root emits detached start and is deleted before delivery. | Phase 1 tombstones source; Phase 2 sees external `dest_instance_id`. | Phase 2 delivers and confirms `outbox` before Phase 3 deletes tombstone. |
-| Stalled relay wakes after `source` was recreated at `seq = 1`. | Stalled `DELETE outbox` with old `If-Match` ETag fails with `412`. | New `outbox` is untouched; stalled relay treats old `outbox` as deleted. |
-| Destination is a tombstone (`state == "deleted"`) on arrival. | Delivery batch still writes `delivery` and `orch_msg`. | Fetch skips tombstone; Phase 2 or sweep deletes `orch_msg` and retains `delivery`. |
+| Stop during planning or failed source batch | No new durable output | Retry the turn under 12. |
+| Source reply lost | Batch may have committed | Reconcile `last_op_id`. Discovery finds committed rows independently. |
+| Stop after commit before Prior, or midway through Prior | Source rows persist | Background Head query for each stream |
+| Stop after reading Head or delivery record | No new effect | Select again. Refresh old source observations. |
+| Another relay advances between read and batch | Create or replace loses | Reread `delivery`. Do not infer success from 409. |
+| Unknown destination result and stale 404 | Original request may still apply | Retry under create-only or the observed ETag. |
+| Stop after insertion before hand-off | Durable queue row and cursor | Recognition repeats hand-off. Discovery also scans the queue. |
+| Stop after hand-off before source delete | Covered output remains | Another relay confirms without inserting while evidence survives. |
+| Stop after delete before reply | No source row | A repeat point delete observes 404. |
+| Stop during link registration | Link and cursor commit together or neither does | Verify the stream before repeating the parent read. |
+| Parent gone before link arrives | Registration is discarded | Confirm the decision. No synthetic parent. |
+| Stop after closure before confirmation | Tombstone remains | Deletion closes the stream again before removing the output. |
+| Persistent throttling or peer-channel failure | Extra delay, not a fixed delivery bound | Backoff and fair recovery by 14 |
+| Reuse during an old sender's pause | Different stream identities | Recheck the old source ID. Do not substitute the current incarnation. |
+| Delivery record expires before confirmation | A duplicate can enter | Retry normally under §3.2. |
 
 ## 8. Contract coverage
 
-**Delivery guarantee.** This design provides at-least-once delivery from the outbox to an idempotent receiver, so each message to a live destination is enqueued once. Handler execution after `fetch_orchestration_item` remains at-least-once under peek-lock. Simultaneity with the source commit is **not** guaranteed. Because `source_pk` and `dest_pk` commit in separate transactions, readers can observe committed source history before `orch_msg` exists in `dest_pk`.
+The following tests constrain observable behavior. The shared suite alone cannot establish the relay's fault guarantees.
 
-| Validation module or scenario | How this specification meets it |
+| Validation module or scenario | Relationship to this design |
 |---|---|
-| `instance_creation::test_sub_orchestration_instance_creation` | `"parent-instance::child-instance"` uses `dest_pk != source_pk`. Immediate relay delivers `orch_msg` and queues the local reference before `ack_orchestration_item` returns. |
-| `instance_creation::test_no_instance_creation_on_enqueue` | Destination delivery creates only `delivery` and `orch_msg`, never an `instance` header. |
-| `atomicity::test_atomicity_failure_rollback` | Invalid turns fail before or during the `source_pk` batch, writing no `outbox` or `child_link`. |
-| `race_replay::test_continue_as_new_duplicate_start` | Colliding cross-partition starts each enqueue once; collision `SubOrchFailed` replies return via the child's outbox. |
-| `deletion::test_list_children`, `test_delete_get_instance_tree`, `test_cascade_delete_hierarchy` | Parent turn upserts `child_link` (and child first ack backfills direct enqueues) for cross-partition tree traversal and cascade delete. |
-| `deletion::test_delete_instances_atomic_orphan_detection` | `child_link` plus child header point read rejects deleting a parent without its active cross-partition child. |
-| `deletion::test_delete_cleans_queues_and_locks` | Recreated instances get a fresh `incarnation` UUID, avoiding `delivery_id` collisions with retained `delivery` records. |
-| `suborch_id_collision::explicit_child_id_reused_by_another_parent_fails_fast` | Second parent's start crosses the outbox to the terminal child, which replies with `SubOrchFailed` via its outbox. |
+| `instance_creation::test_sub_orchestration_instance_creation` | `parent-instance::child-instance` crosses partitions. Immediate delivery and local hand-off must support the next zero poll on the normal path. |
+| `instance_creation::test_no_instance_creation_on_enqueue` | Checks the start path, not physical header absence. Delivery itself creates no instance. |
+| `deletion::test_cascade_delete_hierarchy` | Directly created children with distinct keys require registration before the cascade can find them. |
+| `deletion` tree and orphan tests | Generated co-located IDs exercise tree rules, not remote stream closure. |
+| `atomicity::test_atomicity_failure_rollback` | Tests duplicate-event rollback, not remote output rollback. Add a turn with a remote start and link. |
+| `race_replay::test_continue_as_new_duplicate_start` | Route the collision failure to the rejected start's parent. Do not bind that parent or register a link for it. |
+| Explicit child ID collision scenario | SQLite and sequential starts only. It cannot establish simultaneous first-start behavior here. |
+
+Add provider-specific cases with two relays, a lost destination reply, stale reads, different clocks, an earlier throttled head and source reuse. Check insertion count before and after consumption. Exercise closure before first delivery and after an insertion. Stop after a direct child's commit. Test recovery both within retention and after expiry.
 
 ### Deviations from the contract
 
-| # | Contract requirement | Behavior in this design | When the deviation is observable |
-|---|---|---|---|
-| 1 | `Provider::ack_orchestration_item` makes history, metadata, lock release and all `orchestrator_items` durable and fetchable atomically when the call succeeds. | `source_pk` commits history, metadata, `child_link` and `outbox` atomically. `dest_pk` receives `orch_msg` immediately afterwards before ack returns, or via the background relay on failure. | (a) The committing node stops between the `source_pk` commit and the `dest_pk` batch. (b) `dest_pk` exceeds the 2 s budget or waits behind an earlier `seq`, so ack returns `Ok(())` first. (c) Another node leases `dest_pk` and sees `orch_msg` after the peer hint or next feed poll. |
+| Area | Observable behavior |
+|---|---|
+| Cross-partition atomicity | The source commits durable intent, not an immediately fetchable destination row. A successful ack can precede delivery or confirmation. |
+| Direct child registration | Deletion or listing before registration can miss the child. A stale observation of absence or deletion can discard a link permanently. |
+| Name reuse, same as the SQL providers | Client messages, starts and a parent's messages to a child recreated by that same parent incarnation can reach the reused name. |
+| Direct parent identity | A client-started child attaches by name, even to a later incarnation of that parent. This affects cancellation, listing, deletion, registration and replies. |
+| Retention | Outside the five bounds in §3.6, delivery is at-least-once. If the stream record expires before confirmation, normal retries can insert a duplicate. |
+| Size | The source rejects outputs that cannot fit either request or the receiver's input bound. |
 
 ## 9. Cost
 
-Every figure below is an unmeasured design estimate. A co-located message adds one document inside the existing turn batch and zero extra requests. One cross-partition message adds the requests below.
+These are estimates for one output without retries. Source batch operations are incremental writes, not separate network requests. A later emitting turn normally needs one Prior query shared across its destinations.
 
-| Operation | Partition | Point reads | Queries | Point writes | Batches | Estimated RU |
-|---|---|---|---|---|---|---|
-| Stage `outbox` (plus `child_link` for a child start) | `source_pk` | 0 | 0 | 0 | 0 (in turn batch) | ~5 to 10 RU in turn batch |
-| Prior-outbox order check (`turn_first_seq == 1`) | `source_pk` | 0 | 0 | 0 | 0 | 0 RU |
-| Prior-outbox order check (`turn_first_seq > 1`, per turn) | `source_pk` | 0 | 1 | 0 | 0 | ~3 RU estimate |
-| Destination delivery (`delivery` + `orch_msg`) | `dest_pk` | 0 | 0 | 0 | 1 (2 creates) | ~12 to 15 RU estimate |
-| Confirm step 1: delete `outbox` (`If-Match`) | `source_pk` | 0 | 0 | 1 (delete) | 0 | ~5 to 6 RU estimate |
-| Confirm step 2: set `ttl` on `delivery` (eager) | `dest_pk` | 0 | 0 | 1 (replace) | 0 | ~10 RU (~2 RU if batched) |
-| **Normal warm total (`turn_first_seq == 1`, eager `ttl`)** | **Both** | **0** | **0** | **2** | **1** | **~32 to 41 RU (3 extra requests)** |
-| Extra cost on retry after lost reply or `409` | `dest_pk` | 1 (`delivery`) | 0 | 0 | 1 (rolled back) | ~6 to 12 RU estimate |
-| Caller-chosen child round-trip (start + completion) | Both ways | 0 | 0 or 1 | 4 | 2 | ~65 to 85 RU (6 extra writes) |
+| Operation | Point reads | Queries | Writes outside batches | Batch contribution |
+|---|---|---|---|---|
+| Co-located message | 0 | 0 | 0 | One source create |
+| Remote emission | Uncached collision inputs if needed | 0 | 0 | One source create and optional parent link upsert |
+| Prior check | 0 | 1 per later turn, possibly paged | 0 | None |
+| Ordinary destination | 0 with fresh cache, otherwise 1 | 0 | 0 | One batch of two writes |
+| Confirmation | 0 | 0 | 1 | None |
+| Background selection | Optional reference refresh | Head per selection | 0 | None |
+| Source check on either path | 0 | 0 | 0 | One batch of two reads, repeated after five minutes |
+| Duplicate recognition | Stream and possible queue lookup | Up to one `TOP 1` | 1 confirmation | No second insertion |
+| Active parent registration | Parent plus uncached stream | 0 | 1 confirmation | One batch of three writes |
 
-Background maintenance runs one range-scoped `outbox` query per feed range every `30` seconds (~3 to 5 RU estimate when empty). It also runs one range-scoped orphan `delivery` query per hour (~3 to 5 RU estimate when empty). Cosmos DB TTL purge removes expired `delivery` documents in the background at no foreground RU cost.
+Count discovery separately under 14.
 
 ## 10. Open points
 
+These points need verification.
+
 | # | Point | Proposal |
 |---|---|---|
-| 1 | How `azure_data_cosmos` 1.1.2 surfaces per-operation status codes on a failed `TransactionalBatch` (to confirm). | Always fall back to the section 3.2 step 8 point read of `delivery\|<delivery_id>` whenever per-operation status codes are unavailable or ambiguous. |
-| 2 | Immediate relay time budget inside `ack_orchestration_item`. | Propose `2,000` ms total across destinations; tune against orchestration lock timeout (`5,000` ms default) once measured. |
-| 3 | Grace period `delivery_grace_period_s` on confirmed `delivery` records. | Propose `3,600` seconds (1 hour), exceeding the SDK's ~270-second retry budget by more than 10x while keeping `dest_pk` storage bounded. |
-| 4 | Eager versus batched `ttl` updates on `delivery` records. | Start with eager single-document `replace_item` for simplicity; add per-`dest_pk` 1-second batching only if high fan-in benchmarks show RU pressure. |
-| 5 | Competing child starts in an empty-history initial fetch batch. | Documented in section 3.7 as Duroxide runtime behavior; propose a separate upstream Duroxide change so `WorkItemReader` or the orchestration dispatcher emits `SubOrchFailed` for ignored duplicate starts even when initial `item.history` is empty. |
+| 1 | Deletion recovery | Model recovery of a child before the ancestor drain in TLA+. Include closure expiry and recovery. |
+| 2 | Failed batch status and encoded framing | Verify `azure_data_cosmos` 1.1.2 on the service for near-limit messages. |
+| 3 | Immediate delivery budget and concurrency | Measure the proposed 2,000 ms and 16 streams with competing destinations. They are not delivery bounds. |
+| 4 | Repeated scheduling tuple | Two locked starts from different incarnations can share all three correlation fields. Test whether the runtime preserves a one-to-one reply order before relying on the first match for repeated tuples. |
 
 ## Source references
 
-Duroxide source links are pinned to commit `5d9d53bb` (`0.3.0`). PostgreSQL provider links are pinned to commit `e54e7cdf` (`0.2.0`).
+These links pin Duroxide 0.3.0. The stream and timing rules above are provider design choices.
 
 | Topic | Source |
 |---|---|
-| Turn ack contract and atomicity rules | [Provider::ack_orchestration_item](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L1287-L1511) · [WorkItem variants](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L434-L602) |
-| Outgoing starts, completions, cancellations and detached starts | [Action emission in execution.rs](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/execution.rs#L84-L107) · [Sub-orchestration and detached items](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/execution.rs#L168-L338) · [Terminal child cancellation](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/execution.rs#L413-L453) |
-| Generated and caller-chosen instance IDs | [Marker and prefix helpers](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/lib.rs#L885-L933) · [Detached ID assertions](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/lib.rs#L3320-L3384) · [Explicit sub-orchestration ID check](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/lib.rs#L4054-L4080) |
-| Duplicate starts, ID collisions and empty-history batch | [WorkItemReader start selection](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/state_helpers.rs#L413-L453) · [Dispatcher collision checks](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/dispatchers/orchestration.rs#L635-L665) · [terminal_collision_notifications](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/dispatchers/orchestration.rs#L1532-L1607) · [Collision scenario test](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/tests/scenarios/suborch_id_collision.rs#L261-L320) |
-| Replay correlation on completions and cancellations | [Completion nondeterminism and matching](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/replay_engine.rs#L244-L274) · [CancelInstance and execution filter](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/replay_engine.rs#L396-L463) |
-| Validation tests for child creation, orphans and deletion | [Sub-orchestration creation test](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/provider_validation/instance_creation.rs#L260-L398) · [Orphan queue messages test](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/provider_validation/queue_semantics.rs#L601-L700) · [Tree and cascade deletion tests](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/provider_validation/deletion.rs#L681-L967) |
-| SQLite and PostgreSQL reference enqueue paths | [SQLite orchestrator_items insert](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/sqlite.rs#L1574-L1610) · [SQLite orphan and contextless fetch](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/sqlite.rs#L1076-L1120) · [PostgreSQL ack function](https://github.com/microsoft/duroxide-pg/blob/e54e7cdf62a38a0740c62e336207702777783635/migrations/0027_continue_as_new_completed_at.sql#L55-L308) |
-| Cosmos DB and Rust SDK behavior | [Transactional batch](https://learn.microsoft.com/en-us/azure/cosmos-db/transactional-batch) · [Transactional outbox pattern](https://learn.microsoft.com/en-us/azure/architecture/databases/guide/transactional-out-box-cosmos) · [Time to live](https://learn.microsoft.com/en-us/azure/cosmos-db/time-to-live) · [Consistency levels](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) · [azure_data_cosmos TransactionalBatch](https://docs.rs/azure_data_cosmos/latest/azure_data_cosmos/models/struct.TransactionalBatch.html) |
+| Atomic ack | [Provider contract](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L1287-L1511) |
+| Message fields | [WorkItem](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/providers/mod.rs#L435-L602) |
+| Runtime output construction | [Execution](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/execution.rs#L164-L453) |
+| Child zero poll | [Instance creation](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/provider_validation/instance_creation.rs#L260-L398) |
+| Direct children | [Cascade fixture](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/provider_validation/deletion.rs#L312-L389) |
+| Initial start selection | [Message reader](https://github.com/microsoft/duroxide/blob/5d9d53bb38c51bf2174a4ae8387016c55399703d/src/runtime/state_helpers.rs#L417-L455) |

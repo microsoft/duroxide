@@ -1,6 +1,6 @@
 # Leases and locks
 
-**Detailed specification 11 · Duroxide provider for Azure Cosmos DB · Draft 1 (December 19, 2026)**
+**Detailed specification 11 · Duroxide provider for Azure Cosmos DB · Draft 2 (December 19, 2026)**
 
 The provider has four kinds of time-bound ownership. Each one is a few fields on one document, and only conditional writes change it. No storage operation checks a feed-range lease. Every operation that changes orchestration state carries the ETag of the lock it holds, in the same request.
 
@@ -27,8 +27,9 @@ All four kinds follow the same rules.
 2. **The holder keeps the ETag.** After each successful write, the holder stores the new ETag in memory. It needs that ETag for its next write.
 3. **Expiry is a comparison.** A holder acts only while its clock is before the expiry. The provider rejects a renew, ack or abandon call that starts after it. Another party takes ownership only after the expiry.
 4. **Proof travels with the change.** A write that depends on a lock carries the lock's ETag in the same request or batch.
-5. **A failed condition means a changed version.** The writer reads the document again and decides from its content. Section 8 gives the rules.
+5. **A failed condition means a changed version.** The writer reads the document again and decides from its content. Section 8 gives the rules. If the document still holds the writer's lock, the writer adopts the new ETag and sends its write again. A renewal by the same node is the usual cause.
 6. **Expiry needs no write.** A lock that nobody renews stays in storage until the next holder overwrites it.
+7. **One write at a time for each lock.** A node runs its renewals, acks and abandons for one lock token one after the other.
 
 Cosmos DB answers a conditional write in one of these ways.
 
@@ -68,7 +69,9 @@ The lease is the `range_lease` document. Its `continuation` field is the change-
 
 1. Replace the lease with `If-Match`. Set `expires_at_ms` to now plus the lease duration. Set `continuation` to the last processed position, and `work_session_token` with it.
 2. On success, store the new ETag.
-3. On 412, read the lease. If `owner_node_id` names another node, stop the reader of that range.
+3. On 412, read the lease. If this node still owns it, adopt the ETag and write again. If `owner_node_id` names another node, stop the reader of that range.
+
+Each node runs one writer task for each lease that it owns. That task makes the renewals, the position saves and the release, one after the other.
 
 **Balance pass.** Every balance interval, a node does this:
 
@@ -122,23 +125,23 @@ The instance lock gives one dispatcher the next turn of one instance. It lives o
 
 ### 4.1 Protocol
 
-**Lock.** A fetch does this for an instance with a due message:
+**Lock.** The [orchestration turn specification](12-orchestration-turn.md) defines the fetch. Its lock write has two forms.
 
-1. If the header does not exist, create it with the lock fields set. A 409 means another dispatcher created it. Read it and continue with step 2.
-2. Check the header: `lock_token` is null, or `locked_until_ms` is in the past.
-3. Replace the header with `If-Match`. Set a new `lock_token`. Set `locked_until_ms` to now plus the lock timeout.
-4. In the same write, list the fetched messages in `locked_messages`. Add 1 to the count of each in `message_attempts`.
-5. On 412, read the header again. If it is locked, wait for its expiry or its release. If it is not locked, query the due messages again before the next attempt. Another dispatcher can have consumed the messages of the first query.
+1. **The header exists.** The fetch reads the due messages of the instance first. It then replaces the header with `If-Match`. The write sets a new `lock_token` and sets `locked_until_ms` to now plus the lock timeout. It lists the fetched messages in `locked_messages`, and adds 1 to the count of each in `message_attempts`.
+2. **The header does not exist.** The fetch creates the header with a lock and an empty `locked_messages`. It then reads the due messages and adds them with a second conditional replace.
+3. On 409 or 412, the fetch starts again from the header.
+
+Every consumer of messages changes the header. So the messages that form 1 read are still in storage if its write succeeds. Form 2 reads them under a lock that it already holds.
 
 A header with `state` `deleted` is a tombstone. A fetch never locks it. The [management and deletion specification](16-management-and-deletion.md) defines when its instance ID can be created again.
 
 **Renew.** The provider checks that the clock is before `locked_until_ms`. It then replaces the header with `If-Match` and the new expiry.
 
-**Ack.** One transactional batch applies the turn. Its header replace carries `If-Match` with the lock's ETag. The same replace clears the lock fields and stores the token in `last_ack_token`. It removes the consumed messages from `message_attempts`.
+**Ack.** One transactional batch applies the turn. Its header replace is the first operation and carries `If-Match` with the lock's ETag. The same replace clears the lock fields and stores the call's operation ID in `last_op_id`. It removes the consumed messages from `message_attempts`.
 
-**Abandon.** The provider replaces the header with `If-Match` and clears the lock fields. With `ignore_attempt`, it subtracts 1 from the count of each fetched message. With a delay, the same batch also moves `visible_at_ms` of each fetched message.
+**Abandon.** The provider replaces the header with `If-Match` and clears the lock fields. It stores the call's operation ID in `last_op_id`. With `ignore_attempt`, it subtracts 1 from the count of each fetched message. With a delay, the same batch also moves `visible_at_ms` of each fetched message.
 
-**Expiry.** Nothing is written. The next fetch passes the check in step 2 and overwrites the token.
+**Expiry.** Nothing is written. The next fetch sees an expired lock and overwrites the token.
 
 The fetch returns the largest attempt count among the messages it fetched. A message that arrives later keeps its own count.
 
@@ -154,11 +157,13 @@ The states describe one instance as a dispatcher sees it.
 | 2 | Idle | Ready | A message arrives, or a visible-at time passes. | Insert of the message, or no write | None on the header. |
 | 3 | Ready | Locked | A fetch locks the instance. | Create, or `If-Match` on the header | Token and expiry set. Attempt count of each fetched message plus 1. |
 | 4 | Locked | Locked | The holder renews. | `If-Match` with the lock's ETag | Expiry extended. |
-| 5 | Locked | Idle | Ack with no other due message, or abandon with a delay. | `If-Match` with the lock's ETag | Lock cleared. |
-| 6 | Locked | Ready | Ack, and a message arrived during the turn. | `If-Match` with the lock's ETag | Lock cleared. The later message stays queued. |
+| 5 | Locked | Idle | Ack or abandon with a delay, and no other message is due. | `If-Match` with the lock's ETag | Lock cleared. |
+| 6 | Locked | Ready | Ack or abandon with a delay, and another message is due. | `If-Match` with the lock's ETag | Lock cleared. The other message stays queued. |
 | 7 | Locked | Ready | Abandon with no delay. | `If-Match` with the lock's ETag | Lock cleared. The messages stay queued. |
 | 8 | Locked | Ready | The clock passes `locked_until_ms`. | No write | None. |
-| 9 | Any | Deleted | The instance is deleted. | Replace of the header | Tombstone. The ETag changes, so a late ack fails. |
+| 9 | Any | Deleted | The instance is deleted. | `If-Match` on the header that the deletion read | Tombstone. The ETag changes, so a late ack fails. |
+
+This machine covers a header that exists. The header itself has a longer life. A first fetch creates it. A fetch that finds nothing to run deletes a provisional header. A deletion can create a tombstone for a member that has no header. A release deletes the tombstone. The [orchestration turn specification](12-orchestration-turn.md) defines that machine.
 
 ## 5. Work-item lock
 
@@ -212,7 +217,7 @@ A node keeps, for each session it has seen, the last `session_lock` document and
 4. **Dispatch.** If step 3 succeeded, return the item to the caller.
 5. **Release.** If step 3 failed with 412 or 409, clear the work-item lock and subtract 1 from `attempt_count`. Then read the session lock and forward the reference to its owner.
 
-Step 3 is the commit point. At that moment the node holds the work-item lock, and the session lock names `O`. This is the state at the commit of the fetch transaction in the SQL providers.
+Step 3 is the commit point. The session lock then names `O`, and the write started after the node took the item's lock. The SQL providers take both locks in one commit. Here the item's lock can expire, or a turn can cancel the item, between step 2 and step 4. The item's ack then fails, as it does after any fetch that stalls. The activity can have run twice.
 
 One session-lock write can confirm several items. It must start after the work-item lock of each of them was taken.
 
@@ -262,7 +267,9 @@ This table answers one question for every write: which ownership does it need, a
 | Storage operation | Ownership needed | Proof in the request | If the proof fails |
 |---|---|---|---|
 | Read the change feed of a range | None | None | Not applicable. |
-| Save the feed position | Feed-range lease | `If-Match` on the lease | The node stops reading that range. |
+| Save the feed position | Feed-range lease | `If-Match` on the lease | The node reads the lease. If it still owns it, it adopts the ETag and writes again. Otherwise it stops reading that range. |
+| Release a lease | Feed-range lease | `If-Match` on the lease | The node reads the lease. If another node owns it, there is nothing to release. |
+| Split a lease | None | A create of each child lease, then `If-Match` on the delete of the parent lease | A 409 means that the child lease exists. A 412 means that the parent changed: read it again. |
 | Run the range scan | None | None | Not applicable. |
 | Enqueue a message from a client | None | None. An insert. | Not applicable. |
 | Lock an instance | None | `If-Match` on the header, or a create | Another dispatcher holds it. Try later. |
@@ -270,11 +277,22 @@ This table answers one question for every write: which ownership does it need, a
 | Renew or abandon an instance lock | Instance lock | `If-Match` on the header | The lock is lost. The call returns an error. |
 | Lock a work item | None | `If-Match` on the item | Another worker holds it, or it is gone. |
 | Write the session lock | The session, or an absent or expired lock | `If-Match` on the session lock, or a create | The item is released and forwarded. |
+| Delete an expired session lock | None | `If-Match` on the delete | The lock changed since the cleanup read it. The cleanup leaves it. |
 | Ack a work item | Work-item lock | `If-Match` on the item delete, inside the batch | The whole batch fails. No completion is inserted. |
 | Renew or abandon a work-item lock | Work-item lock | `If-Match` on the item | The lock is lost. The call returns an error. |
-| Deliver an outbox message | None | A create of the delivery record, inside the batch | A conflict means it was delivered before. |
+| Delete messages that have no instance | Instance lock | `If-Match` on the header, inside the batch | The whole batch fails. Another node holds the instance. |
+| Delete a provisional header | Instance lock | `If-Match` on the delete | Another node changed the header. The fetch starts again. |
+| Append to a history | None | A create of the header if it is absent, then `If-Match` on the header inside the batch | The call reads the header again and repeats. |
+| Enqueue a work item directly | None | `If-Match` on the header, inside the batch | The call reads the header again. A tombstone refuses the enqueue. |
+| Deliver an outbox message | None | A create of the stream record, or `If-Match` on it, inside the batch | The relay reads the stream record again. A sequence number at or above the message's means delivered. |
 | Confirm an outbox message | None | None. A delete. | A 404 means it was confirmed before. |
-| Delete an instance | None | A replace of the header | Not applicable. The new ETag fences later acks. |
+| Register a child link | None | `If-Match` on the parent's header and the stream record, inside the batch that creates the link | As for a delivery. The link is dropped if the parent is absent or a tombstone. |
+| Close a stream | None | A create of the stream record, or `If-Match` on it | The deletion reads the record again and repeats. |
+| Write a tombstone | None | `If-Match` on the header that the deletion read, or a create | The deletion reads the header again and checks again. |
+| Purge the documents of a tombstoned incarnation | The tombstone | None. Each delete names an ID that holds the incarnation. | Not applicable. An old purge cannot name a document of a new incarnation. |
+| Purge the messages of a tombstoned instance | The tombstone | `If-Match` on the tombstone, inside the batch. A message ID holds no incarnation. | The whole batch fails. Another deletion released the tombstone. |
+| Release a tombstone | The tombstone | `If-Match` on the delete of the header | The deletion reads the header again. If it is gone, the release is done. |
+| Prune an execution | None | `If-Match` on the `execution` document, for the mark | The prune reads the document again. It stops if the execution is gone. |
 
 Three points follow from the table.
 
@@ -288,17 +306,20 @@ A request can commit while its reply is lost. The provider then does not know th
 
 | Operation with unknown outcome | What the provider reads | Decision |
 |---|---|---|
-| Lock write on a header or an item | The document | If `lock_token` is the new token, the lock is held. Otherwise it is not. |
-| Renewal | The document | If `lock_token` is the holder's token, adopt the ETag and the stored expiry. |
-| Ack of a turn | The header | If `last_ack_token` is the holder's token, the ack committed. If `lock_token` is still the holder's token, send the batch again. Otherwise the lock is lost. |
+| Lock write on a header or an item | The document | If `lock_token` is the new token, the lock is held, with the message list and the attempts that the write sent. Otherwise it is not. |
+| Renewal | The document | If `lock_token` is the holder's token and the stored expiry is the requested one, adopt the ETag. If the token is the holder's and the expiry differs, renew again. Otherwise the lock is lost. |
+| Ack or abandon of a turn | The header | If `last_op_id` is the call's operation ID, the write committed. If `lock_token` is still the holder's token and the lock has not expired, send the request again. Otherwise the lock is lost. |
 | Ack of a work item | The item | If the item still holds the token, send the batch again. If it is gone, return the error for an item that no longer exists. |
-| Session-lock write | The session lock | If `owner_id` is the writer's owner ID and the ETag changed, the write committed. |
+| Session-lock write | The session lock | The write committed if the lock holds the writer's owner ID and the expiry and activity time that the write sent. Otherwise the node sends a new conditional write before it dispatches. |
 | Lease renewal | The lease | If `owner_node_id` is this node, adopt the ETag. |
-| Outbox delivery | The delivery record | If it exists, the delivery committed. |
+| Outbox delivery | The stream record | If its `last_seq` is at or above the message's sequence number, the delivery committed. |
+| Create of a message or of an appended page | The document | If it holds the call's operation ID, the create committed. If it is absent, send the create again. |
 
 A repeated ack of a work item cannot insert a second completion. The item is gone, so the batch fails.
 
-The `last_ack_token` rule applies only inside one ack call, after an unknown outcome. A second ack call with a spent token fails, as the contract requires.
+An operation ID belongs to one call. A second ack call with the same lock token has another operation ID. It finds no lock and fails, as the contract requires.
+
+A 404 or a 409 after a timeout proves nothing about the first request. Only a read of the document that the request writes is proof.
 
 ## 9. Invariants
 

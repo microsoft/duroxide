@@ -1,27 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 388" width="560" role="img" aria-label="State diagram of execution pruning. States: Current, Historical and Pruned. A turn creates an execution as Current and updates it across turns. Continue-as-new moves the execution to Historical when its successor starts. Retention checks keep it Historical, and pruning deletes its history pages and execution record to reach Pruned.">
-  <rect width="560" height="388" rx="14" fill="#0d1117"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 492" width="560" role="img" aria-label="A successor makes an execution historical. A conditional mark hides eligible history before any page deletion. The record goes last.">
+  <rect width="560" height="492" rx="14" fill="#0d1117"/>
   <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
     <text x="16" y="30" font-size="16" font-weight="bold">Execution pruning</text>
     <path d="M280 134 V173" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M274 171 L280 182 L286 171 Z" fill="#79c0ff"/>
-    <circle cx="280" cy="158" r="11" fill="#79c0ff"/><text x="280" y="162.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">3</text>
+    <circle cx="280" cy="158" r="11" fill="#79c0ff"/><text x="280" y="162.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">2</text>
     <path d="M280 238 V277" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M274 275 L280 286 L286 275 Z" fill="#79c0ff"/>
-    <circle cx="280" cy="262" r="11" fill="#79c0ff"/><text x="280" y="266.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">5</text>
+    <circle cx="280" cy="262" r="11" fill="#79c0ff"/><text x="280" y="266.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">3</text>
+    <path d="M280 342 V381" stroke="#79c0ff" stroke-width="2" fill="none"/><path d="M274 379 L280 390 L286 379 Z" fill="#79c0ff"/>
+    <circle cx="280" cy="366" r="11" fill="#79c0ff"/><text x="280" y="370.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">5</text>
     <rect x="180" y="78" width="200" height="56" rx="9" fill="#11253a" stroke="#79c0ff" stroke-width="1.6"/>
-    <text x="260" y="102" text-anchor="middle" font-size="16" font-weight="bold" fill="#b4d7fb">Current</text>
-    <text x="260" y="122" text-anchor="middle" font-size="14" fill="#e6edf3">matches header ID</text>
-    <path d="M367 96 A15 15 0 1 0 370 111" stroke="#83dfb9" stroke-width="2" fill="none"/><path d="M364 109 L373 115 L375 105 Z" fill="#83dfb9"/>
-    <circle cx="356" cy="106" r="11" fill="#83dfb9"/><text x="356" y="110.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">2</text>
+    <text x="280" y="102" text-anchor="middle" font-size="16" font-weight="bold" fill="#b4d7fb">Current</text>
+    <text x="280" y="122" text-anchor="middle" font-size="14" fill="#e6edf3">ID matches header</text>
     <path d="M198 64 V69" stroke="#83dfb9" stroke-width="2"/><path d="M192 68 L198 78 L204 68 Z" fill="#83dfb9"/>
     <circle cx="198" cy="54" r="11" fill="#83dfb9"/><text x="198" y="58.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">1</text>
     <rect x="180" y="182" width="200" height="56" rx="9" fill="#112820" stroke="#83dfb9" stroke-width="1.6"/>
-    <text x="260" y="206" text-anchor="middle" font-size="16" font-weight="bold" fill="#a7f3d0">Historical</text>
-    <text x="260" y="226" text-anchor="middle" font-size="14" fill="#e6edf3">ended, older ID</text>
-    <path d="M367 200 A15 15 0 1 0 370 215" stroke="#83dfb9" stroke-width="2" fill="none"/><path d="M364 213 L373 219 L375 209 Z" fill="#83dfb9"/>
-    <circle cx="356" cy="210" r="11" fill="#83dfb9"/><text x="356" y="214.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">4</text>
-    <rect x="180" y="286" width="200" height="56" rx="9" fill="#161b22" stroke="#8b949e" stroke-width="1.6"/>
-    <rect x="184" y="290" width="192" height="48" rx="6" fill="none" stroke="#8b949e" stroke-width="1"/>
-    <text x="280" y="310" text-anchor="middle" font-size="16" font-weight="bold" fill="#c9d5e1">Pruned</text>
-    <text x="280" y="330" text-anchor="middle" font-size="14" fill="#e6edf3">pages and record gone</text>
-    <text x="280" y="372" text-anchor="middle" font-size="14" fill="#b9c8da">Numbers refer to the transition table.</text>
+    <text x="280" y="206" text-anchor="middle" font-size="16" font-weight="bold" fill="#a7f3d0">Historical</text>
+    <text x="280" y="226" text-anchor="middle" font-size="14" fill="#e6edf3">lower ID, not marked</text>
+    <rect x="180" y="286" width="200" height="56" rx="9" fill="#302315" stroke="#ffa657" stroke-width="1.6"/>
+    <text x="260" y="310" text-anchor="middle" font-size="16" font-weight="bold" fill="#fed7aa">Pruning</text>
+    <text x="260" y="330" text-anchor="middle" font-size="14" fill="#e6edf3">marked, hidden</text>
+    <path d="M367 304 A15 15 0 1 0 370 319" stroke="#83dfb9" stroke-width="2" fill="none"/><path d="M364 317 L373 323 L375 313 Z" fill="#83dfb9"/>
+    <circle cx="356" cy="314" r="11" fill="#83dfb9"/><text x="356" y="318.5" text-anchor="middle" font-size="13" font-weight="bold" fill="#0d1117">4</text>
+    <rect x="180" y="390" width="200" height="56" rx="9" fill="#161b22" stroke="#8b949e" stroke-width="1.6"/>
+    <rect x="184" y="394" width="192" height="48" rx="6" fill="none" stroke="#8b949e" stroke-width="1"/>
+    <text x="280" y="414" text-anchor="middle" font-size="16" font-weight="bold" fill="#c9d5e1">Pruned</text>
+    <text x="280" y="434" text-anchor="middle" font-size="14" fill="#e6edf3">pages and record gone</text>
+    <text x="280" y="476" text-anchor="middle" font-size="14" fill="#b9c8da">Numbers refer to the transition table.</text>
   </g>
 </svg>

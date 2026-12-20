@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 492" width="560" role="img" aria-label="A session starts unknown. A fetch establishes ownership. Inactivity stops heartbeat. Renewed activity can end idleness. After loss, only a fetch can take ownership again.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 492" width="560" role="img" aria-label="The cache records a live session as owned or idle. Activity can end idleness. Expiry or another owner stops heartbeat.">
   <rect width="560" height="492" rx="14" fill="#0d1117"/>
   <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
     <text x="16" y="30" font-size="16" font-weight="bold">One session as a node sees it</text>
