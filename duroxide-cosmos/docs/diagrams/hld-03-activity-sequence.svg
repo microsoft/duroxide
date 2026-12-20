@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 462" width="560" role="img" aria-label="Sequence for one activity call inside the partition tree:order-42. The orchestration dispatcher locks the instance and acks the turn in one batch. The work dispatcher locks the work item, runs the activity and acks in one batch. The orchestration dispatcher locks the instance again and acks the next turn.">
+  <rect width="560" height="462" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <g stroke="#45586c" stroke-width="1.5" stroke-dasharray="4 4">
+      <path d="M100 66 V398 M280 66 V398 M460 66 V398"/>
+    </g>
+    <rect x="16" y="14" width="168" height="52" rx="8" fill="#11253a" stroke="#79c0ff"/>
+    <rect x="196" y="14" width="168" height="52" rx="8" fill="#112820" stroke="#83dfb9"/>
+    <rect x="376" y="14" width="168" height="52" rx="8" fill="#302315" stroke="#ffa657"/>
+    <g font-weight="bold">
+      <text x="100" y="36" fill="#b4d7fb">Orchestration</text>
+      <text x="100" y="56" fill="#b4d7fb">dispatcher</text>
+      <text x="280" y="36" fill="#a7f3d0">Cosmos DB</text>
+      <text x="280" y="56" fill="#a7f3d0">tree:order-42</text>
+      <text x="460" y="36" fill="#fed7aa">Work</text>
+      <text x="460" y="56" fill="#fed7aa">dispatcher</text>
+    </g>
+    <g fill="none" stroke-width="2.2">
+      <path d="M100 106 H268 M100 154 H268 M100 330 H268 M100 378 H268" stroke="#79c0ff"/>
+      <path d="M460 202 H292 M460 282 H292" stroke="#ffa657"/>
+    </g>
+    <path d="M268 100 L280 106 L268 112 Z M268 148 L280 154 L268 160 Z M268 324 L280 330 L268 336 Z M268 372 L280 378 L268 384 Z" fill="#79c0ff"/>
+    <path d="M292 196 L280 202 L292 208 Z M292 276 L280 282 L292 288 Z" fill="#ffa657"/>
+    <g fill="#b4d7fb">
+      <text x="186" y="98">1 Lock instance</text>
+      <text x="186" y="146">2 Ack turn (batch)</text>
+      <text x="186" y="322">5 Lock instance</text>
+      <text x="186" y="370">6 Ack turn (batch)</text>
+    </g>
+    <g fill="#fed7aa">
+      <text x="374" y="194">3 Lock work item</text>
+      <text x="374" y="274">4 Ack (batch)</text>
+    </g>
+    <rect x="392" y="218" width="136" height="34" rx="6" fill="#161b22" stroke="#ffa657"/>
+    <text x="460" y="241">Run activity</text>
+    <rect x="16" y="410" width="528" height="38" rx="7" fill="#202a37"/>
+    <text x="280" y="435">3 conditional writes and 3 batches, one partition</text>
+  </g>
+</svg>

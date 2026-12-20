@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 236" width="560" role="img" aria-label="Six feed ranges. Before, node A leases ranges 0 to 2 and node B leases ranges 3 to 5. After node C joins, C leases range 2 and range 5. A keeps ranges 0 and 1. B keeps ranges 3 and 4.">
+  <rect width="560" height="236" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <g text-anchor="start" fill="#b9c8da">
+      <text x="16" y="34">Range</text>
+      <text x="16" y="86">Before</text>
+      <text x="16" y="176">After</text>
+    </g>
+    <g font-weight="bold">
+      <text x="128" y="34">0</text><text x="204" y="34">1</text><text x="280" y="34">2</text>
+      <text x="356" y="34">3</text><text x="432" y="34">4</text><text x="508" y="34">5</text>
+    </g>
+    <g stroke-width="1.4">
+      <g fill="#11253a" stroke="#79c0ff">
+        <rect x="92" y="58" width="224" height="44" rx="8"/>
+        <rect x="92" y="148" width="148" height="44" rx="8"/>
+      </g>
+      <g fill="#112820" stroke="#83dfb9">
+        <rect x="320" y="58" width="224" height="44" rx="8"/>
+        <rect x="320" y="148" width="148" height="44" rx="8"/>
+      </g>
+      <g fill="#302315" stroke="#ffa657">
+        <rect x="244" y="148" width="72" height="44" rx="8"/>
+        <rect x="472" y="148" width="72" height="44" rx="8"/>
+      </g>
+    </g>
+    <g font-size="16" font-weight="bold">
+      <text x="204" y="86" fill="#b4d7fb">Node A</text><text x="432" y="86" fill="#a7f3d0">Node B</text>
+      <text x="166" y="176" fill="#b4d7fb">Node A</text><text x="394" y="176" fill="#a7f3d0">Node B</text>
+      <text x="280" y="176" fill="#fed7aa">C</text><text x="508" y="176" fill="#fed7aa">C</text>
+    </g>
+    <path d="M280 104 V136 M508 104 V136" stroke="#ffa657" stroke-width="2.4"/>
+    <path d="M274 134 L280 146 L286 134 Z M502 134 L508 146 L514 134 Z" fill="#ffa657"/>
+    <text x="280" y="222" fill="#c9d5e1">Node C joins and takes one lease from each. No documents move.</text>
+  </g>
+</svg>

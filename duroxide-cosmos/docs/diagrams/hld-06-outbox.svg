@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 438" width="560" role="img" aria-label="Outbox sequence. The turn batch in tree:order-42 writes history and an outbox message. The relay delivers it to tree:audit-9 in one batch that creates the start message and a delivery record. The relay then deletes the outbox message. A retry repeats the delivery, fails with a conflict on the delivery record, and counts as delivered.">
+  <rect width="560" height="438" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <g stroke="#45586c" stroke-width="1.5" stroke-dasharray="4 4">
+      <path d="M100 66 V316 M280 66 V316 M460 66 V316"/>
+    </g>
+    <rect x="16" y="14" width="168" height="52" rx="8" fill="#11253a" stroke="#79c0ff"/>
+    <rect x="196" y="14" width="168" height="52" rx="8" fill="#302315" stroke="#ffa657"/>
+    <rect x="376" y="14" width="168" height="52" rx="8" fill="#112820" stroke="#83dfb9"/>
+    <g font-weight="bold">
+      <text x="100" y="36" fill="#b4d7fb">tree:order-42</text>
+      <text x="280" y="36" fill="#fed7aa">Outbox relay</text>
+      <text x="460" y="36" fill="#a7f3d0">tree:audit-9</text>
+    </g>
+    <text x="100" y="56">source</text>
+    <text x="280" y="56">on a node</text>
+    <text x="460" y="56">destination</text>
+    <rect x="16" y="84" width="168" height="58" rx="8" fill="#11253a" stroke="#79c0ff"/>
+    <text x="100" y="108" fill="#b4d7fb">1 Turn batch:</text>
+    <text x="100" y="130">history + outbox</text>
+    <g fill="none" stroke-width="2.2">
+      <path d="M184 113 H268" stroke="#79c0ff"/>
+      <path d="M280 186 H448" stroke="#ffa657"/>
+      <path d="M280 296 H112" stroke="#83dfb9"/>
+    </g>
+    <path d="M268 107 L280 113 L268 119 Z" fill="#79c0ff"/>
+    <path d="M448 180 L460 186 L448 192 Z" fill="#ffa657"/>
+    <path d="M112 290 L100 296 L112 302 Z" fill="#83dfb9"/>
+    <text x="370" y="178" fill="#fed7aa">2 Deliver</text>
+    <rect x="376" y="200" width="168" height="58" rx="8" fill="#112820" stroke="#83dfb9"/>
+    <text x="460" y="224">Start message</text>
+    <text x="460" y="246" fill="#a7f3d0">+ delivery record</text>
+    <text x="190" y="288" fill="#a7f3d0">3 Delete message</text>
+    <rect x="16" y="330" width="528" height="92" rx="8" fill="#202a37"/>
+    <text x="280" y="356">4 Crash or lost reply: the relay repeats step 2.</text>
+    <text x="280" y="380">The delivery record exists, so the batch fails</text>
+    <text x="280" y="404">with a conflict. The relay treats that as delivered.</text>
+  </g>
+</svg>

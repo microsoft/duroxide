@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 498" width="560" role="img" aria-label="Inside a node, four sources feed the in-memory ready queues: the node's own commits, hints from peers, the change feed of leased ranges and the timer queue. A fetch call takes the oldest reference. If the node can run the item, it locks the item in Cosmos DB and returns it to the runtime. Otherwise it forwards the reference to a peer.">
+  <rect width="560" height="498" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <rect x="8" y="8" width="544" height="134" rx="10" fill="none" stroke="#487365" stroke-dasharray="5 4"/>
+    <text x="22" y="31" text-anchor="start" font-weight="bold" fill="#a7f3d0">Sources of ready work</text>
+    <g fill="#112820" stroke="#83dfb9">
+      <rect x="20" y="42" width="254" height="40" rx="7"/>
+      <rect x="286" y="42" width="254" height="40" rx="7"/>
+      <rect x="20" y="90" width="254" height="40" rx="7"/>
+      <rect x="286" y="90" width="254" height="40" rx="7"/>
+    </g>
+    <text x="147" y="67">Own commits</text>
+    <text x="413" y="67">Hints from peers</text>
+    <text x="147" y="115">Change feed, leased ranges</text>
+    <text x="413" y="115">Timer queue</text>
+    <path d="M280 142 V152" stroke="#83dfb9" stroke-width="2"/>
+    <path d="M274 150 L280 161 L286 150 Z" fill="#83dfb9"/>
+    <rect x="40" y="162" width="480" height="60" rx="9" fill="#302315" stroke="#ffa657" stroke-width="1.4"/>
+    <text x="280" y="186" font-weight="bold" fill="#fed7aa">Ready queues (in memory)</text>
+    <text x="280" y="208">References to fetchable items</text>
+    <path d="M280 222 V252" stroke="#79c0ff" stroke-width="2"/>
+    <path d="M274 250 L280 261 L286 250 Z" fill="#79c0ff"/>
+    <text x="296" y="244" text-anchor="start" fill="#b4d7fb">A fetch call takes the oldest</text>
+    <rect x="140" y="262" width="280" height="44" rx="22" fill="#11253a" stroke="#79c0ff"/>
+    <text x="280" y="289" font-weight="bold" fill="#b4d7fb">Can this node run it?</text>
+    <g fill="none" stroke="#79c0ff" stroke-width="2">
+      <path d="M210 306 V324 H144 V336 M350 306 V324 H416 V336"/>
+    </g>
+    <path d="M138 334 L144 345 L150 334 Z M410 334 L416 345 L422 334 Z" fill="#79c0ff"/>
+    <text x="176" y="319" fill="#b4d7fb">yes</text>
+    <text x="384" y="319" fill="#b4d7fb">no</text>
+    <rect x="16" y="346" width="256" height="62" rx="9" fill="#112820" stroke="#83dfb9"/>
+    <text x="144" y="372" font-weight="bold" fill="#a7f3d0">Lock in Cosmos DB</text>
+    <text x="144" y="394">Conditional write</text>
+    <rect x="288" y="346" width="256" height="62" rx="9" fill="#161b22" stroke="#ffa657"/>
+    <text x="416" y="372" font-weight="bold" fill="#fed7aa">Forward to a peer</text>
+    <text x="416" y="394">Tag, session or capacity</text>
+    <path d="M144 408 V428" stroke="#83dfb9" stroke-width="2"/>
+    <path d="M138 426 L144 437 L150 426 Z" fill="#83dfb9"/>
+    <rect x="16" y="438" width="256" height="44" rx="9" fill="#11253a" stroke="#79c0ff"/>
+    <text x="144" y="465">Return item to the runtime</text>
+    <text x="416" y="446" fill="#b9c8da">The peer locks the item</text>
+    <text x="416" y="468" fill="#b9c8da">in Cosmos DB the same way</text>
+  </g>
+</svg>

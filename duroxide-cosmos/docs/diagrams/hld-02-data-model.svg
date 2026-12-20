@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 574" width="560" role="img" aria-label="The Work container holds one logical partition per tree. The partition tree:order-42 holds instance headers, history pages, the orchestrator queue, the worker queue, the outbox and delivery records. The detached orchestration audit-9 has its own partition. The Leases container holds feed-range leases, session locks and the node registry.">
+  <rect width="560" height="574" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
+    <text x="16" y="30" font-size="16" font-weight="bold">Work container</text>
+    <text x="544" y="30" text-anchor="end" fill="#b9c8da">partition key /pk</text>
+    <rect x="16" y="44" width="528" height="262" rx="10" fill="#101f30" stroke="#79c0ff" stroke-width="1.6"/>
+    <text x="32" y="72" font-size="16" font-weight="bold" fill="#93c5fd">tree:order-42</text>
+    <text x="528" y="72" text-anchor="end" fill="#b9c8da">one transaction scope</text>
+    <path d="M32 86 H528" stroke="#45586c"/>
+    <g font-weight="bold" fill="#b4d7fb">
+      <text x="32" y="114">Instance headers</text>
+      <text x="32" y="148">History pages</text>
+      <text x="32" y="182">Orchestrator queue</text>
+      <text x="32" y="216">Worker queue</text>
+      <text x="32" y="250">Outbox</text>
+      <text x="32" y="284">Delivery records</text>
+    </g>
+    <text x="220" y="114">order-42, order-42::sub::4</text>
+    <text x="220" y="148">Events appended by each turn</text>
+    <text x="220" y="182">Starts, replies, events, timers</text>
+    <text x="220" y="216">Activity work items with locks</text>
+    <text x="220" y="250">Messages for other partitions</text>
+    <text x="220" y="284">Duplicate detection on receipt</text>
+    <rect x="16" y="318" width="528" height="62" rx="10" fill="#102820" stroke="#83dfb9" stroke-width="1.6"/>
+    <text x="32" y="344" font-size="16" font-weight="bold" fill="#a7f3d0">tree:audit-9</text>
+    <text x="32" y="368">Another root: a separate partition and batch scope</text>
+    <text x="16" y="416" font-size="16" font-weight="bold">Leases container</text>
+    <text x="544" y="416" text-anchor="end" fill="#b9c8da">coordination only</text>
+    <rect x="16" y="430" width="528" height="128" rx="10" fill="#302315" stroke="#ffa657" stroke-width="1.6"/>
+    <g font-weight="bold" fill="#fed7aa">
+      <text x="32" y="460">Feed-range leases</text>
+      <text x="32" y="498">Session locks</text>
+      <text x="32" y="536">Node registry</text>
+    </g>
+    <text x="220" y="460">Owner node, expiry, feed position</text>
+    <text x="220" y="498">Owner, expiry, last activity</text>
+    <text x="220" y="536">Node ID, peer endpoint, heartbeat</text>
+  </g>
+</svg>

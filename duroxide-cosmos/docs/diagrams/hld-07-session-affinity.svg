@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 566" width="560" role="img" aria-label="Session scanner-7 is owned by node A. Its session lock is a document in the Leases container. Nodes C and B lease the feed ranges of tree:order-42 and tree:order-71. Each discovers a scan item through the change feed and forwards the reference to node A. Node A locks each item in its own tree partition, writes the session lock, then runs the items.">
+  <rect width="560" height="566" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <rect x="120" y="16" width="320" height="84" rx="9" fill="#302315" stroke="#ffa657" stroke-width="1.4"/>
+    <text x="280" y="38" fill="#b9c8da">Leases container</text>
+    <text x="280" y="62" font-weight="bold" fill="#fed7aa">Session lock: scanner-7</text>
+    <text x="280" y="86">Owner: node A · until 10:00:30</text>
+    <rect x="180" y="140" width="200" height="60" rx="9" fill="#302315" stroke="#ffa657" stroke-width="1.4"/>
+    <text x="280" y="165" font-weight="bold" fill="#fed7aa">Node A</text>
+    <text x="280" y="187">session owner</text>
+    <g fill="#11253a" stroke="#79c0ff">
+      <rect x="16" y="250" width="200" height="60" rx="9"/>
+      <rect x="344" y="250" width="200" height="60" rx="9"/>
+    </g>
+    <g font-weight="bold" fill="#b4d7fb">
+      <text x="116" y="275">Node C</text>
+      <text x="444" y="275">Node B</text>
+    </g>
+    <text x="116" y="297">leases range R2</text>
+    <text x="444" y="297">leases range R5</text>
+    <g fill="#112820" stroke="#83dfb9">
+      <rect x="16" y="370" width="248" height="70" rx="9"/>
+      <rect x="296" y="370" width="248" height="70" rx="9"/>
+    </g>
+    <g font-weight="bold" fill="#a7f3d0">
+      <text x="140" y="398">tree:order-42</text>
+      <text x="420" y="398">tree:order-71</text>
+    </g>
+    <text x="140" y="422">scan · session scanner-7</text>
+    <text x="420" y="422">scan · session scanner-7</text>
+    <g fill="none" stroke-width="2.2">
+      <path d="M80 370 V322 M480 370 V322" stroke="#83dfb9" stroke-dasharray="6 4"/>
+      <path d="M116 250 L196 208 M444 250 L364 208" stroke="#79c0ff"/>
+      <path d="M280 140 V112" stroke="#ffa657"/>
+      <path d="M254 200 V358 M306 200 V358" stroke="#ffa657"/>
+    </g>
+    <path d="M74 324 L80 312 L86 324 Z M474 324 L480 312 L486 324 Z" fill="#83dfb9"/>
+    <path d="M190 204 L203 204 L197 215 Z M370 204 L357 204 L363 215 Z" fill="#79c0ff"/>
+    <path d="M274 114 L280 102 L286 114 Z M248 356 L254 368 L260 356 Z M300 356 L306 368 L312 356 Z" fill="#ffa657"/>
+    <g font-weight="bold" fill="#0d1117">
+      <circle cx="56" cy="340" r="11" fill="#83dfb9"/><text x="56" y="345">1</text>
+      <circle cx="504" cy="340" r="11" fill="#83dfb9"/><text x="504" y="345">1</text>
+      <circle cx="140" cy="222" r="11" fill="#79c0ff"/><text x="140" y="227">2</text>
+      <circle cx="420" cy="222" r="11" fill="#79c0ff"/><text x="420" y="227">2</text>
+      <circle cx="304" cy="124" r="11" fill="#ffa657"/><text x="304" y="129">4</text>
+      <circle cx="234" cy="340" r="11" fill="#ffa657"/><text x="234" y="345">3</text>
+      <circle cx="326" cy="340" r="11" fill="#ffa657"/><text x="326" y="345">3</text>
+    </g>
+    <g text-anchor="start">
+      <g font-weight="bold" fill="#0d1117" text-anchor="middle">
+        <circle cx="28" cy="472" r="11" fill="#83dfb9"/><text x="28" y="477">1</text>
+        <circle cx="28" cy="498" r="11" fill="#79c0ff"/><text x="28" y="503">2</text>
+        <circle cx="28" cy="524" r="11" fill="#ffa657"/><text x="28" y="529">3</text>
+        <circle cx="28" cy="550" r="11" fill="#ffa657"/><text x="28" y="555">4</text>
+      </g>
+      <text x="48" y="477">Change feed: C and B each find a scan item</text>
+      <text x="48" y="503">C and B forward the item reference to A</text>
+      <text x="48" y="529">A locks each scan item in its tree</text>
+      <text x="48" y="555">A writes the session lock, then runs the items</text>
+    </g>
+  </g>
+</svg>

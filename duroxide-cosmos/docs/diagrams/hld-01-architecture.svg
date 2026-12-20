@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 766" width="560" role="img" aria-label="An application and N worker nodes use the same provider library. Each node runs the Duroxide runtime above the provider. The provider writes batches and conditional writes to the Work container, pulls its change feed, and keeps leases in the Leases container.">
+  <rect width="560" height="766" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3">
+    <rect x="16" y="16" width="160" height="118" rx="10" fill="#161b22" stroke="#445162" stroke-width="1.4"/>
+    <text x="30" y="42" font-size="16" font-weight="bold">Application</text>
+    <rect x="28" y="54" width="136" height="66" rx="7" fill="#11253a" stroke="#79c0ff"/>
+    <text x="96" y="81" text-anchor="middle">Duroxide client</text>
+    <text x="96" y="105" text-anchor="middle" fill="#fed7aa">+ provider</text>
+    <rect x="192" y="16" width="352" height="380" rx="10" fill="#161b22" stroke="#445162" stroke-width="1.4"/>
+    <text x="208" y="42" font-size="16" font-weight="bold">Worker node</text>
+    <text x="530" y="42" text-anchor="end" fill="#b9c8da">one of N</text>
+    <rect x="206" y="54" width="324" height="62" rx="7" fill="#11253a" stroke="#79c0ff"/>
+    <text x="368" y="79" text-anchor="middle" font-weight="bold" fill="#b4d7fb">Duroxide runtime</text>
+    <text x="368" y="102" text-anchor="middle">Orchestration and work dispatchers</text>
+    <path d="M300 127 V145" stroke="#93c5fd" stroke-width="2"/>
+    <path d="M294 129 L300 118 L306 129 Z M294 143 L300 154 L306 143 Z" fill="#93c5fd"/>
+    <text x="316" y="141" fill="#b4d7fb">fetch · ack · renew</text>
+    <rect x="206" y="156" width="324" height="226" rx="7" fill="#302315" stroke="#ffa657" stroke-width="1.4"/>
+    <text x="222" y="183" font-weight="bold" fill="#fed7aa">Provider library</text>
+    <g fill="#ffa657">
+      <circle cx="228" cy="206" r="3.5"/><circle cx="228" cy="234" r="3.5"/><circle cx="228" cy="262" r="3.5"/>
+      <circle cx="228" cy="290" r="3.5"/><circle cx="228" cy="318" r="3.5"/><circle cx="228" cy="346" r="3.5"/>
+    </g>
+    <text x="242" y="211">Partition manager</text>
+    <text x="242" y="239">Change feed readers</text>
+    <text x="242" y="267">Ready queues and timer queue</text>
+    <text x="242" y="295">Outbox relay</text>
+    <text x="242" y="323">History cache</text>
+    <text x="242" y="351">Peer channel ↔ other nodes</text>
+    <rect x="16" y="528" width="528" height="222" rx="10" fill="#112820" stroke="#83dfb9" stroke-width="1.5"/>
+    <rect x="28" y="542" width="434" height="88" rx="7" fill="#0d1117" stroke="#487365"/>
+    <text x="44" y="568" font-weight="bold" fill="#a7f3d0">Work container</text>
+    <text x="44" y="592">One logical partition per orchestration tree</text>
+    <text x="44" y="616">History · queues · locks · outbox</text>
+    <rect x="28" y="642" width="504" height="72" rx="7" fill="#0d1117" stroke="#487365"/>
+    <text x="44" y="668" font-weight="bold" fill="#a7f3d0">Leases container</text>
+    <text x="44" y="694">Feed-range leases · session locks · node registry</text>
+    <text x="280" y="738" text-anchor="middle" font-size="16" font-weight="bold" fill="#a7f3d0">Azure Cosmos DB for NoSQL</text>
+    <g fill="none" stroke-width="2">
+      <path d="M40 147 V529 M226 409 V529 M506 409 V629" stroke="#ffa657"/>
+      <path d="M410 409 V540" stroke="#83dfb9" stroke-dasharray="6 4"/>
+    </g>
+    <path d="M34 147 L40 136 L46 147 Z M34 529 L40 540 L46 529 Z M220 409 L226 398 L232 409 Z M220 529 L226 540 L232 529 Z M500 409 L506 398 L512 409 Z M500 629 L506 640 L512 629 Z" fill="#ffa657"/>
+    <path d="M404 409 L410 398 L416 409 Z" fill="#83dfb9"/>
+    <g fill="#fed7aa">
+      <text x="52" y="300">Start,</text>
+      <text x="52" y="320">raise event,</text>
+      <text x="52" y="340">read status</text>
+      <text x="238" y="452">Batches and</text>
+      <text x="238" y="472">conditional writes</text>
+      <text x="496" y="506" text-anchor="end">Leases</text>
+    </g>
+    <text x="422" y="452" fill="#a7f3d0">Change</text>
+    <text x="422" y="472" fill="#a7f3d0">feed</text>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 616" width="560" role="img" aria-label="Figure 2, SQLite and PostgreSQL. Node A stalls for 40 seconds before its fetch. The session lock expires and node B takes the session and locks scan 9. A resumes and fetches in one transaction. The transaction sees B as the owner and does not return scan 8. B then locks and runs scan 8.">
+  <rect width="560" height="616" rx="14" fill="#0d1117"/>
+  <g font-family="DejaVu Sans, sans-serif" font-size="15" fill="#e6edf3" text-anchor="middle">
+    <text x="16" y="30" text-anchor="start" font-size="16" font-weight="bold">Figure 2 · SQLite and PostgreSQL</text>
+    <text x="16" y="52" text-anchor="start" fill="#b9c8da">A stalls before its fetch</text>
+    <path d="M144 100 V382 M416 100 V530" stroke="#45586c" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <rect x="24" y="66" width="240" height="34" rx="7" fill="#11253a" stroke="#79c0ff"/>
+    <rect x="296" y="66" width="240" height="34" rx="7" fill="#112820" stroke="#83dfb9"/>
+    <text x="144" y="88" font-weight="bold" fill="#b4d7fb">Node A · session owner</text>
+    <text x="416" y="88" font-weight="bold" fill="#a7f3d0">Node B</text>
+    <rect x="24" y="114" width="240" height="170" rx="8" fill="#2a1618" stroke="#f85149" stroke-dasharray="6 4"/>
+    <text x="144" y="140" fill="#ffb3ad">A stalls for 40 seconds</text>
+    <path d="M16 176 H544" stroke="#ffa657" stroke-width="1.6" stroke-dasharray="7 5"/>
+    <rect x="180" y="163" width="200" height="26" rx="13" fill="#0d1117" stroke="#ffa657"/>
+    <text x="280" y="181" fill="#fed7aa">Session lock expires</text>
+    <rect x="296" y="200" width="240" height="84" rx="8" fill="#112820" stroke="#83dfb9" stroke-width="2.6"/>
+    <text x="416" y="224" font-weight="bold" fill="#a7f3d0">Fetch · one transaction</text>
+    <text x="416" y="248">Take session: owner is B</text>
+    <text x="416" y="272">Lock scan 9</text>
+    <rect x="24" y="298" width="240" height="84" rx="8" fill="#161b22" stroke="#8b949e" stroke-width="2.6"/>
+    <text x="144" y="322" font-weight="bold" fill="#c9d5e1">Fetch · one transaction</text>
+    <text x="144" y="346">Owner is B: refused</text>
+    <text x="144" y="370">Scan 8 is not returned</text>
+    <rect x="296" y="298" width="240" height="38" rx="8" fill="#112820" stroke="#83dfb9"/>
+    <text x="416" y="322">Runs scan 9</text>
+    <rect x="296" y="396" width="240" height="84" rx="8" fill="#112820" stroke="#83dfb9" stroke-width="2.6"/>
+    <text x="416" y="420" font-weight="bold" fill="#a7f3d0">Fetch · one transaction</text>
+    <text x="416" y="444">Owner is B: pass</text>
+    <text x="416" y="468">Lock scan 8</text>
+    <rect x="296" y="492" width="240" height="38" rx="8" fill="#112820" stroke="#83dfb9"/>
+    <text x="416" y="516">Runs scan 8</text>
+    <rect x="16" y="546" width="528" height="58" rx="8" fill="#202a37"/>
+    <text x="280" y="570" font-weight="bold">Scan 8 runs on B.</text>
+    <text x="280" y="592">A cannot start it after the takeover.</text>
+  </g>
+</svg>
