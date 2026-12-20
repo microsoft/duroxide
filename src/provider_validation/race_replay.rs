@@ -496,6 +496,7 @@ pub async fn test_continue_as_new_duplicate_start<F: ProviderFactory>(factory: &
                             name: "Transition".into(),
                             instance: "can-child".into(),
                             input: "duplicate".into(),
+                            handle: None,
                         },
                     ),
                 ],

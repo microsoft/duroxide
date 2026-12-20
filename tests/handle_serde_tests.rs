@@ -1,0 +1,329 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::expect_used)]
+#![allow(clippy::clone_on_ref_ptr)]
+
+//! Serde and wire-compatibility tests for durable handles (rule H34).
+
+use duroxide::providers::Provider;
+use duroxide::providers::sqlite::SqliteProvider;
+use duroxide::runtime::{self, registry::ActivityRegistry};
+use duroxide::{
+    AppErrorKind, Client, DurableHandle, ErrorDetails, Event, EventKind, HandleOutcome, HandleReleaseReason,
+    OrchestrationContext, OrchestrationRegistry,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::test]
+async fn new_fields_round_trip_with_todays_shapes() {
+    // 1. Legacy SubOrchestrationScheduled JSON (no `handle` field) decodes to `handle: None`.
+    let legacy_json = r#"{"type":"SubOrchestrationScheduled","name":"Child","instance":"sub::2","input":"hello"}"#;
+    let decoded: EventKind = serde_json::from_str(legacy_json).expect("legacy SubOrchestrationScheduled must decode");
+    assert_eq!(
+        decoded,
+        EventKind::SubOrchestrationScheduled {
+            name: "Child".to_string(),
+            instance: "sub::2".to_string(),
+            input: "hello".to_string(),
+            handle: None,
+        }
+    );
+
+    // 2. Ordinary SubOrchestrationScheduled (`handle: None`) omits `"handle"` on the wire.
+    let reencoded = serde_json::to_string(&decoded).expect("encode");
+    let reencoded_val: serde_json::Value = serde_json::from_str(&reencoded).expect("parse");
+    let legacy_val: serde_json::Value = serde_json::from_str(legacy_json).expect("parse");
+    assert_eq!(reencoded_val, legacy_val);
+    assert!(
+        reencoded_val.get("handle").is_none(),
+        "ordinary SubOrchestrationScheduled must omit handle field: {reencoded}"
+    );
+
+    // 3. Owned SubOrchestrationScheduled (`handle: Some(...)`) round-trips cleanly.
+    let handle_id = "wf-run-42::sub::h5f3a61c2d4e5b7a8_1_1".to_string();
+    let owned_sched = EventKind::SubOrchestrationScheduled {
+        name: "Export".to_string(),
+        instance: handle_id.clone(),
+        input: "42".to_string(),
+        handle: Some(handle_id.clone()),
+    };
+    let owned_json = serde_json::to_string(&owned_sched).expect("encode owned");
+    assert_eq!(
+        serde_json::from_str::<EventKind>(&owned_json).expect("decode owned"),
+        owned_sched
+    );
+
+    // 4. DurableHandle JSON shape is `{"id":"..."}`.
+    let handle_json = format!(r#"{{"id":"{handle_id}"}}"#);
+    let handle: DurableHandle = serde_json::from_str(&handle_json).expect("decode DurableHandle");
+    assert_eq!(handle.id(), handle_id);
+    assert_eq!(serde_json::to_string(&handle).expect("encode handle"), handle_json);
+
+    // 5. HandleSettled (Completed + Failed), HandleCancelRequested, HandleReleased (read + explicit).
+    let events = vec![
+        EventKind::HandleSettled {
+            handle: handle_id.clone(),
+            outcome: HandleOutcome::Completed {
+                result: "ok-42".to_string(),
+            },
+        },
+        EventKind::HandleSettled {
+            handle: handle_id.clone(),
+            outcome: HandleOutcome::Failed {
+                details: ErrorDetails::Application {
+                    kind: AppErrorKind::OrchestrationFailed,
+                    message: "boom".to_string(),
+                    retryable: false,
+                },
+            },
+        },
+        EventKind::HandleCancelRequested {
+            handle: handle_id.clone(),
+            reason: "time limit".to_string(),
+        },
+        EventKind::HandleReleased {
+            handle: handle_id.clone(),
+            reason: HandleReleaseReason::Read,
+        },
+        EventKind::HandleReleased {
+            handle: handle_id.clone(),
+            reason: HandleReleaseReason::Explicit,
+        },
+    ];
+
+    for kind in &events {
+        let json = serde_json::to_string(kind).expect("encode handle event");
+        let round_trip: EventKind = serde_json::from_str(&json).expect("decode handle event");
+        assert_eq!(&round_trip, kind);
+    }
+
+    // Verify exact snake_case wire values for HandleReleaseReason.
+    let read_json = serde_json::to_string(&EventKind::HandleReleased {
+        handle: handle_id.clone(),
+        reason: HandleReleaseReason::Read,
+    })
+    .expect("encode read release");
+    assert!(read_json.contains(r#""reason":"read""#), "unexpected JSON: {read_json}");
+
+    let explicit_json = serde_json::to_string(&EventKind::HandleReleased {
+        handle: handle_id.clone(),
+        reason: HandleReleaseReason::Explicit,
+    })
+    .expect("encode explicit release");
+    assert!(
+        explicit_json.contains(r#""reason":"explicit""#),
+        "unexpected JSON: {explicit_json}"
+    );
+
+    // 6. Verify SQLite persists and reads back all new EventKind variants cleanly.
+    let store = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+    let instance = "serde-handle-inst";
+    store
+        .enqueue_for_orchestrator(
+            duroxide::providers::WorkItem::StartOrchestration {
+                instance: instance.to_string(),
+                orchestration: "Test".to_string(),
+                input: String::new(),
+                version: Some("1.0.0".to_string()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: 1,
+            },
+            None,
+        )
+        .await
+        .expect("enqueue");
+    let (_, lock_token, _) = store
+        .fetch_orchestration_item(Duration::from_secs(5), Duration::ZERO, None)
+        .await
+        .expect("fetch")
+        .expect("item");
+
+    let mut delta = vec![Event::with_event_id(
+        1,
+        instance,
+        1,
+        None,
+        EventKind::OrchestrationStarted {
+            name: "Test".to_string(),
+            version: "1.0.0".to_string(),
+            input: String::new(),
+            parent_instance: None,
+            parent_id: None,
+            parent_execution_id: None,
+            carry_forward_events: None,
+            initial_custom_status: None,
+        },
+    )];
+    delta.push(Event::with_event_id(2, instance, 1, None, owned_sched));
+    for (idx, kind) in events.into_iter().enumerate() {
+        delta.push(Event::with_event_id((idx + 3) as u64, instance, 1, None, kind));
+    }
+    store
+        .ack_orchestration_item(
+            &lock_token,
+            1,
+            delta.clone(),
+            vec![],
+            vec![],
+            duroxide::providers::ExecutionMetadata {
+                orchestration_name: Some("Test".to_string()),
+                orchestration_version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .expect("ack");
+
+    let read_back = store.read(instance).await.expect("read");
+    assert_eq!(read_back.len(), delta.len());
+    for (got, want) in read_back.iter().zip(delta.iter()) {
+        assert_eq!(got.kind, want.kind);
+    }
+}
+
+#[tokio::test]
+async fn orchestration_without_handles_writes_todays_history_and_messages() {
+    let store = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite"));
+
+    let activities = ActivityRegistry::builder()
+        .register("Echo", |_ctx, input: String| async move { Ok(format!("echo:{input}")) })
+        .build();
+
+    let orchestrations = OrchestrationRegistry::builder()
+        .register("Child", |_ctx: OrchestrationContext, input: String| async move {
+            Ok(format!("child:{input}"))
+        })
+        .register("Parent", |ctx: OrchestrationContext, input: String| async move {
+            let a = ctx.schedule_activity("Echo", input).await?;
+            let c = ctx.schedule_sub_orchestration("Child", a).await?;
+            ctx.schedule_timer(Duration::from_millis(5)).await;
+            Ok(c)
+        })
+        .build();
+
+    let rt = runtime::Runtime::start_with_store(store.clone(), activities, orchestrations).await;
+    let client = Client::new(store.clone());
+
+    client
+        .start_orchestration("ordinary-parent-1", "Parent", "hi")
+        .await
+        .expect("start");
+    let status = client
+        .wait_for_orchestration("ordinary-parent-1", Duration::from_secs(5))
+        .await
+        .expect("wait");
+    assert_eq!(
+        status,
+        runtime::OrchestrationStatus::Completed {
+            output: "child:echo:hi".to_string(),
+            custom_status: None,
+            custom_status_version: 0,
+        }
+    );
+
+    let history = store.read("ordinary-parent-1").await.expect("read history");
+    let mut saw_sub_orch = false;
+    for event in &history {
+        match &event.kind {
+            EventKind::HandleSettled { .. }
+            | EventKind::HandleCancelRequested { .. }
+            | EventKind::HandleReleased { .. } => {
+                panic!("ordinary orchestration must not write handle event: {:?}", event.kind);
+            }
+            EventKind::SubOrchestrationScheduled { handle, .. } => {
+                saw_sub_orch = true;
+                assert!(handle.is_none(), "ordinary child schedule must have handle: None");
+                let json = serde_json::to_string(&event.kind).expect("encode");
+                assert!(
+                    !json.contains("\"handle\""),
+                    "ordinary child schedule JSON must omit handle key: {json}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_sub_orch, "expected SubOrchestrationScheduled in history");
+
+    // Also verify the dispatched WorkItem messages (StartOrchestration and CancelInstance) for
+    // ordinary sub-orchestrations keep today's exact wire fields (parent_id = local event_id < 2^52,
+    // parent_execution_id = current execution_id = 1, and ordinary CancelInstance on dropped loser).
+    let child_history = store
+        .read("ordinary-parent-1::sub::4")
+        .await
+        .expect("read ordinary child history");
+    let child_started = child_history
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::OrchestrationStarted {
+                parent_instance,
+                parent_id,
+                parent_execution_id,
+                ..
+            } => Some((parent_instance.clone(), *parent_id, *parent_execution_id)),
+            _ => None,
+        })
+        .expect("ordinary child must have OrchestrationStarted");
+    assert_eq!(child_started.0.as_deref(), Some("ordinary-parent-1"));
+    assert_eq!(
+        child_started.1,
+        Some(4),
+        "ordinary StartOrchestration parent_id must equal local scheduling event_id (not >= 2^52)"
+    );
+    assert_eq!(
+        child_started.2,
+        Some(1),
+        "ordinary StartOrchestration parent_execution_id must equal execution_id 1 (not a seed >= 2^62)"
+    );
+
+    rt.shutdown(None).await;
+
+    // Verify ordinary dropped-child future still dispatches ordinary WorkItem::CancelInstance.
+    let store2 = Arc::new(SqliteProvider::new_in_memory().await.expect("sqlite2"));
+    let orchs2 = OrchestrationRegistry::builder()
+        .register("SlowChild", |ctx: OrchestrationContext, _| async move {
+            ctx.schedule_timer(Duration::from_secs(30)).await;
+            Ok("slow".to_string())
+        })
+        .register("RaceParent", |ctx: OrchestrationContext, _| async move {
+            let child = ctx.schedule_sub_orchestration("SlowChild", "x");
+            let timer = ctx.schedule_timer(Duration::from_millis(20));
+            let _ = ctx.select2(child, timer).await;
+            Ok("timer-won".to_string())
+        })
+        .build();
+    let rt2 = runtime::Runtime::start_with_store(store2.clone(), ActivityRegistry::builder().build(), orchs2).await;
+    let client2 = Client::new(store2.clone());
+    client2
+        .start_orchestration("ordinary-race-parent", "RaceParent", "")
+        .await
+        .expect("start race");
+    let st2 = client2
+        .wait_for_orchestration("ordinary-race-parent", Duration::from_secs(5))
+        .await
+        .expect("wait race");
+    assert!(matches!(st2, runtime::OrchestrationStatus::Completed { .. }));
+    let child_st = client2
+        .wait_for_orchestration("ordinary-race-parent::sub::2", Duration::from_secs(5))
+        .await
+        .expect("wait cancelled ordinary child");
+    assert!(
+        matches!(
+            child_st,
+            runtime::OrchestrationStatus::Failed {
+                details: ErrorDetails::Application {
+                    kind: AppErrorKind::Cancelled { ref reason },
+                    ..
+                },
+                ..
+            } if reason == "parent dropped sub-orchestration future"
+        ),
+        "ordinary dropped child must receive ordinary CancelInstance, got {child_st:?}"
+    );
+    rt2.shutdown(None).await;
+}
