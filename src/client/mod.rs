@@ -404,7 +404,7 @@ impl Client {
     ///
     /// # Error Cases
     ///
-    /// - Instance doesn't exist: Event is buffered, orchestration processes when started
+    /// - Instance doesn't exist: Event is dropped with a warning when fetched if no start is visible in the batch
     /// - Instance already completed: Event is ignored gracefully
     ///
     /// # Errors
@@ -590,7 +590,10 @@ impl Client {
     /// # Error Cases
     ///
     /// - Instance already completed: Cancellation is no-op
-    /// - Instance doesn't exist: Cancellation is no-op
+    /// - Instance doesn't exist: Retried with exponential backoff (1s doubled, max 60s) up to
+    ///   `RuntimeOptions::missing_instance_cancel_max_attempts` (default 10, about 4 minutes);
+    ///   cancels the instance if a start appears within that budget, otherwise dropped with a
+    ///   warning and counter increment
     ///
     /// # Errors
     ///

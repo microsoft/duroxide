@@ -114,6 +114,7 @@ pub use crate::provider_validation::race_replay;
 /// - `test_worker_delayed_visibility_skips_future_items` - Verify items with future visible_at are skipped
 /// - `test_worker_deferred_item_does_not_starve_ready_work` - Verify expired deferrals yield to already-ready work
 /// - `test_orphan_queue_messages_dropped` - Verify QueueMessage for non-existent instance is dropped; kept for existing instance
+/// - `test_message_for_missing_instance_blocks_no_other_instance` - Verify non-QueueMessage batch for missing instance is returned to dispatcher without blocking other instances
 ///
 /// **Management Tests:**
 /// - `test_list_instances` - Verify list_instances returns all instance IDs
@@ -177,6 +178,8 @@ pub use crate::provider_validation::multi_execution::{
     test_execution_isolation, test_latest_execution_detection,
 };
 
+#[cfg(feature = "provider-test")]
+pub use crate::provider_validation::queue_semantics::test_message_for_missing_instance_blocks_no_other_instance;
 #[cfg(feature = "provider-test")]
 pub use crate::provider_validation::queue_semantics::{
     test_lost_lock_token_handling, test_orphan_queue_messages_dropped, test_timer_delayed_visibility,
