@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `DurableFuture::map` no longer keeps each turn's orchestration context alive
+  until the process exits. This also fixes the leak in typed activity, wait,
+  and sub-orchestration calls and in `get_kv_value_from_instance` and its typed
+  variant. Replay and cancellation behavior are unchanged.
+
 ## [0.3.0] - 2026-12-17
 
 **Release:** <https://crates.io/crates/duroxide/0.3.0>
