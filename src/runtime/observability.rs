@@ -97,8 +97,9 @@ pub struct ObservabilityConfig {
     pub service_version: Option<String>,
 
     // Gauge polling configuration
-    /// Interval for polling the provider to refresh gauge metrics
-    /// (queue depths, active orchestrations). Defaults to 60 seconds.
+    /// Interval for refreshing queue depths and active orchestration counts from the provider.
+    /// Defaults to 60 seconds. Set to [`Duration::ZERO`] to disable periodic polling
+    /// while keeping the initial refresh at startup.
     pub gauge_poll_interval: Duration,
 }
 

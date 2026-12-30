@@ -1371,17 +1371,19 @@ impl Runtime {
                     env!("CARGO_PKG_VERSION"), self.history_store.name(), self.history_store.version()
                 );
                 self.clone().initialize_gauges().await;
+                let poll_gauges =
+                    self.observability_handle.is_some() && !self.options.observability.gauge_poll_interval.is_zero();
                 {
                     let mut tasks = self.tasks.lock().await;
                     if self.cancel.is_cancelled() {
                         return Ok(());
                     }
-                    if self.observability_handle.is_some() {
+                    if poll_gauges {
                         tasks.push(self.clone().start_gauge_poller());
                     }
                 }
                 #[cfg(feature = "test-hooks")]
-                if self.observability_handle.is_some() {
+                if poll_gauges {
                     self.hooks()
                         .checkpoint(test_hooks::LifecyclePoint::StartupAfterSpawn(TaskRole::GaugePoller))
                         .await;

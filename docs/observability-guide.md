@@ -173,7 +173,22 @@ metrics_exporter_prometheus::PrometheusBuilder::new()
 // Option 2: OpenTelemetry (via metrics-exporter-opentelemetry)
 // metrics_exporter_opentelemetry::Recorder::builder("my-service").install_global()?;
 
-// Option 3: None - metrics become zero-cost no-ops (default)
+// Option 3: No recorder (default). The metrics facade discards observations.
+```
+
+### Gauge polling
+
+The runtime reads queue depths and the active orchestration count from the provider at
+startup and refreshes them every 60 seconds by default, even without a metrics recorder.
+To keep the startup read and skip periodic queries, set the interval to zero before
+starting the runtime.
+
+```rust
+use duroxide::runtime::RuntimeOptions;
+use std::time::Duration;
+
+let mut options = RuntimeOptions::default();
+options.observability.gauge_poll_interval = Duration::ZERO;
 ```
 
 ### Available Metrics
