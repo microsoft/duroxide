@@ -438,6 +438,35 @@ async fn fallible_and_legacy_startup_failures_are_sanitized_and_release_owned_ro
 }
 
 #[tokio::test]
+async fn zero_gauge_poll_interval_keeps_startup_queries_without_spawning_a_poller() {
+    let f = Fixture::new().await;
+    let mut config = options();
+    config.observability.gauge_poll_interval = Duration::ZERO;
+    let runtime = f.prepare(
+        ActivityRegistry::builder().build(),
+        OrchestrationRegistry::builder().build(),
+        config,
+    );
+    runtime.clone().start_execution().await.unwrap();
+    assert_eq!(
+        runtime.shutdown_with_grace(Duration::from_secs(1)).await,
+        Ok(ShutdownOutcome::Drained)
+    );
+    f.assert_retired();
+
+    let poller = LifecycleTask::GaugePoller;
+    assert_eq!(f.hooks.hits(LifecyclePoint::StartupAfterSpawn(poller)), 0);
+    assert_eq!(f.hooks.counts()[poller as usize].started, 0);
+    for operation in [ProviderOperation::SystemMetrics, ProviderOperation::QueueDepths] {
+        assert_eq!(
+            f.hooks.hits(LifecyclePoint::ProviderEnter(operation)),
+            1,
+            "{operation:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn optional_gauge_errors_remain_nonfatal_and_do_not_disclose_provider_details() {
     let (events, _capture) = tracing_capture::install_tracing_capture();
     let f = Fixture::new().await;
