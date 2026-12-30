@@ -583,27 +583,13 @@ impl<T: Send + 'static> DurableFuture<T> {
     /// # Ok(len_result)
     /// # }
     /// ```
-    pub fn map<U: Send + 'static>(self, f: impl FnOnce(T) -> U + Send + 'static) -> DurableFuture<U> {
-        // Transfer ownership of cancellation guard to the new DurableFuture.
-        // We must defuse `self` so its Drop doesn't fire cancellation.
-        let token = self.token;
-        let kind = self.kind.clone();
-        let ctx = self.ctx.clone();
+    pub fn map<U: Send + 'static>(mut self, f: impl FnOnce(T) -> U + Send + 'static) -> DurableFuture<U> {
+        // Let `self` release its context on drop, but leave cancellation to the mapped future.
+        self.completed = true;
+        let inner = std::mem::replace(&mut self.inner, Box::pin(std::future::pending()));
+        let mapped = async move { f(inner.await) };
 
-        // Defuse: take the inner future out without running Drop.
-        let inner = unsafe {
-            let inner = std::ptr::read(&self.inner);
-            // Prevent Drop from running on the original (would cancel the token)
-            std::mem::forget(self);
-            inner
-        };
-
-        let mapped = async move {
-            let value = inner.await;
-            f(value)
-        };
-
-        DurableFuture::new(token, kind, ctx, mapped)
+        DurableFuture::new(self.token, self.kind.clone(), self.ctx.clone(), mapped)
     }
 
     /// Set a routing tag on this scheduled activity.
@@ -4430,6 +4416,34 @@ mod queue_cancellation_tests {
                 assert_eq!((first_read.as_str(), second_read.as_str()), ("second", "second"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod durable_future_map_tests {
+    use super::*;
+
+    #[test]
+    fn map_hands_cancellation_to_the_mapped_future_and_releases_the_context() {
+        let ctx = OrchestrationContext::new(Vec::new(), 1, "map".into(), "Map".into(), "1.0.0".into(), None);
+        let context = Arc::downgrade(&ctx.inner);
+        let activity = ctx.schedule_activity("Work", "input");
+        ctx.bind_token(activity.token, 2);
+
+        let mapped = activity.map(|result| result.is_ok());
+        assert!(
+            ctx.get_cancelled_activity_ids().is_empty(),
+            "map() must not cancel the scheduled work"
+        );
+
+        drop(mapped);
+        assert_eq!(ctx.get_cancelled_activity_ids(), vec![2]);
+
+        drop(ctx);
+        assert!(
+            context.upgrade().is_none(),
+            "map() must not keep the orchestration context alive"
+        );
     }
 }
 
