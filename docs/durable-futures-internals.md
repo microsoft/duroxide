@@ -470,11 +470,15 @@ function execute_turn(instance_id, history, completion_messages):
         
         match event.kind:
             
-            # Schedule events: bind tokens to event IDs
-            ActivityScheduled | TimerCreated | ExternalSubscribed | SubOrchestrationScheduled:
+            # Schedule and command events: bind tokens to event IDs (or validate status/KV)
+            ActivityScheduled | TimerCreated | ExternalSubscribed | QueueSubscribed | SubOrchestrationScheduled | CustomStatusUpdated | KeyValue*:
                 action = ctx.pop_next_emitted_action()
                 validate_action_matches_event(action, event)
                 ctx.bind_token(action.token, event.event_id)
+                # Rule H30 (executions starting on 0.4.0+): poll once the whole emitted group is matched.
+                # Legacy (< 0.4.0): only QueueSubscribed sets must_poll = true immediately.
+                if replay_poll_policy == GroupBoundary and emitted_actions.is_empty():
+                    must_poll = true
             
             # Completion events: deliver results to tokens
             ActivityCompleted { result }:
@@ -536,7 +540,7 @@ function execute_turn(instance_id, history, completion_messages):
 
 2. **Binding before delivery**: A token must be bound to an event ID before a completion can be delivered to it.
 
-3. **Poll only when progress is possible**: The engine doesn't busy-poll. It sets `must_poll = true` only after delivering a completion or external event.
+3. **Poll only at first-run poll points**: The engine does not busy-poll. It sets `must_poll = true` after delivering a completion or external event, and (for executions starting on `0.4.0+`, rule `H30`) after matching the last command in an emitted group (`emitted_actions` becomes empty), matching first-run quiescence boundaries. Executions starting before `0.4.0` retain legacy immediate polling after `QueueSubscribed`.
 
 4. **Completions keyed by token, not event ID**: Futures poll using their token, not the event ID. The engine translates via `token_bindings`.
 

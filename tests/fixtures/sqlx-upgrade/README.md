@@ -7,7 +7,7 @@ migration bridge.
 | Executable | Core | SQLx | Source |
 |---|---|---|---|
 | `legacy` | `=0.2.1` | `=0.8.6` | Published registry releases |
-| `candidate` | `0.3.0` | `=0.9.1` | This core checkout |
+| `candidate` | `0.4.0` | `=0.9.1` | This core checkout |
 
 Use the repository's Rust toolchain and Bash, from the repository root.
 Use synthetic data only: the legacy executable intentionally retains the old
