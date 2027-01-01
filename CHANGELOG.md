@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the process exits. This also fixes the leak in typed activity, wait,
   and sub-orchestration calls and in `get_kv_value_from_instance` and its typed
   variant. Replay and cancellation behavior are unchanged. (#98)
+- The SQLite provider now syncs the WAL at each commit for file databases.
+  It set `PRAGMA synchronous = WAL`, which is not a valid value, so SQLite
+  used `NORMAL`, and an acknowledged commit could be lost on a power failure
+  or an operating system crash. It now sets `synchronous = FULL`, so each
+  commit waits for the disk. (#100)
 
 ## [0.3.0] - 2026-12-17
 

@@ -304,6 +304,21 @@ async fn test_worker_ready_index_on_file_backed_create_and_upgrade() {
 }
 
 #[tokio::test]
+async fn test_file_backed_connections_sync_each_commit() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("synchronous.db");
+    std::fs::File::create(&path).unwrap();
+    let url = format!("sqlite:{}", path.display());
+    let store = SqliteProvider::new(&url, None).await.unwrap();
+    // 2 is FULL: in WAL mode the WAL file is synced at each commit.
+    let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(store.get_pool())
+        .await
+        .unwrap();
+    assert_eq!(synchronous, 2);
+}
+
+#[tokio::test]
 async fn test_file_backed_startup_rejects_migration_checksum_mismatch() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("migration-checksum.db");
