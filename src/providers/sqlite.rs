@@ -167,9 +167,10 @@ impl SqliteProvider {
                         } else {
                             // Enable WAL mode for better concurrent access
                             sqlx::query("PRAGMA journal_mode = WAL").execute(&mut *conn).await?;
-                            // Set synchronous mode to WAL for better performance with WAL mode
-                            // WAL mode: only sync the WAL file, not the main database
-                            sqlx::query("PRAGMA synchronous = WAL").execute(&mut *conn).await?;
+                            // FULL syncs the WAL file at each commit, so a committed transaction survives a
+                            // power failure or an operating system crash. (WAL is a journal mode, not a value
+                            // of synchronous.)
+                            sqlx::query("PRAGMA synchronous = FULL").execute(&mut *conn).await?;
                             // Increase WAL checkpoint interval for better write batching
                             sqlx::query("PRAGMA wal_autocheckpoint = 10000")
                                 .execute(&mut *conn)
